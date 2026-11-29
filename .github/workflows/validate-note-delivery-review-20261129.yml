@@ -1,0 +1,141 @@
+name: Validate note delivery review fixes (2026-11-29)
+run-name: Note delivery review fixes at 8039f229
+'on':
+  push:
+    branches:
+    - validation/note-delivery-human-review-20261129
+permissions:
+  contents: read
+jobs:
+  engine_and_static:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft-receipts-review-control.sh "$RUNNER_TEMP/validate-craft-receipts-review-control.sh"
+        cp .github/validation/feed-size-regression-control.sh "$RUNNER_TEMP/feed-size-regression-control.sh"
+        git fetch --no-tags --depth=1 origin 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        git checkout --detach 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        test "$(git rev-parse HEAD)" = "8039f2297cd4ae53a0257c45106fdc8c7c728d39"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine --lib feed::tests
+        cargo test --locked -p craft-anything-engine --lib inbox::
+        bash "$RUNNER_TEMP/validate-craft-receipts-review-control.sh" retry
+        bash "$RUNNER_TEMP/validate-craft-receipts-review-control.sh" answer-read
+        bash "$RUNNER_TEMP/validate-craft-receipts-review-control.sh" receipt-read
+        bash "$RUNNER_TEMP/validate-craft-receipts-review-control.sh" root-lock
+        bash "$RUNNER_TEMP/feed-size-regression-control.sh"
+        cargo test --locked -p craft-anything-engine --all-targets
+        cargo test --locked -p craft-anything-engine --doc
+        cargo clippy --locked -p craft-anything-engine --all-targets -- -D warnings
+        cargo xtask fmt --check
+        cargo xtask i18n-coverage
+        cargo xtask layers
+        cargo xtask locks
+        cargo xtask secrets
+        git diff --exit-code
+  ai:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft-receipts-review-control.sh "$RUNNER_TEMP/validate-craft-receipts-review-control.sh"
+        git fetch --no-tags --depth=1 origin 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        git checkout --detach 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        test "$(git rev-parse HEAD)" = "8039f2297cd4ae53a0257c45106fdc8c7c728d39"
+        git rev-parse HEAD
+        cargo build --locked -p craft-anything-cli
+        cargo test --locked -p craft-anything-ai --lib rebuild::feed::tests::a_late_ask_keeps_the_saved_reply_without_an_unanswered_copy -- --exact
+        bash "$RUNNER_TEMP/validate-craft-receipts-review-control.sh" ask
+        cargo test --locked -p craft-anything-ai --all-targets
+        cargo test --locked -p craft-anything-ai --doc
+        cargo clippy --locked -p craft-anything-ai --all-targets -- -D warnings
+        git diff --exit-code
+  ui:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft-receipts-done-control.sh "$RUNNER_TEMP/validate-craft-receipts-done-control.sh"
+        git fetch --no-tags --depth=1 origin 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        git checkout --detach 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        test "$(git rev-parse HEAD)" = "8039f2297cd4ae53a0257c45106fdc8c7c728d39"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-ui-egui --lib project::tests
+        cargo test --locked -p craft-anything-ui-egui --test smoke builds_past_the_limit_wait_their_turn_on_screen -- --exact
+        cargo test --locked -p craft-anything-ui-egui --test smoke a_build_that_stopped_part_way_offers_to_continue -- --exact
+        bash "$RUNNER_TEMP/validate-craft-receipts-done-control.sh"
+        cargo test --locked -p craft-anything-ui-egui --all-targets
+        cargo test --locked -p craft-anything-ui-egui --doc
+        cargo clippy --locked -p craft-anything-ui-egui --all-targets -- -D warnings
+        git diff --exit-code
+  windows_inbox_and_app_lock:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2025"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: ''
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 40
+      gate-timeout-minutes: 35
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-receipts-windows-review.py "$RUNNER_TEMP/validate-receipts-windows-review.py"
+        git fetch --no-tags --depth=1 origin 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        git checkout --detach 8039f2297cd4ae53a0257c45106fdc8c7c728d39
+        test "$(git rev-parse HEAD)" = "8039f2297cd4ae53a0257c45106fdc8c7c728d39"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine --lib inbox:: --no-run
+        cargo test --locked -p craft-anything-platform --lib fs::tests::lock_files_are_regular_private_and_do_not_create_parent_directories --no-run
+        python "$RUNNER_TEMP/validate-receipts-windows-review.py"
+        git diff --exit-code
