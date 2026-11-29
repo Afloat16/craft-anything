@@ -1,0 +1,101 @@
+name: Validate same-request finalization recovery (2026-11-29)
+run-name: Note delivery review fixes at 57df0c14
+'on':
+  push:
+    branches:
+    - validation/note-delivery-finalization-20261129
+permissions:
+  contents: read
+jobs:
+  engine_and_static:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft-receipts-finalization-control.sh "$RUNNER_TEMP/validate-craft-receipts-finalization-control.sh"
+        git fetch --no-tags --depth=1 origin 57df0c14f738d777f5d3e3b54a4e956142bd0897
+        git checkout --detach 57df0c14f738d777f5d3e3b54a4e956142bd0897
+        test "$(git rev-parse HEAD)" = "57df0c14f738d777f5d3e3b54a4e956142bd0897"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine --lib inbox::
+        bash "$RUNNER_TEMP/validate-craft-receipts-finalization-control.sh"
+        cargo test --locked -p craft-anything-engine --all-targets
+        cargo test --locked -p craft-anything-engine --doc
+        cargo clippy --locked -p craft-anything-engine --all-targets -- -D warnings
+        cargo xtask fmt --check
+        cargo xtask i18n-coverage
+        cargo xtask layers
+        cargo xtask locks
+        cargo xtask secrets
+        git diff --exit-code
+  windows_inbox_and_app_lock:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2025"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: ''
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 40
+      gate-timeout-minutes: 35
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-receipts-windows-review.py "$RUNNER_TEMP/validate-receipts-windows-review.py"
+        git fetch --no-tags --depth=1 origin 57df0c14f738d777f5d3e3b54a4e956142bd0897
+        git checkout --detach 57df0c14f738d777f5d3e3b54a4e956142bd0897
+        test "$(git rev-parse HEAD)" = "57df0c14f738d777f5d3e3b54a4e956142bd0897"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine --lib inbox:: --no-run
+        cargo test --locked -p craft-anything-platform --lib fs::tests::lock_files_are_regular_private_and_do_not_create_parent_directories --no-run
+        python "$RUNNER_TEMP/validate-receipts-windows-review.py"
+        git diff --exit-code
+  question_and_approval_callers:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin 57df0c14f738d777f5d3e3b54a4e956142bd0897
+        git checkout --detach 57df0c14f738d777f5d3e3b54a4e956142bd0897
+        test "$(git rev-parse HEAD)" = "57df0c14f738d777f5d3e3b54a4e956142bd0897"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-mcp --lib --no-run
+        cargo test --locked -p craft-anything-ai --lib --no-run
+        timeout 180s cargo test --locked -p craft-anything-mcp --lib tests::always_for_this_project_on_a_consent_card_is_remembered -- --exact
+        timeout 180s cargo test --locked -p craft-anything-mcp --lib tests::an_inbox_failure_is_reported_instead_of_an_unanswered_consent_question -- --exact
+        timeout 180s cargo test --locked -p craft-anything-ai --lib rebuild::tools::tests::the_builder_asks_the_running_build_for_a_check_and_gets_its_report -- --exact
+        git diff --exit-code
