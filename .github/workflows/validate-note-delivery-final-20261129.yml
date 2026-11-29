@@ -1,0 +1,64 @@
+name: Validate final note delivery head (2026-11-29)
+'on':
+  push:
+    branches:
+    - validation/note-delivery-final-20261129
+permissions:
+  contents: read
+jobs:
+  windows_inbox_locks:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2025"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: ''
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 40
+      gate-timeout-minutes: 35
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-receipts-windows.py "$RUNNER_TEMP/validate-receipts-windows.py"
+        git fetch --no-tags --depth=1 origin 96efad94b27c007b4192d0d174860b95414f1ec2
+        git checkout --detach 96efad94b27c007b4192d0d174860b95414f1ec2
+        test "$(git rev-parse HEAD)" = "96efad94b27c007b4192d0d174860b95414f1ec2"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine --lib inbox:: --no-run
+        cargo test --locked -p craft-anything-platform --lib fs::tests::lock_files_are_regular_private_and_do_not_create_parent_directories --no-run
+        python "$RUNNER_TEMP/validate-receipts-windows.py"
+        git diff --exit-code
+  final_static_checks:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 30
+      gate-timeout-minutes: 25
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin 96efad94b27c007b4192d0d174860b95414f1ec2
+        git checkout --detach 96efad94b27c007b4192d0d174860b95414f1ec2
+        test "$(git rev-parse HEAD)" = "96efad94b27c007b4192d0d174860b95414f1ec2"
+        git rev-parse HEAD
+        cargo xtask fmt --check
+        cargo xtask layers
+        cargo xtask locks
+        cargo xtask secrets
+        git diff --exit-code
