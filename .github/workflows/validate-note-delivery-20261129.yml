@@ -1,0 +1,130 @@
+name: Validate durable note delivery review (2026-11-29)
+'on':
+  push:
+    branches:
+    - validation/note-delivery-20261129
+permissions:
+  contents: read
+jobs:
+  engine_and_platform:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft-receipts-control.sh "$RUNNER_TEMP/validate-craft-receipts-control.sh"
+        git fetch --no-tags --depth=1 origin ccacd93bb0224731a10af8390598307641b9e7b8
+        git checkout --detach ccacd93bb0224731a10af8390598307641b9e7b8
+        test "$(git rev-parse HEAD)" = "ccacd93bb0224731a10af8390598307641b9e7b8"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine --lib inbox::delivery_tests
+        cargo test --locked -p craft-anything-platform --lib fs::tests
+        bash "$RUNNER_TEMP/validate-craft-receipts-control.sh" publication
+        bash "$RUNNER_TEMP/validate-craft-receipts-control.sh" merge
+        cargo test --locked -p craft-anything-engine -p craft-anything-platform --all-targets
+        cargo test --locked -p craft-anything-engine -p craft-anything-platform --doc
+        cargo clippy --locked -p craft-anything-engine -p craft-anything-platform --all-targets -- -D warnings
+        git diff --exit-code
+  ai_and_mcp:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft-receipts-control.sh "$RUNNER_TEMP/validate-craft-receipts-control.sh"
+        git fetch --no-tags --depth=1 origin ccacd93bb0224731a10af8390598307641b9e7b8
+        git checkout --detach ccacd93bb0224731a10af8390598307641b9e7b8
+        test "$(git rev-parse HEAD)" = "ccacd93bb0224731a10af8390598307641b9e7b8"
+        git rev-parse HEAD
+        cargo build --locked -p craft-anything-cli
+        cargo test --locked -p craft-anything-ai --lib rebuild::snapshot_tests
+        cargo test --locked -p craft-anything-ai --lib rebuild::feed::tests::a_failed_live_reply_save_does_not_become_an_in_memory_submission -- --exact
+        bash "$RUNNER_TEMP/validate-craft-receipts-control.sh" live
+        bash "$RUNNER_TEMP/validate-craft-receipts-control.sh" snapshot
+        cargo test --locked -p craft-anything-ai -p craft-anything-mcp --all-targets
+        cargo test --locked -p craft-anything-ai -p craft-anything-mcp --doc
+        cargo clippy --locked -p craft-anything-ai -p craft-anything-mcp --all-targets -- -D warnings
+        git diff --exit-code
+  ui:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin ccacd93bb0224731a10af8390598307641b9e7b8
+        git checkout --detach ccacd93bb0224731a10af8390598307641b9e7b8
+        test "$(git rev-parse HEAD)" = "ccacd93bb0224731a10af8390598307641b9e7b8"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-ui-egui --lib project::tests
+        cargo test --locked -p craft-anything-ui-egui --all-targets
+        cargo test --locked -p craft-anything-ui-egui --doc
+        cargo clippy --locked -p craft-anything-ui-egui --all-targets -- -D warnings
+        git diff --exit-code
+  wasm_and_static:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: wasm32-unknown-unknown
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin ccacd93bb0224731a10af8390598307641b9e7b8
+        git checkout --detach ccacd93bb0224731a10af8390598307641b9e7b8
+        test "$(git rev-parse HEAD)" = "ccacd93bb0224731a10af8390598307641b9e7b8"
+        git rev-parse HEAD
+        cargo xtask wasm
+        cargo xtask fmt --check
+        cargo xtask layers
+        cargo xtask locks
+        cargo xtask secrets
+        git diff --exit-code
