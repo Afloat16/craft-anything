@@ -1,0 +1,96 @@
+name: Validate website language review (2026-11-29)
+'on':
+  push:
+    branches:
+    - validation/website-language-20261129-r2
+permissions:
+  contents: read
+jobs:
+  language_engine:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin f4210e4db823f27f85f47dec0e77ce27d44664d7
+        git checkout --detach f4210e4db823f27f85f47dec0e77ce27d44664d7
+        test "$(git rev-parse HEAD)" = "f4210e4db823f27f85f47dec0e77ce27d44664d7"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-engine
+        cargo clippy --locked -p craft-anything-engine --all-targets -- -D warnings
+        git diff --exit-code
+  language_ai:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        cp .github/validation/validate-craft2224-control.sh "$RUNNER_TEMP/validate-craft2224-control.sh"
+        git fetch --no-tags --depth=1 origin f4210e4db823f27f85f47dec0e77ce27d44664d7
+        git checkout --detach f4210e4db823f27f85f47dec0e77ce27d44664d7
+        test "$(git rev-parse HEAD)" = "f4210e4db823f27f85f47dec0e77ce27d44664d7"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-ai --lib rebuild::kinds::website_language::tests
+        bash "$RUNNER_TEMP/validate-craft2224-control.sh"
+        cargo build --locked -p craft-anything-cli
+        cargo test --locked -p craft-anything-ai
+        cargo clippy --locked -p craft-anything-ai --all-targets -- -D warnings
+        git diff --exit-code
+  language_ui_and_schemas:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin f4210e4db823f27f85f47dec0e77ce27d44664d7
+        git checkout --detach f4210e4db823f27f85f47dec0e77ce27d44664d7
+        test "$(git rev-parse HEAD)" = "f4210e4db823f27f85f47dec0e77ce27d44664d7"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-ui-egui
+        cargo clippy --locked -p craft-anything-ui-egui --all-targets -- -D warnings
+        cargo xtask schemas
+        git diff --exit-code
+        cargo xtask fmt --check
+        cargo xtask layers
+        cargo xtask locks
+        cargo xtask secrets
+        git diff --exit-code
