@@ -1,0 +1,37 @@
+name: Validate current-main settings and receipt integration (2026-11-29)
+run-name: Note delivery review fixes at ec8a8ea5
+'on':
+  push:
+    branches:
+    - validation/note-delivery-current-main-20261129
+permissions:
+  contents: read
+jobs:
+  ui:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin ec8a8ea599ec6e80c7d77b39eb29ca67ed1a12e6
+        git checkout --detach ec8a8ea599ec6e80c7d77b39eb29ca67ed1a12e6
+        test "$(git rev-parse HEAD)" = "ec8a8ea599ec6e80c7d77b39eb29ca67ed1a12e6"
+        git rev-parse HEAD
+        cargo test --locked -p craft-anything-ui-egui --test i18n chinese_startup_language_menu_and_saved_selection -- --exact
+        cargo test --locked -p craft-anything-ui-egui --all-targets
+        cargo test --locked -p craft-anything-ui-egui --doc
+        cargo clippy --locked -p craft-anything-ui-egui --all-targets -- -D warnings
+        git diff --exit-code
