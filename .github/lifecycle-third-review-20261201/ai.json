@@ -1,0 +1,306 @@
+{
+  "schema_version": 1,
+  "positives": [
+    {
+      "id": "notes-cleanup-and-send",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::unsent_notes_survive_a_busy_cleanup_and_are_consumed_only_after_send",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-progress-and-preflight",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::prepared_notes_survive_progress_failure_and_next_turn_cancellation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-claimed-relay-handoff",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-finished-lost-identity",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-original-directory-owner",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::extraction_directory_creation_keeps_the_original_project_identity",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-existing-lost-conversation",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::note_progress::a_note_taken_by_a_lost_conversation_goes_to_the_new_one",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-final-claimed-ack",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::the_last_claimed_notes_are_acknowledged_when_no_prompt_remains",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-empty-attempt-handoff",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::two_empty_builder_attempts_return_prepared_notes_but_a_successful_retry_consumes_once",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-checked-api-submission",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-website-language-delivered",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::website_language::website_language_follows_delivered_notes_and_survives_restart",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-website-language-write-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::website_language::website_language_write_failure_keeps_notes_and_refuses_the_check",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "shared-checked-local-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "cli_agents::shared::tests::checked_submissions_keep_busy_and_closed_refusals_out_of_the_next_turn",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "cli-checked-busy-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "cli_agents::tests::checked_cli_submissions_reject_busy_work_without_queueing_turn_events",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "acp-checked-local-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "cli_agents::acp::tests::checked_acp_submissions_report_busy_startup_and_closed_input_refusals",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    }
+  ],
+  "controls": [
+    {
+      "id": "notes-drop-prepared-before-send",
+      "positive_id": "notes-progress-and-preflight",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "pre-send failures must restore the prepared request"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).splice(0..0, notes);",
+          "after": "        let _waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);\n        drop(notes);"
+        }
+      ]
+    },
+    {
+      "id": "notes-claimed-as-unsent",
+      "positive_id": "notes-claimed-relay-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "finished-run handoff cannot resend a hook-claimed note"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        self.pending_read.extend(read);",
+          "after": "        self.notes.lock().unwrap_or_else(PoisonError::into_inner).extend(read);"
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        notes.into_iter().filter(|note| !read.contains(&note.id)).collect()",
+          "after": "        let _ = read;\n        notes"
+        }
+      ]
+    },
+    {
+      "id": "notes-extraction-without-owner",
+      "positive_id": "notes-original-directory-owner",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "extraction must not recreate a deleted project"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {\n    let _project = ws.reserve()?;",
+          "after": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {"
+        }
+      ]
+    },
+    {
+      "id": "notes-busy-delivery-hidden-until-ack",
+      "positive_id": "notes-claimed-relay-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a hook-delivered note must remain in the finished feed while acknowledgement is busy"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        // Delivery already happened: keep it in the shared feed even if acknowledgement\n        // stays busy until this worker exits. Cleanup must not publish it a second time.\n        for note in &read {\n            self.emit(RunEvent::Note { shown: note.shown.clone(), pictures: note.pictures.clone() });\n        }\n",
+          "after": ""
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        let read = std::mem::take(&mut self.pending_read);\n        resume_ghidra(ws, &read);\n        Ok(())\n    }\n\n    fn relay_inbox(&mut self) {",
+          "after": "        let read = std::mem::take(&mut self.pending_read);\n        resume_ghidra(ws, &read);\n        for note in read {\n            self.emit(RunEvent::Note { shown: note.shown, pictures: note.pictures });\n        }\n        Ok(())\n    }\n\n    fn relay_inbox(&mut self) {"
+        }
+      ]
+    },
+    {
+      "id": "notes-final-claimed-without-ack",
+      "positive_id": "notes-final-claimed-ack",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a final no-prompt result must acknowledge delivered notes"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        if prepared.is_none() {\n            // The final check may be the last chance to acknowledge what a hook just took.\n            // A busy acknowledgement stays separate from requests that still need a prompt.\n            self.acknowledge_read_notes(ws)?;\n        }\n",
+          "after": ""
+        }
+      ]
+    },
+    {
+      "id": "notes-final-empty-without-return",
+      "positive_id": "notes-empty-attempt-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "two empty attempts must return their prepared notes"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        Err(self.give_back_taken(ws, ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX)))",
+          "after": "        Err(ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX))"
+        }
+      ]
+    },
+    {
+      "id": "notes-consumed-before-adapter-acceptance",
+      "positive_id": "notes-checked-api-submission",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a locally refused submission must keep its prepared notes"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        if retry {\n            agent.try_retry(text)?;\n        } else {\n            agent.try_send(text)?;\n        }\n        self.accepted_in_turn = true;\n        self.sent_notes(ws);",
+          "after": "        self.sent_notes(ws);\n        if retry {\n            agent.try_retry(text)?;\n        } else {\n            agent.try_send(text)?;\n        }\n        self.accepted_in_turn = true;"
+        }
+      ]
+    }
+  ],
+  "source_sha": "59d66694bac5513fdac327ae0a809c5a49a41151",
+  "source_tree": "eeba1b2d352fbf143bf2444fef75600ac96ea5bf"
+}

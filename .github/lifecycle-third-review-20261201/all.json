@@ -1,0 +1,540 @@
+{
+  "schema_version": 1,
+  "positives": [
+    {
+      "id": "engine-unowned-lock-collision",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::an_unowned_lock_name_does_not_claim_an_app_but_lifecycle_records_still_do",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "engine-legacy-first-reservation",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::lifecycle::tests::legacy_descendant_discovery_preserves_payload_and_coordinates_the_first_reservation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "engine-parent-child-coordination",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::nested_picture_writes_and_parent_deletion_reserve_each_other",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-unrelated-broken-inbox",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::a_failed_inbox_identity_blocks_only_its_own_investigation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-retained-unknown-annotations",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::retained_unknowns_and_annotations_cannot_reach_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-failed-owner-canonical-root",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::a_failed_inbox_keeps_its_captured_owner_when_an_alias_disappears",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "cfg(unix) symlink alias removal fixture"
+    },
+    {
+      "id": "inbox-busy-project-wait-retry",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "inbox::delivery_tests::a_copy_lock_timeout_keeps_the_question_waiter_active",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "inbox-busy-project-wait-cancellation",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::lifecycle::tests::an_exclusive_copy_lock_does_not_hide_wait_cancellation_or_the_real_deadline",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-cleanup-and-send",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::unsent_notes_survive_a_busy_cleanup_and_are_consumed_only_after_send",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-progress-and-preflight",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::prepared_notes_survive_progress_failure_and_next_turn_cancellation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-claimed-relay-handoff",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-finished-lost-identity",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-original-directory-owner",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::extraction_directory_creation_keeps_the_original_project_identity",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-existing-lost-conversation",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::note_progress::a_note_taken_by_a_lost_conversation_goes_to_the_new_one",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-final-claimed-ack",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::the_last_claimed_notes_are_acknowledged_when_no_prompt_remains",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-empty-attempt-handoff",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::two_empty_builder_attempts_return_prepared_notes_but_a_successful_retry_consumes_once",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-checked-api-submission",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-website-language-delivered",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::website_language::website_language_follows_delivered_notes_and_survives_restart",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-website-language-write-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::website_language::website_language_write_failure_keeps_notes_and_refuses_the_check",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "shared-checked-local-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "cli_agents::shared::tests::checked_submissions_keep_busy_and_closed_refusals_out_of_the_next_turn",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "cli-checked-busy-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "cli_agents::tests::checked_cli_submissions_reject_busy_work_without_queueing_turn_events",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "acp-checked-local-refusal",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "cli_agents::acp::tests::checked_acp_submissions_report_busy_startup_and_closed_input_refusals",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-new-project-draft-identity",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::a_newly_started_projects_inactive_draft_keeps_its_identity_across_restart",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-persisted-draft-generation",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::a_persisted_draft_returns_to_its_original_project_but_not_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-unverified-draft-retention",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::unverified_drafts_remain_saved_without_adopting_the_project_after_restart",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    }
+  ],
+  "controls": [
+    {
+      "id": "engine-lock-name-claims-app",
+      "positive_id": "engine-unowned-lock-collision",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "an application lock name must not block a nested project save"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "Ok((entry_exists(&inbox.join(LOCK))?, entry_exists(&inbox.join(RECORD))?))",
+          "after": "Ok((entry_exists(&inbox.join(LOCK))?, entry_exists(&inbox.join(LOCK))? || entry_exists(&inbox.join(RECORD))?))"
+        }
+      ]
+    },
+    {
+      "id": "engine-scan-initializes-legacy-child",
+      "positive_id": "engine-legacy-first-reservation",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a blocked parent deletion must not initialize an earlier legacy descendant"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "            } else if let Some(identity) = Self::legacy_at(&root, has_lock)? {\n                let legacy = identity.lock_legacy(true, None)?;",
+          "after": "            } else if let Some(identity) = Self::legacy_at(&root, has_lock)? {\n                let initialized = identity.reserve_self(true, None, true)?;\n                drop(initialized);\n                let legacy = identity.lock_legacy(true, None)?;"
+        }
+      ]
+    },
+    {
+      "id": "engine-first-legacy-reservation-without-rendezvous",
+      "positive_id": "engine-legacy-first-reservation",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a late parent deletion must wait for the first legacy reservation"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "Some(self.lock_legacy(false, wait)?)",
+          "after": "None::<std::fs::File>"
+        }
+      ]
+    },
+    {
+      "id": "session-inbox-owns-all-descendants",
+      "positive_id": "session-unrelated-broken-inbox",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "an unrelated failed inbox must not block standalone evidence"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/session.rs",
+          "before": "        if !project_is_workspace_investigation(project, root) {",
+          "after": "        if !project_belongs_to(project, root) {"
+        }
+      ]
+    },
+    {
+      "id": "inbox-busy-project-ends-wait",
+      "positive_id": "inbox-busy-project-wait-retry",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a busy project must retry the still-active question after its lock timeout"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/inbox.rs",
+          "before": "                Err(error) if error.code == ErrorCode::TimedOut => {\n                    // A copy's short lock budget does not end the person's longer question.\n                    // Recheck the real deadline before retrying, without any request lock held.\n                    interrupted()?;\n                    blocked();\n                    continue;\n                }\n",
+          "after": ""
+        }
+      ]
+    },
+    {
+      "id": "notes-drop-prepared-before-send",
+      "positive_id": "notes-progress-and-preflight",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "pre-send failures must restore the prepared request"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).splice(0..0, notes);",
+          "after": "        let _waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);\n        drop(notes);"
+        }
+      ]
+    },
+    {
+      "id": "notes-claimed-as-unsent",
+      "positive_id": "notes-claimed-relay-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "finished-run handoff cannot resend a hook-claimed note"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        self.pending_read.extend(read);",
+          "after": "        self.notes.lock().unwrap_or_else(PoisonError::into_inner).extend(read);"
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        notes.into_iter().filter(|note| !read.contains(&note.id)).collect()",
+          "after": "        let _ = read;\n        notes"
+        }
+      ]
+    },
+    {
+      "id": "notes-extraction-without-owner",
+      "positive_id": "notes-original-directory-owner",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "extraction must not recreate a deleted project"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {\n    let _project = ws.reserve()?;",
+          "after": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {"
+        }
+      ]
+    },
+    {
+      "id": "notes-busy-delivery-hidden-until-ack",
+      "positive_id": "notes-claimed-relay-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a hook-delivered note must remain in the finished feed while acknowledgement is busy"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        // Delivery already happened: keep it in the shared feed even if acknowledgement\n        // stays busy until this worker exits. Cleanup must not publish it a second time.\n        for note in &read {\n            self.emit(RunEvent::Note { shown: note.shown.clone(), pictures: note.pictures.clone() });\n        }\n",
+          "after": ""
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        let read = std::mem::take(&mut self.pending_read);\n        resume_ghidra(ws, &read);\n        Ok(())\n    }\n\n    fn relay_inbox(&mut self) {",
+          "after": "        let read = std::mem::take(&mut self.pending_read);\n        resume_ghidra(ws, &read);\n        for note in read {\n            self.emit(RunEvent::Note { shown: note.shown, pictures: note.pictures });\n        }\n        Ok(())\n    }\n\n    fn relay_inbox(&mut self) {"
+        }
+      ]
+    },
+    {
+      "id": "notes-final-claimed-without-ack",
+      "positive_id": "notes-final-claimed-ack",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a final no-prompt result must acknowledge delivered notes"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        if prepared.is_none() {\n            // The final check may be the last chance to acknowledge what a hook just took.\n            // A busy acknowledgement stays separate from requests that still need a prompt.\n            self.acknowledge_read_notes(ws)?;\n        }\n",
+          "after": ""
+        }
+      ]
+    },
+    {
+      "id": "notes-final-empty-without-return",
+      "positive_id": "notes-empty-attempt-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "two empty attempts must return their prepared notes"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        Err(self.give_back_taken(ws, ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX)))",
+          "after": "        Err(ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX))"
+        }
+      ]
+    },
+    {
+      "id": "notes-consumed-before-adapter-acceptance",
+      "positive_id": "notes-checked-api-submission",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a locally refused submission must keep its prepared notes"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        if retry {\n            agent.try_retry(text)?;\n        } else {\n            agent.try_send(text)?;\n        }\n        self.accepted_in_turn = true;\n        self.sent_notes(ws);",
+          "after": "        self.sent_notes(ws);\n        if retry {\n            agent.try_retry(text)?;\n        } else {\n            agent.try_send(text)?;\n        }\n        self.accepted_in_turn = true;"
+        }
+      ]
+    },
+    {
+      "id": "ui-start-without-draft-identity",
+      "positive_id": "ui-new-project-draft-identity",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a newly started project's inactive draft must recover after restart"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "        self.set_workspace(ws);\n        if self.conversation_jobs.reading.is_some()",
+          "after": "        self.workspace = Some(ws);\n        if self.conversation_jobs.reading.is_some()"
+        }
+      ]
+    }
+  ],
+  "source_sha": "59d66694bac5513fdac327ae0a809c5a49a41151",
+  "source_tree": "eeba1b2d352fbf143bf2444fef75600ac96ea5bf"
+}

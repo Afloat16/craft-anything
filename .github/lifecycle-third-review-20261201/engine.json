@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "positives": [
+    {
+      "id": "engine-unowned-lock-collision",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::an_unowned_lock_name_does_not_claim_an_app_but_lifecycle_records_still_do",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "engine-legacy-first-reservation",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::lifecycle::tests::legacy_descendant_discovery_preserves_payload_and_coordinates_the_first_reservation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "engine-parent-child-coordination",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::nested_picture_writes_and_parent_deletion_reserve_each_other",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-unrelated-broken-inbox",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::a_failed_inbox_identity_blocks_only_its_own_investigation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-retained-unknown-annotations",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::retained_unknowns_and_annotations_cannot_reach_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-failed-owner-canonical-root",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::a_failed_inbox_keeps_its_captured_owner_when_an_alias_disappears",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "cfg(unix) symlink alias removal fixture"
+    },
+    {
+      "id": "inbox-busy-project-wait-retry",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "inbox::delivery_tests::a_copy_lock_timeout_keeps_the_question_waiter_active",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "inbox-busy-project-wait-cancellation",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::lifecycle::tests::an_exclusive_copy_lock_does_not_hide_wait_cancellation_or_the_real_deadline",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    }
+  ],
+  "controls": [
+    {
+      "id": "engine-lock-name-claims-app",
+      "positive_id": "engine-unowned-lock-collision",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "an application lock name must not block a nested project save"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "Ok((entry_exists(&inbox.join(LOCK))?, entry_exists(&inbox.join(RECORD))?))",
+          "after": "Ok((entry_exists(&inbox.join(LOCK))?, entry_exists(&inbox.join(LOCK))? || entry_exists(&inbox.join(RECORD))?))"
+        }
+      ]
+    },
+    {
+      "id": "engine-scan-initializes-legacy-child",
+      "positive_id": "engine-legacy-first-reservation",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a blocked parent deletion must not initialize an earlier legacy descendant"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "            } else if let Some(identity) = Self::legacy_at(&root, has_lock)? {\n                let legacy = identity.lock_legacy(true, None)?;",
+          "after": "            } else if let Some(identity) = Self::legacy_at(&root, has_lock)? {\n                let initialized = identity.reserve_self(true, None, true)?;\n                drop(initialized);\n                let legacy = identity.lock_legacy(true, None)?;"
+        }
+      ]
+    },
+    {
+      "id": "engine-first-legacy-reservation-without-rendezvous",
+      "positive_id": "engine-legacy-first-reservation",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a late parent deletion must wait for the first legacy reservation"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "Some(self.lock_legacy(false, wait)?)",
+          "after": "None::<std::fs::File>"
+        }
+      ]
+    },
+    {
+      "id": "session-inbox-owns-all-descendants",
+      "positive_id": "session-unrelated-broken-inbox",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "an unrelated failed inbox must not block standalone evidence"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/session.rs",
+          "before": "        if !project_is_workspace_investigation(project, root) {",
+          "after": "        if !project_belongs_to(project, root) {"
+        }
+      ]
+    },
+    {
+      "id": "inbox-busy-project-ends-wait",
+      "positive_id": "inbox-busy-project-wait-retry",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a busy project must retry the still-active question after its lock timeout"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/inbox.rs",
+          "before": "                Err(error) if error.code == ErrorCode::TimedOut => {\n                    // A copy's short lock budget does not end the person's longer question.\n                    // Recheck the real deadline before retrying, without any request lock held.\n                    interrupted()?;\n                    blocked();\n                    continue;\n                }\n",
+          "after": ""
+        }
+      ]
+    }
+  ],
+  "source_sha": "59d66694bac5513fdac327ae0a809c5a49a41151",
+  "source_tree": "eeba1b2d352fbf143bf2444fef75600ac96ea5bf"
+}

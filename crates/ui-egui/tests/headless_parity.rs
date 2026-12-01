@@ -225,6 +225,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("select_backend", "part of choose_backend; also selects an AI that finished connecting"),
     ("tick", "the frame loop"), ("show", "drawing"), ("draw", "drawing"), ("toasts", "drawing"), ("shortcuts", "keys"),
     ("builder_backend", "part of start_make"), ("need_builder", "part of start_make"), ("start_run", "part of start_make"), ("start_run_with", "part of start_run and continue_build"),
+    ("set_workspace", "installs an existing workspace and retains its captured draft identity"),
     ("resume", "part of follow_up"), ("resume_with_notes", "part of follow_up and poll_run; carries saved waiting-note identities"),
     ("read_conversation", "requests an existing project's display snapshot without changing its conversation"),
     ("read_conversation_from", "dispatches receipt projection for an existing conversation snapshot"),

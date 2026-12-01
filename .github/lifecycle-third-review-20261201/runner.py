@@ -334,8 +334,9 @@ class Runner:
                 emit("LIFECYCLE_UNIX_ONLY_NOT_RUN", positive_id=case["id"], reason=reason)
             else:
                 selected.append(case)
-        if self.args.mode == "linux":
-            self.source_gates()
+        # The separate source-gates job checks this same immutable source/tree. Focused
+        # legs do not repeat its cold xtask compilation; every leg still verifies its own
+        # exact source and index before, between and after tests and controls.
         positive_errors = []
         for case in selected:
             try:

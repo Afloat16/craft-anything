@@ -1,4 +1,4 @@
-name: Validate second lifecycle review followups
+name: Validate lifecycle review completion
 
 'on':
   push:
@@ -30,13 +30,13 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
-        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
+        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
+        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/all.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/all.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
@@ -45,7 +45,6 @@ jobs:
           --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
 
   linux-engine-controls:
-    needs: source-gates
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["ubuntu-24.04"]'
@@ -66,13 +65,13 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
-        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
+        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
+        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/engine.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/engine.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
@@ -81,7 +80,6 @@ jobs:
           --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
 
   linux-ai-controls:
-    needs: source-gates
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["ubuntu-24.04"]'
@@ -102,13 +100,13 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
-        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
+        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
+        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/ai.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/ai.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
@@ -117,7 +115,6 @@ jobs:
           --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
 
   linux-ui-controls:
-    needs: source-gates
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["ubuntu-24.04"]'
@@ -138,13 +135,13 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
-        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
+        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
+        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/ui.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/ui.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
@@ -153,7 +150,6 @@ jobs:
           --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
 
   windows-focused-regressions:
-    needs: source-gates
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["windows-2022"]'
@@ -173,13 +169,13 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
-        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
+        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
+        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/all.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/all.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
