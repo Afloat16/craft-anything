@@ -1866,14 +1866,8 @@ mod tests {
 
     #[test]
     fn checked_cli_submissions_reject_busy_work_without_queueing_turn_events() {
-        let config = BackendConfig {
-            name: "Fixture".into(),
-            kind: crate::BackendKind::AgentCli,
-            model: "codex".into(),
-            base_url: None,
-            ssh_host: None,
-            enabled: true,
-        };
+        let config =
+            BackendConfig { name: "Fixture".into(), kind: crate::BackendKind::AgentCli, model: "codex".into(), base_url: None, ssh_host: None, enabled: true };
         let mut conversation = CliConversation::new(CliSpec::new(config, BackendOptions::default(), false, None));
         conversation.busy.store(true, Ordering::SeqCst);
         for retry in [false, true] {

@@ -378,11 +378,14 @@ fn two_empty_builder_attempts_return_prepared_notes_but_a_successful_retry_consu
                 assert!(run.take_notes().is_empty(), "an accepted retry's failure must not replay its request");
             }
             _ => {
-                assert_eq!(result.unwrap_err().message, match second {
-                    Second::Empty => EMPTY_TURN,
-                    Second::Refused => "The second prompt was refused.",
-                    _ => "Stopped before accepting another prompt.",
-                });
+                assert_eq!(
+                    result.unwrap_err().message,
+                    match second {
+                        Second::Empty => EMPTY_TURN,
+                        Second::Refused => "The second prompt was refused.",
+                        _ => "Stopped before accepting another prompt.",
+                    }
+                );
                 assert_eq!(run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(), [id], "two empty attempts must return their prepared notes");
             }
         }
@@ -420,14 +423,16 @@ fn refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted() {
 
         let added = worker.added(&mut ws, false, true).unwrap().unwrap();
         let (mut accepted, requests, output) = mailbox_conversation();
-        output.send(AgentEvent::TurnDone {
-            backend: "fixture".into(),
-            input_tokens: 0,
-            output_tokens: 0,
-            tokens_unknown: false,
-            cost_usd: None,
-            cost_is_estimate: false,
-        }).unwrap();
+        output
+            .send(AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            })
+            .unwrap();
         worker.converse_turn(&mut ws, &mut accepted, &added.prompt, retry, false).unwrap();
         assert_eq!(requests.try_recv().unwrap(), (!retry).then(|| added.prompt.clone()));
         drop(added);

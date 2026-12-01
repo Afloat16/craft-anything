@@ -11,6 +11,7 @@ use super::{McpCommand, display_for};
 use crate::model::Stop;
 use crate::{AgentEvent, Conversation, FailureKind, TurnFailure};
 use craft_anything_engine::tools::interaction_tools::CommandShell;
+use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use craft_anything_platform::{RunningProcess, StdinMode};
 use serde_json::{Value, json};

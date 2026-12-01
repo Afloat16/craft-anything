@@ -30,8 +30,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
-        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
+        export LIFECYCLE_SOURCE_SHA=c26589d53a736766a49f993c26aede66dac09f28
+        export LIFECYCLE_SOURCE_TREE=c71b9dbfe93630df5fa456a2acca21b570103b69
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -44,41 +44,7 @@ jobs:
           --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
           --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
 
-  linux-engine-controls:
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
-    with:
-      os: '["ubuntu-24.04"]'
-      toolchain: 1.100.1
-      targets: ''
-      tools: ''
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
-      env: |
-        CARGO_BUILD_JOBS=2
-        CARGO_PROFILE_TEST_DEBUG=0
-        CARGO_INCREMENTAL=0
-      dev-debug: '0'
-      dev-strip: true
-      artifact-name: linux-engine-controls
-      artifact-path: lifecycle-review-logs
-      timeout-minutes: 100
-      gate-timeout-minutes: 95
-      command: |
-        set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
-        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
-        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
-        export CARGO_TERM_COLOR=never
-        mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
-        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-third-review-20261201/engine.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
-        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
-        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
-        python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
-          --mode linux \
-          --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
-          --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
-
+  # Engine causal controls retained from https://github.com/Afloat16/craft-anything/actions/runs/46629871622/job/142581260769; subsequent Engine changes are rustfmt-only.
   linux-ai-controls:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -100,8 +66,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
-        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
+        export LIFECYCLE_SOURCE_SHA=c26589d53a736766a49f993c26aede66dac09f28
+        export LIFECYCLE_SOURCE_TREE=c71b9dbfe93630df5fa456a2acca21b570103b69
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -135,8 +101,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
-        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
+        export LIFECYCLE_SOURCE_SHA=c26589d53a736766a49f993c26aede66dac09f28
+        export LIFECYCLE_SOURCE_TREE=c71b9dbfe93630df5fa456a2acca21b570103b69
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -169,8 +135,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=59d66694bac5513fdac327ae0a809c5a49a41151
-        export LIFECYCLE_SOURCE_TREE=eeba1b2d352fbf143bf2444fef75600ac96ea5bf
+        export LIFECYCLE_SOURCE_SHA=c26589d53a736766a49f993c26aede66dac09f28
+        export LIFECYCLE_SOURCE_TREE=c71b9dbfe93630df5fa456a2acca21b570103b69
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"

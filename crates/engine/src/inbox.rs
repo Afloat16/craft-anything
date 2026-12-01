@@ -756,7 +756,13 @@ impl Inbox {
         let mut finalization_error_since = None;
         loop {
             let interrupted = || {
-                let code = if cancelled() { Some(ErrorCode::Cancelled) } else if start.elapsed() >= timeout { Some(ErrorCode::TimedOut) } else { None };
+                let code = if cancelled() {
+                    Some(ErrorCode::Cancelled)
+                } else if start.elapsed() >= timeout {
+                    Some(ErrorCode::TimedOut)
+                } else {
+                    None
+                };
                 match code {
                     Some(code) => Err(ToolError::new(code, "Waiting ended while another operation held this project.")
                         .with_remediation(format!("No answer was returned and request {id} could not be withdrawn. After the project operation finishes, inspect that pending request and keep any saved reply before asking another question."))),

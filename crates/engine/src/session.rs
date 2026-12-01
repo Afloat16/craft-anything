@@ -581,8 +581,8 @@ mod tests {
             };
             #[cfg(not(unix))]
             let owned = [owned];
-            let standalones = [dir.path().join("standalone.cany"), ws.root.join("other.cany")]
-                .map(|path| Project::create(&path, "Standalone", Purpose::default()).unwrap());
+            let standalones =
+                [dir.path().join("standalone.cany"), ws.root.join("other.cany")].map(|path| Project::create(&path, "Standalone", Purpose::default()).unwrap());
             std::fs::write(ws.root.join(MANIFEST), b"{ incomplete manifest").unwrap();
             let inbox = if outside_inbox {
                 InboxDir { inbox: crate::inbox::Inbox::for_project(&ws, dir.path().join("elsewhere")) }

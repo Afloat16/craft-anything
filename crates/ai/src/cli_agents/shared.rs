@@ -201,13 +201,8 @@ mod tests {
     fn checked_submissions_keep_busy_and_closed_refusals_out_of_the_next_turn() {
         let (commands, requests) = std::sync::mpsc::channel();
         let (report, events) = std::sync::mpsc::channel();
-        let mut conversation = SharedConversation {
-            commands,
-            events,
-            report,
-            busy: Arc::new(AtomicBool::new(true)),
-            session: Arc::new(Mutex::new(Some("saved-session".into()))),
-        };
+        let mut conversation =
+            SharedConversation { commands, events, report, busy: Arc::new(AtomicBool::new(true)), session: Arc::new(Mutex::new(Some("saved-session".into()))) };
         for retry in [false, true] {
             conversation.busy.store(true, Ordering::SeqCst);
             let result = if retry { conversation.try_retry("request") } else { conversation.try_send("request") };

@@ -131,11 +131,8 @@ impl ProjectIdentity {
         self.check_directory(&self.root)?;
         // Before the first coordination file exists, the legacy manifest is the existing
         // rendezvous with a parent deletion. Keep it until project.lock owns the reservation.
-        let _legacy = if self.generation.is_none() && !entry_exists(&self.root.join("inbox").join(RECORD))? {
-            Some(self.lock_legacy(false, wait)?)
-        } else {
-            None
-        };
+        let _legacy =
+            if self.generation.is_none() && !entry_exists(&self.root.join("inbox").join(RECORD))? { Some(self.lock_legacy(false, wait)?) } else { None };
         observed();
         let manifest = Workspace::read_manifest_at(&self.root)?;
         if !self.matches(&manifest) {
@@ -178,8 +175,8 @@ impl ProjectIdentity {
         let path = self.root.join(MANIFEST);
         let (mut file, metadata) = open_regular_file(&path)?;
         lock_file(&file, &path, wait, exclusive)?;
-        let held = Handle::from_file(file.try_clone().map_err(|error| ToolError::io(path.display(), error))?)
-            .map_err(|error| ToolError::io(path.display(), error))?;
+        let held =
+            Handle::from_file(file.try_clone().map_err(|error| ToolError::io(path.display(), error))?).map_err(|error| ToolError::io(path.display(), error))?;
         self.check_directory(&self.root)?;
         if held != Handle::from_path(&path).map_err(|_| changed())? {
             return Err(changed());
