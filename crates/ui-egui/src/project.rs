@@ -4428,7 +4428,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let identity = ws.identity().unwrap().clone();
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let root = ws.root.clone();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
         let shot = d.path().join("shot.png");
@@ -4445,6 +4447,7 @@ mod tests {
         app.state.project_input = "Like this".into();
         app.send_message();
         assert_eq!(app.state.project_input, "Like this", "it waits for the picture");
+        assert!(runs.started().is_empty(), "no run starts before the paste finishes");
         go.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.pending_paste.is_some() && std::time::Instant::now() < deadline {
@@ -4454,6 +4457,14 @@ mod tests {
         assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty(), "the message went");
         assert!(app.jobs.running().any(|j| j.title == "Attach pictures"), "with its picture");
         assert!(app.pasting().is_none(), "a next paste can start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while runs.started().is_empty() && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(runs.started(), std::slice::from_ref(&root), "the pasted picture is sent with an accepted run");
+        assert!(app.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "Like this\n(1 picture attached)")), "{:?}", app.state.feed);
+        app.runs.stop_all();
     }
 
     /// A video goes in the project's prompt box under its own limit: one over 100 MB is refused
@@ -4463,7 +4474,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let root = ws.root.clone();
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
         let wait = |app: &mut CraftApp, done: &dyn Fn(&CraftApp) -> bool| {
@@ -4493,8 +4505,10 @@ mod tests {
             |a: &CraftApp| a.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "It crashes here\n(1 picture and 1 video attached)"));
         wait(&mut app, &sent);
         assert!(sent(&app), "{:?}", app.state.feed);
+        assert_eq!(runs.started(), std::slice::from_ref(&root), "the message and its attachments start an accepted run");
         assert!(root.join("attachments/video-1.mp4").is_file(), "the video is kept in the project like a picture");
         assert!(root.join("attachments/picture-1.png").is_file());
+        app.runs.stop_all();
     }
 
     /// Checking a Make picture finishes after the person opened a project: it still belongs to the
@@ -4526,7 +4540,9 @@ mod tests {
     fn sending_while_pictures_are_checked_waits_for_them() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let root = ws.root.clone();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
         let shot = d.path().join("shot.png");
@@ -4535,6 +4551,7 @@ mod tests {
         app.state.project_input = "Like this".into();
         app.send_message();
         assert_eq!(app.state.project_input, "Like this", "it waits for the picture check");
+        assert!(runs.started().is_empty(), "no run starts before the picture check finishes");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !app.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text().contains("Like this") && t.text().contains("1 picture attached")))
             && std::time::Instant::now() < deadline
@@ -4547,6 +4564,8 @@ mod tests {
             "{:?}",
             app.state.feed
         );
+        assert_eq!(runs.started(), std::slice::from_ref(&root), "the checked picture is sent with an accepted run");
+        app.runs.stop_all();
     }
 
     /// A Send waiting on one project's checks is not sent in another project, and is not lost when
