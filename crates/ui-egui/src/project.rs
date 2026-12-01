@@ -204,7 +204,7 @@ impl CraftApp {
             // The project already has a conversation: keep it, and append the request. The run
             // records the request in the feed when it starts; the app only reads the feed.
             self.state.feed = saved_feed;
-            self.workspace = Some(ws.clone());
+            self.set_workspace(ws.clone());
             self.read_conversation(&ws);
             self.state.feed.push(FeedItem::User(UserItem::Text(request.clone())));
         } else {
@@ -254,6 +254,25 @@ impl CraftApp {
         self.start_run_with(ws, opts);
     }
 
+    /// Keep the installed workspace's captured owner for drafts saved after switching away.
+    pub(crate) fn set_workspace(&mut self, ws: Workspace) {
+        if let Ok(project) = ws.identity() {
+            let previous = self.project_draft_roots.insert(project.root().to_path_buf(), (project.clone(), ws.root.clone()));
+            match previous {
+                Some((owner, root)) if owner != *project => {
+                    self.state.unsent.remove(&root);
+                }
+                Some((_, root)) if root != ws.root && !self.state.unsent.contains_key(&ws.root) => {
+                    if let Some(draft) = self.state.unsent.remove(&root) {
+                        self.state.unsent.insert(ws.root.clone(), draft);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.workspace = Some(ws);
+    }
+
     fn start_run_with(&mut self, ws: Workspace, opts: RunOptions) {
         self.preview = None;
         self.state.screen = Screen::Project;
@@ -269,7 +288,7 @@ impl CraftApp {
             }
             Err(e) => self.state.feed.push(FeedItem::Error { message: e.message, remediation: e.remediation, log: None }),
         }
-        self.workspace = Some(ws);
+        self.set_workspace(ws);
         if self.conversation_jobs.reading.is_some()
             && began
             && let Some(ws) = self.workspace.clone()
@@ -331,7 +350,7 @@ impl CraftApp {
             self.read_conversation(&ws);
             self.load_asked(&ws);
         }
-        self.workspace = Some(ws.clone());
+        self.set_workspace(ws.clone());
         if remember {
             if !self.projects.iter().any(|p| p.root == ws.root) {
                 self.projects.insert(0, ws);
@@ -2973,6 +2992,31 @@ mod tests {
         assert!(same_project(app.workspace.as_ref().unwrap(), &replacement));
         assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("deleted, replaced")));
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_newly_started_projects_inactive_draft_keeps_its_identity_across_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = Workspace::create(directory.path(), "New", "Initial request", TargetRef::None).unwrap();
+        let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut first = app_with_runs(&runs);
+        first.created(project.clone(), "Initial request".into(), "Agent".into(), None, false, Vec::new());
+        assert_eq!(runs.started(), std::slice::from_ref(&project.root), "the new project entered its build without first being opened");
+        first.state.project_input = "An unsent change for the new project".into();
+        first.open_workspace(other);
+        let storage = save_draft_preferences(&mut first);
+        settle_conversation(&mut first);
+        drop(first);
+
+        let mut restarted = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        restarted.load_prefs(Some(&storage));
+        restarted.open_workspace(project);
+        assert_eq!(
+            restarted.state.project_input, "An unsent change for the new project",
+            "a newly started project's inactive draft must recover after restart"
+        );
+        settle_conversation(&mut restarted);
     }
 
     #[test]

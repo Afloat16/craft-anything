@@ -512,7 +512,7 @@ impl Session {
         }
         let Some(bound) = self.ext.get::<crate::inbox::InboxDir>() else { return Ok(None) };
         let Some(root) = bound.inbox.project_root() else { return Ok(None) };
-        if !project_belongs_to(project, root) {
+        if !project_is_workspace_investigation(project, root) {
             return Ok(None);
         }
         Ok(bound.inbox.project_identity()?.cloned())
@@ -539,6 +539,17 @@ fn project_belongs_to(project: &Project, root: &std::path::Path) -> bool {
     crate::workspace::normalized(&project.root).starts_with(root) || crate::workspace::really_inside(root, &project.root)
 }
 
+fn project_is_workspace_investigation(project: &Project, root: &std::path::Path) -> bool {
+    use crate::workspace::{inside, normalized, real_path};
+    let expected = normalized(&root.join("investigation.cany"));
+    let actual = normalized(&project.root);
+    if inside(&expected, &actual) && inside(&actual, &expected) {
+        return true;
+    }
+    let (Some(expected), Some(actual)) = (real_path(&expected), real_path(&actual)) else { return false };
+    inside(&expected, &actual) && inside(&actual, &expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,7 +573,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ws = Workspace::create(dir.path(), "Broken", "Keep it", TargetRef::None).unwrap();
             let owned = Project::create(&ws.investigation_dir(), "Owned", Purpose::default()).unwrap();
-            let standalone = Project::create(&dir.path().join("standalone.cany"), "Standalone", Purpose::default()).unwrap();
+            #[cfg(unix)]
+            let owned = {
+                let alias = dir.path().join("investigation-alias");
+                std::os::unix::fs::symlink(&owned.root, &alias).unwrap();
+                [owned, Project::open(&alias).unwrap()]
+            };
+            #[cfg(not(unix))]
+            let owned = [owned];
+            let standalones =
+                [dir.path().join("standalone.cany"), ws.root.join("other.cany")].map(|path| Project::create(&path, "Standalone", Purpose::default()).unwrap());
             std::fs::write(ws.root.join(MANIFEST), b"{ incomplete manifest").unwrap();
             let inbox = if outside_inbox {
                 InboxDir { inbox: crate::inbox::Inbox::for_project(&ws, dir.path().join("elsewhere")) }
@@ -572,26 +592,30 @@ mod tests {
             let failed = inbox.inbox.project_identity().unwrap_err();
             let mut session = crate::testing::session();
             session.ext.insert(std::sync::Arc::new(inbox));
-            session.open_project(standalone.clone()).unwrap();
-            let item = evidence("standalone despite unrelated inbox failure");
-            session.record(item.clone()).expect("an unrelated failed inbox must not block standalone evidence");
-            assert_eq!(standalone.load_evidence(&item.id).unwrap().id, item.id);
-            let unknown = Unknown::new("Standalone question", "storage", Severity::Medium);
-            session.put_unknown(unknown.clone()).unwrap();
             let target = Target::from_bytes(dir.path().join("fixture.bin"), "fixture.bin".into(), b"fixture".to_vec());
-            session.add_target(target.clone());
-            session.active_mut().unwrap().annotations.comments.insert(1, "standalone annotation".into());
-            session.save_annotations().unwrap();
-            assert_eq!(standalone.load_annotations(&target.sha256).unwrap().comments.get(&1).map(String::as_str), Some("standalone annotation"));
-            session.refresh_project().unwrap();
-            assert!(session.unknown(&unknown.id).is_some());
+            for standalone in standalones {
+                session.open_project(standalone.clone()).unwrap();
+                let item = evidence("standalone despite unrelated inbox failure");
+                session.record(item.clone()).expect("an unrelated failed inbox must not block standalone evidence");
+                assert_eq!(standalone.load_evidence(&item.id).unwrap().id, item.id);
+                let unknown = Unknown::new("Standalone question", "storage", Severity::Medium);
+                session.put_unknown(unknown.clone()).unwrap();
+                session.add_target(target.clone());
+                session.active_mut().unwrap().annotations.comments.insert(1, "standalone annotation".into());
+                session.save_annotations().unwrap();
+                assert_eq!(standalone.load_annotations(&target.sha256).unwrap().comments.get(&1).map(String::as_str), Some("standalone annotation"));
+                session.refresh_project().unwrap();
+                assert!(session.unknown(&unknown.id).is_some());
+            }
 
-            session.open_project(owned).unwrap();
-            assert_eq!(session.record(evidence("owned failure")).unwrap_err().message, failed.message);
-            assert_eq!(session.put_unknown(Unknown::new("Owned question", "storage", Severity::Medium)).unwrap_err().message, failed.message);
-            session.add_target(target);
-            assert_eq!(session.save_annotations().unwrap_err().message, failed.message);
-            assert_eq!(session.refresh_project().unwrap_err().message, failed.message);
+            for owned in owned {
+                session.open_project(owned).unwrap();
+                assert_eq!(session.record(evidence("owned failure")).unwrap_err().message, failed.message);
+                assert_eq!(session.put_unknown(Unknown::new("Owned question", "storage", Severity::Medium)).unwrap_err().message, failed.message);
+                session.add_target(target.clone());
+                assert_eq!(session.save_annotations().unwrap_err().message, failed.message);
+                assert_eq!(session.refresh_project().unwrap_err().message, failed.message);
+            }
         }
     }
 

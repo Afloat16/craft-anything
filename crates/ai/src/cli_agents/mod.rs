@@ -1171,14 +1171,13 @@ impl CliConversation {
         self.session.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn send_prompt(&mut self, text: &str, retry: bool) {
+    fn send_prompt(&mut self, text: &str, retry: bool, report_refusal: bool) -> Result<(), ToolError> {
         if self.busy.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.send(AgentEvent::Error {
-                message: "Still working on the last message.".into(),
-                remediation: Some("Wait for it to finish or press stop.".into()),
-                log: None,
-            });
-            return;
+            let error = ToolError::invalid("Still working on the last message.").with_remediation("Wait for it to finish or press stop.");
+            if report_refusal {
+                let _ = self.tx.send(AgentEvent::Error { message: error.message.clone(), remediation: error.remediation.clone(), log: None });
+            }
+            return Err(error);
         }
         self.stop.reset();
         self.lost.store(false, Ordering::SeqCst);
@@ -1203,11 +1202,15 @@ impl CliConversation {
             });
         });
         if spawned.is_err() {
-            let _ = self.tx.send(AgentEvent::Error { message: "Couldn't start a worker thread.".into(), remediation: None, log: None });
-            end_turn(&self.busy, nothing_done(&self.spec.config.name), |e| {
-                let _ = self.tx.send(e);
-            });
+            let error = ToolError::internal("Couldn't start a worker thread.");
+            self.busy.store(false, Ordering::SeqCst);
+            if report_refusal {
+                let _ = self.tx.send(AgentEvent::Error { message: error.message.clone(), remediation: None, log: None });
+                let _ = self.tx.send(nothing_done(&self.spec.config.name));
+            }
+            return Err(error);
         }
+        Ok(())
     }
 }
 
@@ -1797,7 +1800,11 @@ impl FailureContext {
 
 impl Conversation for CliConversation {
     fn retry(&mut self, text: &str) {
-        self.send_prompt(text, true);
+        let _ = self.send_prompt(text, true, true);
+    }
+
+    fn try_retry(&mut self, text: &str) -> Result<(), ToolError> {
+        self.send_prompt(text, true, false)
     }
 
     fn last_failure(&self) -> Option<TurnFailure> {
@@ -1823,7 +1830,11 @@ impl Conversation for CliConversation {
     /// and the conversation takes the next message before that's sent: whoever reads it may send
     /// the next message at once (a session that wasn't there is followed by a fresh start).
     fn send(&mut self, text: &str) {
-        self.send_prompt(text, false);
+        let _ = self.send_prompt(text, false, true);
+    }
+
+    fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
+        self.send_prompt(text, false, false)
     }
 
     fn poll(&mut self) -> Vec<AgentEvent> {
@@ -1852,6 +1863,27 @@ impl Drop for CliConversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_cli_submissions_reject_busy_work_without_queueing_turn_events() {
+        let config =
+            BackendConfig { name: "Fixture".into(), kind: crate::BackendKind::AgentCli, model: "codex".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut conversation = CliConversation::new(CliSpec::new(config, BackendOptions::default(), false, None));
+        conversation.busy.store(true, Ordering::SeqCst);
+        for retry in [false, true] {
+            let result = if retry { conversation.try_retry("request") } else { conversation.try_send("request") };
+            assert_eq!(result.unwrap_err().code, ErrorCode::BadInput);
+            assert!(conversation.poll().is_empty(), "a checked busy refusal must not leave a turn event behind");
+            assert!(conversation.is_busy(), "the original work remains busy");
+            if retry {
+                conversation.retry("event-only retry");
+            } else {
+                conversation.send("event-only send");
+            }
+            assert!(matches!(conversation.poll().as_slice(), [AgentEvent::Error { .. }]), "event-only callers receive exactly one refusal");
+            assert!(conversation.is_busy());
+        }
+    }
 
     /// #721: Codex's desktop app keeps its CLI in `bin/<build>/codex.exe` and moves it on every
     /// update; a backend set to the old path kept failing on a file that was gone.

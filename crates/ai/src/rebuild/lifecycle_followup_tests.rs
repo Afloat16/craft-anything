@@ -219,28 +219,14 @@ fn unsent_notes_survive_a_busy_cleanup_and_are_consumed_only_after_send() {
     let (tx, rx) = std::sync::mpsc::channel();
     worker.tx = tx;
     let later = Note { id: id + 1, text: "And this later request".into(), shown: "Later request".into(), ..first.clone() };
-    let waiting = worker.notes.clone();
-    let arrived = later.clone();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let until = Instant::now() + Duration::from_secs(10);
-            loop {
-                let mut waiting = waiting.lock().unwrap();
-                if waiting.is_empty() {
-                    waiting.push(arrived);
-                    return;
-                }
-                assert!(Instant::now() < until, "the fixture must observe the drained batch");
-                drop(waiting);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let error = match worker.added(&mut ws, true, true) {
-            Err(error) => error,
-            Ok(_) => panic!("cleanup must wait for the active copy"),
-        };
-        assert_eq!(error.code, ErrorCode::TimedOut);
-    });
+    let pending = worker.take_pending_notes().unwrap();
+    assert!(run.waiting().is_empty(), "the later note arrives after the batch is drained");
+    worker.notes.lock().unwrap().push(later.clone());
+    let error = match worker.prepare_notes(&mut ws, true, true, pending) {
+        Err(error) => error,
+        Ok(_) => panic!("cleanup must wait for the active copy"),
+    };
+    assert_eq!(error.code, ErrorCode::TimedOut);
     drop(copy);
     assert_eq!(run.waiting(), [first.clone(), later.clone()], "failed cleanup restores older notes ahead of new arrivals");
     assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "unsent notes must not appear as delivered");
@@ -256,6 +242,203 @@ fn unsent_notes_survive_a_busy_cleanup_and_are_consumed_only_after_send() {
     drop(added);
     assert!(run.waiting().is_empty(), "an accepted prompt consumes its batch instead of restoring it");
     assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 2, "each accepted note is published once");
+}
+
+#[test]
+fn the_last_claimed_notes_are_acknowledged_when_no_prompt_remains() {
+    use craft_anything_engine::questions::{self, AskedQuestion};
+    use craft_anything_engine::workspace::WebsiteLanguage;
+
+    for stage in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
+        let website = kind("website");
+        website.record_requests(&mut ws, &[]).unwrap();
+        let asked = AskedQuestion { deep: false, ..AskedQuestion::new("What should stay?".into(), "The layout.".into(), true, "Fixture".into(), None, 0) };
+        questions::add(&ws, asked).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Translate the site into German".into(), "Translate the site into German".into(), Vec::new());
+        let note_dir = notes::notes_dir(&ws.inbox_dir());
+        assert_eq!(notes::claim(&note_dir).len(), 1);
+        assert_eq!(questions::untold(&ws, false).len(), 1);
+        let mut worker = notes_worker(&ws, &run);
+        let during_ack = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request: false, held: Mutex::new(None) });
+        let selected: Arc<dyn TargetKind> = if stage == 2 { during_ack.clone() } else { website };
+        worker.self_check = Some((selected, 90.0));
+        if stage == 1 {
+            let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+            worker.relay_read_notes(&mut ws).unwrap();
+            assert!(run.waiting().is_empty());
+            assert!(worker.added(&mut ws, false, true).unwrap().is_none());
+            assert_eq!(worker.pending_read.len(), 1, "busy acknowledgements stay separate from unsent requests");
+            assert!(notes::was_read(&note_dir, id));
+            drop(copy);
+        }
+        if stage == 2 {
+            assert!(worker.added(&mut ws, false, true).unwrap().is_none());
+            assert!(run.waiting().is_empty());
+            assert_eq!(worker.pending_read.len(), 1, "a busy Just-ask acknowledgement must retain its delivered notes");
+            assert!(notes::was_read(&note_dir, id));
+            assert_eq!(questions::untold(&ws, false).len(), 1, "the question is not acknowledged while its reservation is busy");
+            drop(during_ack.held.lock().unwrap().take());
+        }
+        assert!(worker.added(&mut ws, false, true).unwrap().is_none());
+        assert!(worker.pending_read.is_empty(), "a final no-prompt result must acknowledge delivered notes");
+        assert!(!notes::was_read(&note_dir, id));
+        assert!(questions::untold(&ws, false).is_empty(), "the hook also delivered the attached Just-ask answers");
+        if stage != 2 {
+            assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, Some(WebsiteLanguage::Requested { tag: "de".into() }));
+        }
+        assert!(run.take_notes().is_empty(), "acknowledgement never requeues an already delivered note");
+    }
+}
+
+#[test]
+fn two_empty_builder_attempts_return_prepared_notes_but_a_successful_retry_consumes_once() {
+    #[derive(Clone, Copy)]
+    enum Second {
+        Empty,
+        Reply,
+        Refused,
+        Cancelled,
+        AcceptedFailure,
+    }
+    struct EmptyThenReply {
+        attempts: usize,
+        sent: Vec<String>,
+        second: Second,
+    }
+    impl Conversation for EmptyThenReply {
+        fn send(&mut self, text: &str) {
+            let _ = self.try_send(text);
+        }
+        fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
+            self.attempts += 1;
+            if self.attempts == 2 {
+                match self.second {
+                    Second::Refused => return Err(ToolError::invalid("The second prompt was refused.")),
+                    Second::Cancelled => return Err(ToolError::new(ErrorCode::Cancelled, "Stopped before accepting another prompt.")),
+                    _ => {}
+                }
+            }
+            self.sent.push(text.into());
+            Ok(())
+        }
+        fn last_turn_empty(&self) -> bool {
+            matches!(self.second, Second::Empty) || self.sent.len() == 1
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            let mut events = Vec::new();
+            if !self.last_turn_empty() {
+                events.push(if matches!(self.second, Second::AcceptedFailure) {
+                    AgentEvent::Error { message: "The accepted turn failed.".into(), remediation: None, log: None }
+                } else {
+                    AgentEvent::TextDelta { text: "Built it.".into() }
+                });
+            }
+            events.push(AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
+            events
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+    for second in [Second::Empty, Second::Reply, Second::Refused, Second::Cancelled, Second::AcceptedFailure] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Empty turns", "Build it", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Keep the unreceived request".into(), "Keep this request".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        let mut agent = EmptyThenReply { attempts: 0, sent: Vec::new(), second };
+        let result = worker.builder_turn(&mut ws, &mut agent, &added.prompt, false, None, &mut AppFingerprintCache::default());
+        assert_eq!(agent.attempts, 2, "the same builder invocation retries an empty result once");
+        assert_eq!(agent.sent.len(), if matches!(second, Second::Refused | Second::Cancelled) { 1 } else { 2 });
+        assert!(agent.sent.iter().all(|text| text == &added.prompt));
+        drop(added);
+        match second {
+            Second::Reply => {
+                assert_eq!(result.unwrap(), "Built it.");
+                assert!(run.take_notes().is_empty());
+            }
+            Second::AcceptedFailure => {
+                assert_eq!(result.unwrap_err().message, "The accepted turn failed.");
+                assert!(run.take_notes().is_empty(), "an accepted retry's failure must not replay its request");
+            }
+            _ => {
+                assert_eq!(
+                    result.unwrap_err().message,
+                    match second {
+                        Second::Empty => EMPTY_TURN,
+                        Second::Refused => "The second prompt was refused.",
+                        _ => "Stopped before accepting another prompt.",
+                    }
+                );
+                assert_eq!(run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(), [id], "two empty attempts must return their prepared notes");
+            }
+        }
+        assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "one invocation records its accepted request once");
+        assert!(run.returned_notes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted() {
+    use crate::agent::tests::mailbox_conversation;
+
+    for retry in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Refused prompt", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Keep the refused request".into(), "Keep this request".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        let (mut closed, requests, _output) = mailbox_conversation();
+        drop(requests);
+        let error = worker.converse_turn(&mut ws, &mut closed, &added.prompt, retry, false).unwrap_err();
+        assert_eq!(error.message, "The assistant isn't running any more.");
+        assert!(closed.poll().is_empty(), "a checked refusal must not leave turn events for the next attempt");
+        assert!(!closed.is_busy());
+        closed.send("event-only send");
+        assert_eq!(closed.poll().iter().filter(|event| matches!(event, AgentEvent::Error { .. })).count(), 1);
+        closed.retry("event-only retry");
+        assert_eq!(closed.poll().iter().filter(|event| matches!(event, AgentEvent::Error { .. })).count(), 1);
+        drop(added);
+        assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [id], "a locally refused submission must keep its prepared notes");
+        assert!(!events.try_iter().any(|event| matches!(event, RunEvent::Note { .. })));
+
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        let (mut accepted, requests, output) = mailbox_conversation();
+        output
+            .send(AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            })
+            .unwrap();
+        worker.converse_turn(&mut ws, &mut accepted, &added.prompt, retry, false).unwrap();
+        assert_eq!(requests.try_recv().unwrap(), (!retry).then(|| added.prompt.clone()));
+        drop(added);
+        assert!(run.take_notes().is_empty(), "an accepted send or retry consumes its prepared batch");
+        assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+    }
 }
 
 #[test]

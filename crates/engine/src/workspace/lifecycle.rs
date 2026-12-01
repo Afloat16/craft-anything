@@ -4,7 +4,7 @@
 
 use super::{MANIFEST, Manifest, OWN_NAMES, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
-use craft_anything_platform::fs::{open_lock_file, read_file_capped, write_atomic_private};
+use craft_anything_platform::fs::{open_lock_file, open_regular_file, read_file_capped, read_open_file_capped, write_atomic_private};
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -118,7 +118,22 @@ impl ProjectIdentity {
     // Ancestors are already reserved in root-to-leaf order. A parent deletion also uses this
     // entry point for its descendants, without trying to reacquire its own exclusive lock.
     fn reserve_self(&self, terminal: bool, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<ProjectGuard, ToolError> {
+        self.reserve_self_observing(terminal, wait, exclusive, || {})
+    }
+
+    fn reserve_self_observing(
+        &self,
+        terminal: bool,
+        wait: Option<&dyn Fn() -> Result<(), ToolError>>,
+        exclusive: bool,
+        observed: impl FnOnce(),
+    ) -> Result<ProjectGuard, ToolError> {
         self.check_directory(&self.root)?;
+        // Before the first coordination file exists, the legacy manifest is the existing
+        // rendezvous with a parent deletion. Keep it until project.lock owns the reservation.
+        let _legacy =
+            if self.generation.is_none() && !entry_exists(&self.root.join("inbox").join(RECORD))? { Some(self.lock_legacy(false, wait)?) } else { None };
+        observed();
         let manifest = Workspace::read_manifest_at(&self.root)?;
         if !self.matches(&manifest) {
             return Err(changed());
@@ -154,6 +169,29 @@ impl ProjectIdentity {
             return Err(changed());
         }
         Ok(guard)
+    }
+
+    fn lock_legacy(&self, exclusive: bool, wait: Option<&dyn Fn() -> Result<(), ToolError>>) -> Result<std::fs::File, ToolError> {
+        let path = self.root.join(MANIFEST);
+        let (mut file, metadata) = open_regular_file(&path)?;
+        lock_file(&file, &path, wait, exclusive)?;
+        let held =
+            Handle::from_file(file.try_clone().map_err(|error| ToolError::io(path.display(), error))?).map_err(|error| ToolError::io(path.display(), error))?;
+        self.check_directory(&self.root)?;
+        if held != Handle::from_path(&path).map_err(|_| changed())? {
+            return Err(changed());
+        }
+        // Windows enforces an exclusive file lock on other read handles. Validate using the
+        // handle that owns this lock, and reject an atomic replacement of its path as well.
+        let manifest = super::read_manifest(&read_open_file_capped(&mut file, &path, &metadata, u64::MAX)?)?;
+        self.check_directory(&self.root)?;
+        if !self.matches(&manifest) || held != Handle::from_path(&path).map_err(|_| changed())? {
+            return Err(changed());
+        }
+        if manifest.version > super::MANIFEST_VERSION {
+            return Err(newer_project(manifest.version));
+        }
+        Ok(file)
     }
 
     fn check_manifest(&self, guard: &ProjectGuard) -> Result<(), ToolError> {
@@ -220,6 +258,11 @@ pub struct ProjectGuard {
     ancestors: Vec<ProjectGuard>,
 }
 
+pub(super) struct DescendantGuards {
+    _projects: Vec<ProjectGuard>,
+    _legacy: Vec<std::fs::File>,
+}
+
 impl ProjectGuard {
     fn open(root: &Path, create: bool, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<Self, ToolError> {
         let directory = Handle::from_path(root).map_err(|error| ToolError::io(root.display(), error))?;
@@ -246,23 +289,7 @@ impl ProjectGuard {
         }
         let path = inbox.join(LOCK);
         let file = open_lock_file(&path, create)?;
-        let started = Instant::now();
-        loop {
-            match if exclusive { file.try_lock() } else { file.try_lock_shared() } {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
-                    if let Some(interrupted) = wait {
-                        interrupted()?;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(ToolError::new(ErrorCode::TimedOut, "Another operation is using this project.")
-                        .with_remediation("Let its save, copy or deletion finish, then retry."));
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
-            }
-        }
+        lock_file(&file, &path, wait, exclusive)?;
         let coordination =
             Handle::from_file(file.try_clone().map_err(|error| ToolError::io(path.display(), error))?).map_err(|error| ToolError::io(path.display(), error))?;
         let mut guard = Self { root: root.to_path_buf(), directory, coordination, _lock: file, record: None, created_inbox, exclusive, ancestors: Vec::new() };
@@ -284,22 +311,33 @@ impl ProjectGuard {
         Ok(guard)
     }
 
-    fn at(root: &Path, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<Option<Self>, ToolError> {
+    fn coordination_at(root: &Path) -> Result<(bool, bool), ToolError> {
         let inbox = root.join("inbox");
-        let coordinated = match std::fs::symlink_metadata(&inbox) {
-            Ok(metadata) if ordinary_directory(&metadata) => entry_exists(&inbox.join(LOCK))? || entry_exists(&inbox.join(RECORD))?,
-            Ok(_) => false,
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
-            Err(error) => return Err(ToolError::io(inbox.display(), error)),
-        };
-        if !coordinated {
-            // An app or fixture can have an unrelated craft.json. Only a supported legacy
-            // project can initialize a missing reservation; newer identities refuse to do so.
-            let Ok(workspace) = Workspace::open(root) else { return Ok(None) };
-            if workspace.is_read_only() || workspace.manifest.generation.is_some() {
-                return Ok(None);
-            }
-            return workspace.identity()?.reserve_self(true, wait, exclusive).map(Some);
+        match std::fs::symlink_metadata(&inbox) {
+            Ok(metadata) if ordinary_directory(&metadata) => Ok((entry_exists(&inbox.join(LOCK))?, entry_exists(&inbox.join(RECORD))?)),
+            Ok(_) => Ok((false, false)),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok((false, false)),
+            Err(error) => Err(ToolError::io(inbox.display(), error)),
+        }
+    }
+
+    fn legacy_at(root: &Path, has_lock: bool) -> Result<Option<ProjectIdentity>, ToolError> {
+        // A lock-name collision alone is not a Craft project. A recognized legacy manifest
+        // can own an existing lock, or initialize one when a writer first reserves it.
+        let Ok(workspace) = Workspace::open(root) else { return Ok(None) };
+        if workspace.is_read_only() {
+            return if has_lock { Err(newer_project(workspace.manifest.version)) } else { Ok(None) };
+        }
+        if workspace.manifest.generation.is_some() {
+            return if has_lock { Err(invalid_reservation(&root.join("inbox"))) } else { Ok(None) };
+        }
+        Ok(Some(workspace.identity()?.clone()))
+    }
+
+    fn at(root: &Path, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<Option<Self>, ToolError> {
+        let (has_lock, has_record) = Self::coordination_at(root)?;
+        if !has_record {
+            return Self::legacy_at(root, has_lock)?.map(|identity| identity.reserve_self(true, wait, exclusive)).transpose();
         }
         if entry_exists(&root.join(MANIFEST))? {
             let workspace = Workspace::open(root)?;
@@ -309,7 +347,7 @@ impl ProjectGuard {
         // still serializes a creator or cleanup; unknown partial state is not safe to remove.
         let guard = Self::open(root, false, wait, exclusive)?;
         if guard.record.is_none() {
-            return Err(invalid_reservation(&inbox));
+            return Err(invalid_reservation(&root.join("inbox")));
         }
         Ok(Some(guard))
     }
@@ -329,11 +367,11 @@ impl ProjectGuard {
     /// Called with the deleting parent's exclusive reservation, before its terminal record or
     /// any payload changes. Existing children that began before this ancestor was a project
     /// may not hold its shared lock, so also reserve their own coordination files directly.
-    pub(super) fn descendants(paths: &[PathBuf]) -> Result<Vec<Self>, ToolError> {
+    pub(super) fn descendants(paths: &[PathBuf]) -> Result<DescendantGuards, ToolError> {
         let mut pending = paths.to_vec();
         pending.sort();
         pending.reverse();
-        let mut guards = Vec::new();
+        let mut guards = DescendantGuards { _projects: Vec::new(), _legacy: Vec::new() };
         while let Some(root) = pending.pop() {
             let metadata = match std::fs::symlink_metadata(&root) {
                 Ok(metadata) => metadata,
@@ -343,8 +381,40 @@ impl ProjectGuard {
             if !ordinary_directory(&metadata) {
                 continue;
             }
-            if let Some(guard) = Self::at(&root, None, true)? {
-                guards.push(guard);
+            let (has_lock, has_record) = Self::coordination_at(&root)?;
+            if has_record {
+                let guard = Self::open(&root, false, None, true)?;
+                let Some(record) = &guard.record else { return Err(invalid_reservation(&root.join("inbox"))) };
+                if entry_exists(&root.join(MANIFEST))? {
+                    let workspace = Workspace::open(&root)?;
+                    let identity = workspace.identity()?;
+                    identity.check_manifest(&guard)?;
+                    if !record.matches(identity) {
+                        return Err(changed());
+                    }
+                }
+                guards._projects.push(guard);
+            } else if let Some(identity) = Self::legacy_at(&root, has_lock)? {
+                let legacy = identity.lock_legacy(true, None)?;
+                // An initializer may have published its persistent lock while this scan
+                // waited. Release the manifest before waiting on that lock: a live writer
+                // must still be able to read it through another handle on Windows.
+                let path = root.join("inbox").join(LOCK);
+                if entry_exists(&path)? {
+                    let coordination = Handle::from_file(open_lock_file(&path, false)?).map_err(|error| ToolError::io(path.display(), error))?;
+                    drop(legacy);
+                    let guard = Self::open(&root, false, None, true)?;
+                    if guard.coordination != coordination {
+                        return Err(changed());
+                    }
+                    identity.check_manifest(&guard)?;
+                    if guard.record.as_ref().is_some_and(|record| !record.matches(&identity)) {
+                        return Err(changed());
+                    }
+                    guards._projects.push(guard);
+                } else {
+                    guards._legacy.push(legacy);
+                }
             }
             let mut children = Vec::new();
             for entry in std::fs::read_dir(&root).map_err(|error| ToolError::io(root.display(), error))? {
@@ -460,6 +530,26 @@ impl ProjectGuard {
         write_atomic_private(&self.root.join("inbox").join(RECORD), &bytes)?;
         self.record = Some(record);
         Ok(())
+    }
+}
+
+fn lock_file(file: &std::fs::File, path: &Path, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<(), ToolError> {
+    let started = Instant::now();
+    loop {
+        match if exclusive { file.try_lock() } else { file.try_lock_shared() } {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                if let Some(interrupted) = wait {
+                    interrupted()?;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another operation is using this project.")
+                    .with_remediation("Let its save, copy or deletion finish, then retry."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
     }
 }
 
@@ -628,6 +718,81 @@ mod tests {
         let replacement = project(root);
         assert!(replacement.manifest.generation.is_some());
         assert!(first.save().is_err() && second.save().is_err());
+    }
+
+    #[test]
+    fn legacy_descendant_discovery_preserves_payload_and_coordinates_the_first_reservation() {
+        let legacy = |root: &Path| {
+            std::fs::create_dir_all(root).unwrap();
+            let mut manifest = Manifest::new("Legacy child", "Keep these files", TargetRef::None).unwrap();
+            manifest.version = 7;
+            manifest.generation = None;
+            std::fs::write(root.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            Workspace::open(root).unwrap()
+        };
+        let publish_parent = |root: &Path| {
+            let manifest = Manifest::new("Parent", "Keep its existing children", TargetRef::None).unwrap();
+            let guard = ProjectGuard::prepare(root, &manifest).unwrap();
+            Workspace::publish(root.to_path_buf(), manifest, guard).unwrap()
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("parent");
+        let a = legacy(&root.join("app/a"));
+        let z = legacy(&root.join("app/z"));
+        std::fs::write(a.root.join("keep.txt"), b"legacy payload").unwrap();
+        let manifest_before = std::fs::read(a.root.join(MANIFEST)).unwrap();
+        // This reservation predates the parent, so deletion must discover its own lock.
+        let busy = z.reserve().unwrap();
+        let parent = publish_parent(&root);
+        let record_before = std::fs::read(parent.inbox_dir().join(RECORD)).unwrap();
+        assert_eq!(parent.clone().delete().unwrap_err().code, ErrorCode::TimedOut);
+        assert!(!a.inbox_dir().exists(), "a blocked parent deletion must not initialize an earlier legacy descendant");
+        assert_eq!(std::fs::read(a.root.join(MANIFEST)).unwrap(), manifest_before);
+        assert_eq!(std::fs::read(a.root.join("keep.txt")).unwrap(), b"legacy payload");
+        assert_eq!(std::fs::read(parent.inbox_dir().join(RECORD)).unwrap(), record_before);
+        drop(busy);
+        parent.delete().unwrap();
+        assert!(!root.join("app").exists(), "an idle legacy child does not prevent deletion");
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("late-parent");
+        let child = legacy(&root.join("app/child"));
+        let mut parent = None;
+        let guard = child
+            .identity()
+            .unwrap()
+            .reserve_self_observing(false, None, false, || {
+                // The writer has reached initialization before this ancestor is a project,
+                // but has not created its inbox or lock. The existing manifest serializes it.
+                let created = publish_parent(&root);
+                let before = std::fs::read(created.inbox_dir().join(RECORD)).unwrap();
+                let error = created.clone().delete().expect_err("a late parent deletion must wait for the first legacy reservation");
+                assert_eq!(error.code, ErrorCode::TimedOut);
+                assert!(!child.inbox_dir().exists(), "waiting for initialization must not create the child's inbox");
+                assert_eq!(std::fs::read(created.inbox_dir().join(RECORD)).unwrap(), before);
+                parent = Some(created);
+            })
+            .unwrap();
+        guard.check(child.identity().unwrap()).unwrap();
+        assert!(child.inbox_dir().join(RECORD).is_file());
+        drop(guard);
+
+        // In the other order, a scan's read-only reservation prevents a first initializer
+        // that had already passed its ancestor discovery from growing a deleted subtree.
+        let unstarted = legacy(&root.join("app/unstarted"));
+        parent
+            .unwrap()
+            .delete_using(|path| {
+                if path == root.join("app") {
+                    let error = unstarted.identity()?.reserve_self(false, None, false).unwrap_err();
+                    assert_eq!(error.code, ErrorCode::TimedOut);
+                    assert!(!unstarted.inbox_dir().exists());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!root.join("app").exists());
     }
 
     #[test]
