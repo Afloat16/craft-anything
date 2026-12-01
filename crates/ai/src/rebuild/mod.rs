@@ -204,14 +204,18 @@ pub fn preview_queued_user(ws: &Workspace, opts: &RunOptions) -> Result<Option<f
     let shown = if opts.carried_notes.is_empty() {
         opts.shown.as_ref().map(|shown| feed::UserItem::new(shown.clone(), opts.shown_pictures.clone()))
     } else {
-        let notes: Vec<_> = opts.carried_notes.iter().map(|carried| Note {
-            id: carried.id,
-            text: carried.note.text.clone(),
-            shown: carried.note.shown.clone(),
-            pictures: carried.note.pictures.clone(),
-            questions: Vec::new(),
-            added: carried.note.added.unwrap_or(std::time::UNIX_EPOCH),
-        }).collect();
+        let notes: Vec<_> = opts
+            .carried_notes
+            .iter()
+            .map(|carried| Note {
+                id: carried.id,
+                text: carried.note.text.clone(),
+                shown: carried.note.shown.clone(),
+                pictures: carried.note.pictures.clone(),
+                questions: Vec::new(),
+                added: carried.note.added.unwrap_or(std::time::UNIX_EPOCH),
+            })
+            .collect();
         feed::FeedLog::open(ws).preview_initial_request(opts, &notes)?
     };
     ws.identity()?.check_read(&ws.root)?;
@@ -568,7 +572,22 @@ impl RebuildRun {
             })
             .map_err(|e| ToolError::internal(e.to_string()))?;
         let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
-        let run = RebuildRun { rx, stop, inbox, running, preview, notes, returned_notes, initial_note_ids, initial_user, clean_room, feed, root, started: Instant::now(), activity };
+        let run = RebuildRun {
+            rx,
+            stop,
+            inbox,
+            running,
+            preview,
+            notes,
+            returned_notes,
+            initial_note_ids,
+            initial_user,
+            clean_room,
+            feed,
+            root,
+            started: Instant::now(),
+            activity,
+        };
         Ok(run)
     }
 
@@ -2040,9 +2059,7 @@ impl Worker {
                     return Err(error);
                 }
             }
-            let submitted = self.stop.check().and_then(|()| {
-                if retry { agent.try_retry(text) } else { agent.try_send(text) }
-            });
+            let submitted = self.stop.check().and_then(|()| if retry { agent.try_retry(text) } else { agent.try_send(text) });
             if let Err(error) = submitted {
                 // Conversation's checked-send contract guarantees this is a local refusal.
                 // A failed rollback remains uncertain to both current and future readers.

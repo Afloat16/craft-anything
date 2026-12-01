@@ -33,7 +33,9 @@ fn carried_notes_survive_preflight_and_refusal_until_the_initial_prompt_is_accep
         }
         fn answer_consent(&mut self, _: &str, _: bool) {}
         fn stop(&mut self) {}
-        fn is_busy(&self) -> bool { false }
+        fn is_busy(&self) -> bool {
+            false
+        }
     }
 
     for durable in [false, true] {
@@ -75,8 +77,12 @@ fn carried_notes_survive_preflight_and_refusal_until_the_initial_prompt_is_accep
         std::fs::create_dir(ws.root.join(BUILD_PROGRESS_FILE)).unwrap();
         let entry = crate::BackendEntry {
             config: crate::BackendConfig {
-                name: "Unused".into(), kind: BackendKind::AgentCli, model: "unused".into(),
-                base_url: None, ssh_host: None, enabled: true,
+                name: "Unused".into(),
+                kind: BackendKind::AgentCli,
+                model: "unused".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
             },
             options: Default::default(),
         };
@@ -109,7 +115,10 @@ fn carried_notes_survive_preflight_and_refusal_until_the_initial_prompt_is_accep
                 drop(pending);
                 assert!(run.waiting().is_empty());
                 if durable {
-                    assert!(recover_notes(&ws, &run.inbox, false, std::slice::from_ref(&carried)).is_err(), "accepted but unsettled initial prompts cannot automatically replay");
+                    assert!(
+                        recover_notes(&ws, &run.inbox, false, std::slice::from_ref(&carried)).is_err(),
+                        "accepted but unsettled initial prompts cannot automatically replay"
+                    );
                 }
                 let returned = worker.give_back_taken(&ws, ToolError::new(ErrorCode::ProgramFailed, "The accepted turn was empty."));
                 assert_eq!(returned.code, ErrorCode::ProgramFailed);
@@ -126,7 +135,6 @@ fn carried_notes_survive_preflight_and_refusal_until_the_initial_prompt_is_accep
         );
     }
 }
-
 
 #[test]
 fn an_accepted_memory_only_note_is_not_returned_when_its_feed_cannot_be_saved() {
@@ -165,9 +173,7 @@ fn an_accepted_memory_only_note_is_not_returned_when_its_feed_cannot_be_saved() 
     let mut worker = notes_worker(&ws, &run);
     let added = worker.added(&mut ws, false, true).unwrap().unwrap();
     let mut agent = Accepted { feed: ws.root.join(feed::FEED_FILE), sent: 0 };
-    let error = worker
-        .turn_with_wait(&mut ws, &mut agent, &added.prompt, false, Some("A fresh prompt".into()), |_, _| panic!("no retry is due"))
-        .unwrap_err();
+    let error = worker.turn_with_wait(&mut ws, &mut agent, &added.prompt, false, Some("A fresh prompt".into()), |_, _| panic!("no retry is due")).unwrap_err();
     assert_ne!(error.code, ErrorCode::ProgramFailed, "a storage error retains its local cause");
     assert!(worker.accepted_in_turn);
     assert_eq!(agent.sent, 1);
@@ -261,10 +267,7 @@ fn a_restarted_worker_finishes_only_the_hook_answers_actually_delivered_and_keep
         let directory = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(directory.path(), "Hook recovery", "Rebuild this website in French", TargetRef::None).unwrap();
         kind("website").record_requests(&mut ws, &[]).unwrap();
-        let first = AskedQuestion {
-            deep: false,
-            ..AskedQuestion::new("Which part stays?".into(), "The header.".into(), true, "Fixture".into(), None, 0)
-        };
+        let first = AskedQuestion { deep: false, ..AskedQuestion::new("Which part stays?".into(), "The header.".into(), true, "Fixture".into(), None, 0) };
         questions::add(&ws, first.clone()).unwrap();
         let run = bare_run(&ws);
         let id = run.add_note("Translate the site into German".into(), "Translate the site into German".into(), Vec::new());
@@ -290,10 +293,8 @@ fn a_restarted_worker_finishes_only_the_hook_answers_actually_delivered_and_keep
         drop(copy);
         drop(busy.held.lock().unwrap().take());
 
-        let second = AskedQuestion {
-            deep: false,
-            ..AskedQuestion::new("What changed afterwards?".into(), "Keep the footer.".into(), true, "Fixture".into(), None, 0)
-        };
+        let second =
+            AskedQuestion { deep: false, ..AskedQuestion::new("What changed afterwards?".into(), "Keep the footer.".into(), true, "Fixture".into(), None, 0) };
         questions::add(&ws, second.clone()).unwrap();
         let restarted = bare_run(&ws);
         let recovered = recover_notes(&ws, &restarted.inbox, false, &[]).unwrap();
@@ -1145,10 +1146,7 @@ fn cancellation_during_a_post_turn_scan_returns_the_accepted_notes_and_their_ans
     let settled = recover_notes(&ws, &restarted.inbox, false, &[]).unwrap();
     assert!(settled.waiting.is_empty() && settled.read.is_empty(), "a successful resend consumes the returned durable record");
     assert_eq!(next_events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 0, "resending the same delivery cannot add a second row");
-    assert_eq!(
-        feed::load(&ws).iter().filter(|item| matches!(item, feed::FeedItem::User(user) if user.text() == expected.shown)).count(),
-        1
-    );
+    assert_eq!(feed::load(&ws).iter().filter(|item| matches!(item, feed::FeedItem::User(user) if user.text() == expected.shown)).count(), 1);
 }
 
 #[test]

@@ -145,7 +145,15 @@ pub(super) struct FeedLog {
 impl FeedLog {
     pub(super) fn open(ws: &Workspace) -> FeedLog {
         let activity = Arc::new(Activity::new(vec![ws.app_dir(), ws.root.clone()]));
-        FeedLog { root: ws.root.clone(), workspace: ws.clone(), feed: load_for_write(ws), unconfirmed_notes: HashSet::new(), saved_at: None, activity, log: ActivityFile::for_project(ws) }
+        FeedLog {
+            root: ws.root.clone(),
+            workspace: ws.clone(),
+            feed: load_for_write(ws),
+            unconfirmed_notes: HashSet::new(),
+            saved_at: None,
+            activity,
+            log: ActivityFile::for_project(ws),
+        }
     }
 
     pub(super) fn activity(&self) -> Arc<Activity> {
@@ -374,11 +382,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let ws = Workspace::create(directory.path(), "Carried display", "Build it", TargetRef::None).unwrap();
         let first = Note {
-            id: 71, text: "Same words".into(), shown: "Same words".into(), pictures: Vec::new(), questions: Vec::new(),
+            id: 71,
+            text: "Same words".into(),
+            shown: "Same words".into(),
+            pictures: Vec::new(),
+            questions: Vec::new(),
             added: std::time::UNIX_EPOCH + Duration::from_secs(7),
         };
         let mut opts = RunOptions {
-            message: Some(first.text.clone()), shown: Some(first.shown.clone()),
+            message: Some(first.text.clone()),
+            shown: Some(first.shown.clone()),
             carried_notes: vec![notes::Carried::from(&first)],
             carried_display: Some(CarriedDisplay { request: None, asked: first.added }),
             ..RunOptions::default()
@@ -390,10 +403,8 @@ mod tests {
         let rows = |log: &FeedLog| log.items().iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Same words")).count();
         assert_eq!(rows(&log), 1, "a retained-only Continue does not repeat a displayed note");
 
-        opts.carried_display = Some(CarriedDisplay {
-            request: Some(UserItem::new("Same words".into(), Vec::new())),
-            asked: first.added + Duration::from_secs(2),
-        });
+        opts.carried_display =
+            Some(CarriedDisplay { request: Some(UserItem::new("Same words".into(), Vec::new())), asked: first.added + Duration::from_secs(2) });
         let _ = log.persist_initial_request(&opts, std::slice::from_ref(&first)).unwrap();
         assert_eq!(rows(&log), 2, "a genuinely new user request is not deduplicated by equal text");
         let second = Note { id: first.id + 1, added: first.added + Duration::from_secs(3), ..first.clone() };
@@ -409,7 +420,6 @@ mod tests {
         let _ = log.persist_initial_request(&opts, &[first, second]).unwrap();
         assert!(log.items().is_empty(), "clearing a displayed request does not invite its retained notes to recreate it");
     }
-
 
     #[test]
     fn a_stale_note_publisher_keeps_another_writers_cleared_delivery_hidden() {

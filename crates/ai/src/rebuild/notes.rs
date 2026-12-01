@@ -100,8 +100,8 @@ impl SavedNote {
 
 fn load_note(path: &Path) -> Result<SavedNote, ToolError> {
     let bytes = std::fs::read(path).map_err(|error| ToolError::io(path.display(), error))?;
-    let saved: SavedNote = serde_json::from_slice(&bytes)
-        .map_err(|error| ToolError::invalid(format!("Couldn't read the saved note in {}: {error}", path.display())))?;
+    let saved: SavedNote =
+        serde_json::from_slice(&bytes).map_err(|error| ToolError::invalid(format!("Couldn't read the saved note in {}: {error}", path.display())))?;
     if saved.version > 1 {
         return Err(ToolError::invalid(format!("The saved note in {} needs a newer version of Craft Anything; it was left unchanged.", path.display())));
     }
@@ -132,23 +132,12 @@ pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result
     hand_over_with_questions(dir, id, text, left, &[])
 }
 
-pub(super) fn hand_over_with_questions(
-    dir: &Path,
-    id: u64,
-    text: &str,
-    left: Option<&Left>,
-    questions: &[AskedQuestion],
-) -> Result<(), ToolError> {
+pub(super) fn hand_over_with_questions(dir: &Path, id: u64, text: &str, left: Option<&Left>, questions: &[AskedQuestion]) -> Result<(), ToolError> {
     std::fs::create_dir_all(dir).map_err(|error| ToolError::io(dir.display(), error))?;
-    save_note(&pending(dir, id), &SavedNote {
-        version: 1,
-        id,
-        text: text.into(),
-        left: left.cloned(),
-        questions: questions.to_vec(),
-        prompt: false,
-        returned: false,
-    })
+    save_note(
+        &pending(dir, id),
+        &SavedNote { version: 1, id, text: text.into(), left: left.cloned(), questions: questions.to_vec(), prompt: false, returned: false },
+    )
 }
 
 /// State recovered under the original project's reservation, before another builder starts.
@@ -179,7 +168,9 @@ pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<Recovery, ToolE
         let Some((id, state)) = [(".sending.json", 0), (".read.json", 1), (".prompt.json", 2), (".json", 3)]
             .into_iter()
             .find_map(|(suffix, state)| name.strip_suffix(suffix).and_then(|id| id.parse::<u64>().ok()).map(|id| (id, state)))
-        else { continue };
+        else {
+            continue;
+        };
         // Inspect uncertainty before carried-note filtering or any cleanup.
         if state == 0 {
             return Err(uncertain(&entry.path()));
@@ -257,15 +248,10 @@ pub(super) fn refresh_waiting(dir: &Path, note: &super::Note, text: &str, return
         return Ok(()); // The carried request may have been memory-only from the start.
     };
     let left = Carried::from(note);
-    save_note(&path, &SavedNote {
-        version: 1,
-        id: note.id,
-        text: text.into(),
-        left: Some(left.note),
-        questions: note.questions.clone(),
-        prompt: false,
-        returned,
-    })
+    save_note(
+        &path,
+        &SavedNote { version: 1, id: note.id, text: text.into(), left: Some(left.note), questions: note.questions.clone(), prompt: false, returned },
+    )
 }
 
 /// A returned batch may already have been prepared and explicitly refused. Do not create
@@ -288,15 +274,18 @@ pub(super) fn return_taken(dir: &Path, note: &super::Note) -> Result<(), ToolErr
     }
     std::fs::create_dir_all(dir).map_err(|error| ToolError::io(dir.display(), error))?;
     let left = Carried::from(note);
-    save_note(&read(dir, note.id), &SavedNote {
-        version: 1,
-        id: note.id,
-        text: note.text.clone(),
-        left: Some(left.note),
-        questions: note.questions.clone(),
-        prompt: false,
-        returned: true,
-    })
+    save_note(
+        &read(dir, note.id),
+        &SavedNote {
+            version: 1,
+            id: note.id,
+            text: note.text.clone(),
+            left: Some(left.note),
+            questions: note.questions.clone(),
+            prompt: false,
+            returned: true,
+        },
+    )
 }
 
 /// The notes an earlier run left waiting (the app closed before the builder took them, #1620),

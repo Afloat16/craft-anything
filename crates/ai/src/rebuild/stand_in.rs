@@ -51,14 +51,18 @@ impl StandIns {
                     user
                 })
             } else {
-                let notes: Vec<_> = opts.carried_notes.iter().map(|carried| Note {
-                    id: carried.id,
-                    text: carried.note.text.clone(),
-                    shown: carried.note.shown.clone(),
-                    pictures: carried.note.pictures.clone(),
-                    questions: Vec::new(),
-                    added: carried.note.added.unwrap_or(std::time::UNIX_EPOCH),
-                }).collect();
+                let notes: Vec<_> = opts
+                    .carried_notes
+                    .iter()
+                    .map(|carried| Note {
+                        id: carried.id,
+                        text: carried.note.text.clone(),
+                        shown: carried.note.shown.clone(),
+                        pictures: carried.note.pictures.clone(),
+                        questions: Vec::new(),
+                        added: carried.note.added.unwrap_or(std::time::UNIX_EPOCH),
+                    })
+                    .collect();
                 feed.lock().unwrap_or_else(PoisonError::into_inner).persist_initial_request(&opts, &notes)?
             };
             all.lock().unwrap_or_else(PoisonError::into_inner).push(Handle {
