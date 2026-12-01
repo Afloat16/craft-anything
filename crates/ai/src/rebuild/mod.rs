@@ -597,6 +597,26 @@ impl RebuildRun {
         Ok(notes.into_iter().filter(|note| !read.contains(&note.id)).collect())
     }
 
+    /// Inspect a finished run's unreceived notes without transferring their ownership.
+    /// A caller can keep them here until a following request has actually been accepted.
+    pub fn try_pending_notes(&self) -> Result<Vec<Note>, ToolError> {
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        if notes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = read_note_ids(&self.inbox, &notes, &returned)?;
+        Ok(notes.iter().filter(|note| !read.contains(&note.id)).cloned().collect())
+    }
+
+    /// Commit only the inspected notes a following request accepted. Later arrivals stay put.
+    pub fn acknowledge_notes(&self, ids: &[u64]) {
+        let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.retain(|note| !ids.contains(&note.id));
+        returned.retain(|id| !ids.contains(id));
+    }
+
     pub fn poll(&mut self) -> Vec<RunEvent> {
         self.rx.try_iter().collect()
     }
@@ -1026,8 +1046,8 @@ impl Worker {
 
     fn prepare_notes(&mut self, ws: &mut Workspace, deep: bool, sees_pictures: bool, pending: PendingNotes) -> Result<Option<AddedNotes>, ToolError> {
         let mut notes = pending.notes.lock().unwrap_or_else(PoisonError::into_inner);
-        // Removing a pending file wins ownership against the hook's rename. A hook that won
-        // first keeps its read marker and is acknowledged by the relay, never this prompt.
+        // Moving a pending file wins ownership against the hook's rename while keeping the
+        // unaccepted prompt durable. A hook that won first is acknowledged, never resent.
         let read = self.inbox.with_reservation(|inbox| {
             let dir = notes::notes_dir(inbox);
             let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1513,6 +1533,7 @@ impl Worker {
             1 => summary.push_str(" 1 question about the original is still open."),
             n => summary.push_str(&format!(" {n} questions about the original are still open.")),
         }
+        self.finish_read_notes(ws)?;
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
         if matches!(ws.manifest.target, TargetRef::Website { .. }) {
@@ -1704,7 +1725,15 @@ impl Worker {
                 Err(error) if attempt > 0 && !self.accepted_in_turn => return Err(self.give_back_taken(ws, error)),
                 result => result?,
             };
-            if !agent.last_turn_empty() || before.is_none() || scan(ws, &self.stop).ok() != before {
+            if !agent.last_turn_empty() || before.is_none() {
+                return Ok(reply);
+            }
+            let after = match scan(ws, &self.stop) {
+                Ok(fingerprint) => Some(fingerprint),
+                Err(error) if error.code == ErrorCode::Cancelled => return Err(self.give_back_taken(ws, error)),
+                Err(_) => None,
+            };
+            if after != before {
                 return Ok(reply);
             }
             if attempt + 1 < EMPTY_TURN_TRIES {
@@ -1758,7 +1787,9 @@ impl Worker {
                 return result.map_err(|error| self.give_back_taken(ws, error));
             }
             restarting_lost = false;
-            let lost = result.is_err() && agent.session_lost();
+            // Only an adapter-reported turn failure can rebuild its session, not a local
+            // receipt, cancellation, or project error beside an older session-lost flag.
+            let lost = result.as_ref().is_err_and(|error| error.code == ErrorCode::ProgramFailed) && agent.session_lost();
             if lost {
                 // The id is for a session this computer doesn't have: never ask for it again.
                 Self::remember_session(ws, None, deep).map_err(|e| self.give_back_taken(ws, e))?;
@@ -1849,13 +1880,33 @@ impl Worker {
     ) -> Result<String, ToolError> {
         self.accepted_in_turn = false;
         self.stop.check()?;
-        if retry {
-            agent.try_retry(text)?;
+        let mut accepted = false;
+        let result = if let Some(pending) = self.sending_notes.clone() {
+            // A copy cannot slip between local acceptance and its durable receipt. The
+            // adapter only accepts the turn here; polling and project bookkeeping happen
+            // after this reservation is released.
+            self.inbox.with_reservation(|inbox| {
+                self.stop.check()?;
+                if retry { agent.try_retry(text)? } else { agent.try_send(text)? }
+                accepted = true;
+                let mut failed = None;
+                for note in pending.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+                    if let Err(error) = notes::accept_prompt(&notes::notes_dir(inbox), note.id) {
+                        failed.get_or_insert(error);
+                    }
+                }
+                failed.map_or(Ok(()), Err)
+            })
         } else {
-            agent.try_send(text)?;
+            let result = if retry { agent.try_retry(text) } else { agent.try_send(text) };
+            accepted = result.is_ok();
+            result
+        };
+        self.accepted_in_turn = accepted;
+        if accepted {
+            self.sent_notes(ws);
         }
-        self.accepted_in_turn = true;
-        self.sent_notes(ws);
+        result?;
         let mut reply = String::new();
         let mut failed = None;
         let mut said = HashMap::new();
@@ -2050,6 +2101,20 @@ impl Worker {
         let read = std::mem::take(&mut self.pending_read);
         resume_ghidra(ws, &read);
         Ok(())
+    }
+
+    /// A successful finish must include the last hook delivery's settings and answers.
+    /// Active turns may defer a busy acknowledgement; the terminal boundary waits for it.
+    fn finish_read_notes(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
+        while !self.pending_read.is_empty() {
+            self.stop.check()?;
+            self.acknowledge_read_notes(ws)?;
+            if !self.pending_read.is_empty() {
+                self.stop.check()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        self.stop.check()
     }
 
     fn relay_inbox(&mut self) {

@@ -712,7 +712,8 @@ fn a_note_written_for_the_hook_carries_its_answers() {
     // The hook already delivered this request. Finishing before relay must not send it again.
     // Handoff leaves the claim marker and question acknowledgement unchanged.
     run.running.store(false, Ordering::SeqCst);
-    assert!(run.take_notes().is_empty(), "a hook-delivered note is not a request for the next run");
+    assert!(run.try_take_notes().unwrap().is_empty(), "a hook-delivered note is not a request for the next run");
+    assert!(run.waiting().is_empty(), "successful handoff removes the delivered note from the queue");
     assert!(notes::was_read(&dir, id), "finished-run handoff keeps the hook's claim");
     assert_eq!(questions::untold(&ws, false).len(), 1, "handoff itself does not acknowledge the attached answers");
 }
