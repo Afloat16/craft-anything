@@ -27,8 +27,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=55c71aab6c779fa10db16e191b208d076ee9b0ff
-        export LIFECYCLE_SOURCE_TREE=59d801c9463ae43f5ccb2108947c27de41621455
+        export LIFECYCLE_SOURCE_SHA=dd62d5fbfe49a6a5e60248197622a3e17ce55013
+        export LIFECYCLE_SOURCE_TREE=5821a897647f7fe27e08b99765ce715e8d918b96
         export CARGO_TERM_COLOR=never
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
@@ -185,8 +185,8 @@ jobs:
       gate-timeout-minutes: 55
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=55c71aab6c779fa10db16e191b208d076ee9b0ff
-        export LIFECYCLE_SOURCE_TREE=59d801c9463ae43f5ccb2108947c27de41621455
+        export LIFECYCLE_SOURCE_SHA=dd62d5fbfe49a6a5e60248197622a3e17ce55013
+        export LIFECYCLE_SOURCE_TREE=5821a897647f7fe27e08b99765ce715e8d918b96
         export CARGO_TERM_COLOR=never
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
@@ -195,18 +195,150 @@ jobs:
         git diff --exit-code HEAD
         git rev-parse HEAD 'HEAD^{tree}'
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-validation-logs"
-        cargo test --locked -p craft-anything-engine --lib workspace::lifecycle::tests::a_relative_inbox_keeps_the_project_identity_through_delivery_and_recreation -- --exact --nocapture --test-threads=1 2>&1 | tee "$GITHUB_WORKSPACE/lifecycle-validation-logs/relative-inbox-positive.log"
         python - <<'PY'
+        import json
         import os
         from pathlib import Path
         import re
-        output = (Path(os.environ["GITHUB_WORKSPACE"]) / "lifecycle-validation-logs/relative-inbox-positive.log").read_text(encoding="utf-8")
-        if not re.search(r"test result: ok\. 1 passed; 0 failed;", output):
-            raise RuntimeError("relative inbox positive control did not execute and pass exactly one test")
+        import subprocess
+
+        def run_logged(name, command, header):
+            print(f"::group::{name}", flush=True)
+            print(header, flush=True)
+            lines = []
+            with (logs / f"{name}.log").open("w", encoding="utf-8") as output:
+                output.write(header + "\n")
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as process:
+                    for line in process.stdout:
+                        print(line, end="", flush=True)
+                        output.write(line)
+                        lines.append(line)
+                    status = process.wait()
+            print(f"exit status: {status}", flush=True)
+            print("::endgroup::", flush=True)
+            return status, "".join(lines)
+        source_sha = os.environ["LIFECYCLE_SOURCE_SHA"]
+        source_tree = os.environ["LIFECYCLE_SOURCE_TREE"]
+        logs = Path(os.environ["GITHUB_WORKSPACE"]) / "lifecycle-validation-logs"
+        header = f"Source SHA: {source_sha}\nSource tree: {source_tree}"
+        results = []
+        selector = "workspace::lifecycle::tests::a_relative_inbox_keeps_the_project_identity_through_delivery_and_recreation"
+        status, output = run_logged("relative-inbox-positive", ["cargo", "test", "--locked", "-p", "craft-anything-engine", "--lib", selector, "--", "--exact", "--nocapture", "--test-threads=1"], header)
+        positive = status == 0 and selector in output and bool(re.search(r"test result: ok\. 1 passed; 0 failed;", output))
+        results.append({"check": "relative inbox", "exit": status, "passed": positive})
+
+        # A failed full test run remains a gate failure, but must not hide clippy's result.
+        status, output = run_logged("engine-full", ["cargo", "test", "--locked", "--no-fail-fast", "-p", "craft-anything-engine", "--", "--test-threads=2"], header)
+        results.append({"check": "complete engine tests", "exit": status, "passed": status == 0})
+        command = ["cargo", "clippy", "--locked"]
+        for crate in ["craft-anything-engine", "craft-anything-ai", "craft-anything-mcp", "craft-anything-ui-egui", "craft-anything-cli"]:
+            command.extend(["-p", crate])
+        command.extend(["--all-targets", "--", "-D", "warnings"])
+        status, output = run_logged("five-crate-clippy", command, header)
+        results.append({"check": "five crate clippy", "exit": status, "passed": status == 0})
+
+        # Run all source checks even if tests or clippy failed. Nothing is excluded or marked passed.
+        status, output = run_logged("source-diff", ["git", "diff", "--exit-code", "HEAD"], header)
+        results.append({"check": "unchanged tracked source", "exit": status, "passed": status == 0})
+        status, output = run_logged("source-head", ["git", "rev-parse", "HEAD"], header)
+        results.append({"check": "exact source SHA", "exit": status, "passed": status == 0 and output.strip() == source_sha})
+        status, output = run_logged("source-tree", ["git", "write-tree"], header)
+        results.append({"check": "exact source tree", "exit": status, "passed": status == 0 and output.strip() == source_tree})
+        (logs / "source-results.json").write_text(json.dumps({"source_sha": source_sha, "source_tree": source_tree, "results": results}, indent=2) + "\n", encoding="utf-8")
+        for result in results:
+            print(f"{result['check']}: {'PASS' if result['passed'] else 'FAIL'} (exit {result['exit']})", flush=True)
+        raise SystemExit(0 if all(result["passed"] for result in results) else 1)
         PY
-        cargo test --locked --no-fail-fast -p craft-anything-engine -- --test-threads=2
-        cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
+  windows-main-baseline:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: project-lifecycle-windows-baseline
+      artifact-path: lifecycle-windows-baseline-logs
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_BASELINE_SHA=5eb87e3054d17131b8433beebda273595a3c7a78
+        export LIFECYCLE_BASELINE_TREE=9e169791a16db36e40604216ca7d42728705bfca
+        export CARGO_TERM_COLOR=never
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_BASELINE_SHA"
+        git checkout --detach "$LIFECYCLE_BASELINE_SHA"
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_BASELINE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$LIFECYCLE_BASELINE_TREE"
         git diff --exit-code HEAD
-        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
-        test "$(git write-tree)" = "$LIFECYCLE_SOURCE_TREE"
         git rev-parse HEAD 'HEAD^{tree}'
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-windows-baseline-logs"
+        python - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import re
+        import subprocess
+
+        def run_logged(name, command, header):
+            print(f"::group::{name}", flush=True)
+            print(header, flush=True)
+            lines = []
+            with (logs / f"{name}.log").open("w", encoding="utf-8") as output:
+                output.write(header + "\n")
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as process:
+                    for line in process.stdout:
+                        print(line, end="", flush=True)
+                        output.write(line)
+                        lines.append(line)
+                    status = process.wait()
+            print(f"exit status: {status}", flush=True)
+            print("::endgroup::", flush=True)
+            return status, "".join(lines)
+        baseline_sha = os.environ["LIFECYCLE_BASELINE_SHA"]
+        baseline_tree = os.environ["LIFECYCLE_BASELINE_TREE"]
+        logs = Path(os.environ["GITHUB_WORKSPACE"]) / "lifecycle-windows-baseline-logs"
+        header = f"Baseline SHA: {baseline_sha}\nBaseline tree: {baseline_tree}"
+        results = []
+        cases = [{'name': 'readonly-command-classification',
+          'target': ['--lib'],
+          'selector': 'tools::interaction_tools::tests::a_command_that_only_reads_the_projects_records_is_a_command_and_one_that_may_write_them_is_not',
+          'messages': ['grep -n "routes" craft.json', 'left: [System]', 'right: [Commands]']},
+         {'name': 'indirect-delete-classification',
+          'target': ['--lib'],
+          'selector': 'tools::interaction_tools::tests::auto_mode_refuses_a_moved_or_indirect_delete',
+          'messages': ['rm -rf reports/v\\ictim']},
+         {'name': 'deep-stop-wait',
+          'target': ['--test', 'deep_stop_for'],
+          'selector': 'stopping_it_for_its_project_ends_it_and_keeps_the_project',
+          'messages': ['the analysis never began waiting']}]
+
+        # These are three diagnostic reproductions, not a passing main test suite.
+        for case in cases:
+            command = ["cargo", "test", "--locked", "-p", "craft-anything-engine", *case["target"], case["selector"], "--", "--exact", "--nocapture", "--test-threads=1"]
+            status, output = run_logged(case["name"], command, header)
+            compiler_failure = re.search(r"error\[E\d+\]|error: could not compile|error: linking with", output)
+            one_test = re.search(r"(?m)^running 1 test\s*$", output)
+            one_failed = re.search(r"test result: FAILED\. 0 passed; 1 failed;", output)
+            named_failure = re.search(r"(?m)^\s+" + re.escape(case["selector"]) + r"\s*$", output)
+            reproduced = status == 101 and not compiler_failure and bool(one_test and one_failed and named_failure) and "panicked at" in output and all(message in output for message in case["messages"])
+            results.append({"case": case["name"], "selector": case["selector"], "exit": status, "baseline_reproduced": reproduced})
+            print(f"{'baseline reproduced' if reproduced else 'BASELINE NOT REPRODUCED'}: {case['selector']}", flush=True)
+
+        status, output = run_logged("baseline-diff", ["git", "diff", "--exit-code", "HEAD"], header)
+        clean = status == 0
+        status, output = run_logged("baseline-head", ["git", "rev-parse", "HEAD"], header)
+        clean = clean and status == 0 and output.strip() == baseline_sha
+        status, output = run_logged("baseline-tree", ["git", "write-tree"], header)
+        clean = clean and status == 0 and output.strip() == baseline_tree
+        (logs / "baseline-results.json").write_text(json.dumps({"baseline_sha": baseline_sha, "baseline_tree": baseline_tree, "source_unchanged": clean, "results": results}, indent=2) + "\n", encoding="utf-8")
+        if not clean or not all(result["baseline_reproduced"] for result in results):
+            raise SystemExit("Expected main assertion failures were not all reproduced on the exact baseline")
+        print("All three specified assertion failures reproduced on main; this diagnostic did not run the complete main suite.", flush=True)
+        PY

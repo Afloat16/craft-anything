@@ -958,7 +958,8 @@ mod tests {
         for params in [json!({"wait_minutes": 1}), json!({"project": current.root, "wait_minutes": 1})] {
             let cancel = CancelToken::default();
             // Bound the failing version too: a check that was incorrectly posted must not wait.
-            let stop = |_: craft_anything_engine::tool::Progress| cancel.cancel();
+            let stop_token = cancel.clone();
+            let stop = move |_: craft_anything_engine::tool::Progress| stop_token.cancel();
             let error = e.call("rebuild_check", params, CallOptions::new(Caller::Mcp).with_cancel(cancel.clone()).with_progress(&stop)).unwrap_err();
             assert_eq!(error.code, ErrorCode::FileChanged);
             assert!(error.message.contains("deleted, replaced"), "{}", error.message);

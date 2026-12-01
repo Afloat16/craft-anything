@@ -375,6 +375,7 @@ impl ProjectGuard {
 
 fn newer_project(version: u32) -> ToolError {
     ToolError::unsupported(format!("This project was saved by a newer Craft Anything (craft.json version {version}). Nothing was changed."))
+        .with_remediation("Update Craft Anything to keep working on this project. Nothing was written.")
 }
 
 pub(crate) fn ordinary_directory(metadata: &std::fs::Metadata) -> bool {
