@@ -431,6 +431,43 @@ fn an_inbox_failure_is_reported_instead_of_an_unanswered_consent_question() {
     assert_eq!(std::fs::read(inbox).unwrap(), b"Keep this existing file");
 }
 
+#[test]
+fn a_bound_investigation_refuses_stale_evidence_but_standalone_records() {
+    use craft_anything_engine::inbox::InboxDir;
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    use craft_anything_evidence::{Environment, EvidenceBuilder, Subject};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
+    let evidence = |number| {
+        EvidenceBuilder::new("fixture", Subject { kind: "note".into(), sha256: None, name: None }, Environment::builtin(true))
+            .result(json!({"number": number})).build().unwrap()
+    };
+    let mut session = craft_anything_engine::testing::session();
+    session.open_project(Project::create(&ws.investigation_dir(), "Original", Purpose::default()).unwrap()).unwrap();
+    session.ext.insert(Arc::new(InboxDir::for_project(&ws)));
+    session.record(evidence(1)).unwrap();
+    ws.clone().delete().unwrap();
+    let replacement = Workspace::create_at(&ws.root, "Replacement", "Keep it", TargetRef::None, None).unwrap();
+    let old = evidence(2);
+    let id = old.id.clone();
+    assert_eq!(session.record(old).expect_err("stale MCP evidence must not reach the replacement").code, craft_anything_evidence::ErrorCode::FileChanged);
+    assert!(session.evidence(&id).is_none());
+    assert!(!replacement.investigation_dir().exists());
+
+    let mut standalone = craft_anything_engine::testing::session();
+    let project = Project::create(&dir.path().join("standalone.cany"), "Standalone", Purpose::default()).unwrap();
+    standalone.open_project(project.clone()).unwrap();
+    standalone.ext.insert(Arc::new(InboxDir::new(dir.path().join("standalone-inbox"))));
+    let item = evidence(3);
+    standalone.record(item.clone()).unwrap();
+    assert_eq!(project.load_evidence(&item.id).unwrap().id, item.id);
+    // The app may retain another run's inbox while displaying an unrelated investigation.
+    standalone.ext.insert(Arc::new(InboxDir::for_project(&replacement)));
+    replacement.delete().unwrap();
+    standalone.record(evidence(4)).unwrap();
+}
+
 /// #855, #856: In restricted mode, tools that act on the machine (build_command_run, plugins_add,
 /// engines_install, adb_*) and web/capture tools (web_site_open, web_site_capture,
 /// web_page_states_capture) are omitted from tools/list even when --all-tools is set.

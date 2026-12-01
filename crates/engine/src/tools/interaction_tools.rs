@@ -493,7 +493,11 @@ struct ApprovalRequest<'a> {
 /// the person only when the result is a card.
 fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool, waiting: &mut dyn FnMut()) -> Result<Result<(), String>, ToolError> {
     let ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from } = approval;
-    let mut ws = inbox.as_ref().and_then(workspace_of);
+    let mut ws = match inbox.as_ref().map(Inbox::workspace).transpose() {
+        Ok(workspace) => workspace.flatten(),
+        Err(error) if clean_room => return Ok(Err(format!("Clean room: the project's rules could not be read. {}", error.message))),
+        Err(_) => None,
+    };
     if clean_room && let Some(why) = off_limits(ws.as_ref(), tool, input) {
         return Ok(Err(why));
     }
@@ -1736,6 +1740,26 @@ mod tests {
         assert!(off_limits(Some(&site), "Bash", &json!({"command": "curl -s https://example.com/robots.txt"})).is_some());
         assert!(off_limits(Some(&site), "Bash", &json!({"command": "npm run build"})).is_none());
         assert_eq!((host_of("https://user@Shop.Test:8443/a"), host_of("not a url")), (Some("shop.test".into()), None));
+    }
+
+    #[test]
+    fn clean_room_refuses_a_stale_bound_inbox_but_keeps_standalone_web_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "site", "Copy the site", TargetRef::Website { url: "https://example.test/".into() }).unwrap();
+        let bound = Inbox::for_project(&ws, ws.inbox_dir());
+        let root = ws.root.clone();
+        ws.delete().unwrap();
+        let input = json!({"url": "https://example.test/private"});
+        for auto_mode in [false, true] {
+            assert!(approve_with(Some(bound.clone()), auto_mode, true, "WebFetch", &input, &|| false, &mut || {}).unwrap().is_err(), "Clean room must reject a deleted project identity");
+        }
+        Workspace::create_at(&root, "Replacement", "Another site", TargetRef::None, None).unwrap();
+        for auto_mode in [false, true] {
+            assert!(approve_with(Some(bound.clone()), auto_mode, true, "WebFetch", &input, &|| false, &mut || {}).unwrap().is_err());
+            let standalone = Inbox::new(dir.path().join("standalone"));
+            assert_eq!(approve_with(Some(standalone), auto_mode, true, "WebFetch", &input, &|| false, &mut || {}).unwrap(), Ok(()));
+            assert_eq!(approve_with(Some(bound.clone()), auto_mode, false, "WebFetch", &input, &|| false, &mut || {}).unwrap(), Ok(()));
+        }
     }
 
     #[test]

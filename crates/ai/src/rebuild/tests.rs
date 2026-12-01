@@ -1,6 +1,9 @@
 use super::check::build_check;
 use super::*;
 
+#[path = "lifecycle_followup_tests.rs"]
+mod lifecycle_followup;
+
 #[path = "website_language_tests.rs"]
 mod website_language;
 

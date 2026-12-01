@@ -539,15 +539,21 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     }
     // A tool server retains the project that started it, including when the caller gives the
     // same path explicitly. Reopening that path must not adopt a replacement project.
-    let bound = ctx.session.ext.get::<InboxDir>().map(|dir| dir.inbox.workspace()).transpose()?.flatten();
+    let bound = ctx.session.ext.get::<InboxDir>();
     let ws = if let Some(project) = p.project {
         let ws = open(&project)?;
-        match bound {
-            Some(bound) if bound.identity()?.root() == ws.identity()?.root() => bound,
+        // An explicitly different project does not depend on the default project's current
+        // manifest. Compare the retained identity before trying to read that default again.
+        match bound.map(|dir| dir.inbox.project_identity()).transpose()?.flatten() {
+            Some(identity) if identity.root() == ws.identity()?.root() => identity.workspace()?,
             _ => ws,
         }
     } else {
-        bound.ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?
+        bound
+            .map(|dir| dir.inbox.workspace())
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?
     };
     if self_check::building_here(&ws.root) {
         return Err(ToolError::new(ErrorCode::FeatureMissing, "This builder can't check its own work while it builds.")
@@ -966,6 +972,37 @@ mod tests {
             assert!(!self_check::asks_dir(&current.root).exists(), "the stale server must not post a check to the new project");
         }
         assert_eq!(std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_stale_default_does_not_block_a_check_for_an_explicit_different_project() {
+        for replaced in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let e = Engine::shared(craft_anything_engine::testing::session(), specs());
+            let old = Workspace::create_at(&directory.path().join("old"), "Old", "Old project", TargetRef::None, None).unwrap();
+            let other = Workspace::create_at(&directory.path().join("other"), "Other", "Other project", TargetRef::None, None).unwrap();
+            e.session().ext.insert(Arc::new(InboxDir::for_project(&old)));
+            old.clone().delete().unwrap();
+            if replaced {
+                Workspace::create_at(&old.root, "Replacement", "Replacement project", TargetRef::None, None).unwrap();
+            }
+            let asks = Inbox::for_project(&other, self_check::asks_dir(&other.root));
+            let answerer = std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Some(request) = asks.pending().first() {
+                        asks.answer(&request.id, &Answer { text: Some("other project checked".into()), ..Default::default() }).unwrap();
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                false
+            });
+            let result = e.call("rebuild_check", json!({"project": other.root, "wait_minutes": 1}), CallOptions::new(Caller::Mcp));
+            assert!(answerer.join().unwrap(), "the explicit destination receives its check despite the stale default");
+            let output = result.unwrap().to_json();
+            assert_eq!(output["result"]["report"], "other project checked");
+            assert!(!self_check::asks_dir(&old.root).exists(), "the original or replacement default receives nothing");
+        }
     }
 
     /// A check the run took but didn't finish isn't reported as "no build is running", and the

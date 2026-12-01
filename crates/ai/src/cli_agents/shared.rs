@@ -84,11 +84,7 @@ impl SharedConversation {
                         let Some(conversation) = conversation.as_mut() else { continue };
                         let events = conversation.poll();
                         if events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. })) {
-                            let refresh = {
-                                let mut session = engine.session();
-                                let project = session.project.clone();
-                                project.map(|project| session.open_project(project)).transpose()
-                            };
+                            let refresh = engine.session().refresh_project();
                             if let Err(error) = refresh {
                                 let _ = output.send(AgentEvent::Error {
                                     message: format!("Couldn't refresh the shared investigation: {}", error.message),

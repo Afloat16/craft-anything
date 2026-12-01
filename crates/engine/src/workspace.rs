@@ -440,6 +440,7 @@ pub struct Manifest {
     /// Immutable identity assigned on creation. None identifies a legacy project, whose open
     /// writers also retain the original directory handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "generation_schema")]
     pub generation: Option<String>,
     pub name: String,
     /// What the person asked for, in their words.
@@ -992,19 +993,32 @@ pub fn suggest_name(request: &str, target: &TargetRef) -> String {
     }
 }
 
-fn fresh_root(projects_dir: &Path, name: &str) -> Result<PathBuf, ToolError> {
+fn fresh_root(projects_dir: &Path, manifest: &Manifest) -> Result<(PathBuf, ProjectGuard), ToolError> {
     std::fs::create_dir_all(projects_dir).map_err(|error| ToolError::io(projects_dir.display(), error))?;
-    let base = slug(name);
+    let base = slug(&manifest.name);
     let mut root = projects_dir.join(&base);
     let mut n = 2;
     while let Err(error) = std::fs::create_dir(&root) {
-        if error.kind() != std::io::ErrorKind::AlreadyExists || n > 999 {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(ToolError::io(root.display(), error));
+        }
+        if std::fs::symlink_metadata(&root).is_ok_and(|metadata| lifecycle::ordinary_directory(&metadata))
+            && lifecycle::entry_exists(&root.join(MANIFEST)).is_ok_and(|exists| !exists)
+            && let Ok(mut guard) = ProjectGuard::terminal_shell(&root)
+            && matches!(folder_state_except_reservation(&root, true), Ok(FolderState::Empty))
+        {
+            // Claim the next incarnation while still holding the surviving coordination lock.
+            guard.begin(manifest)?;
+            return Ok((root, guard));
+        }
+        if n > 999 {
             return Err(ToolError::io(root.display(), error));
         }
         root = projects_dir.join(format!("{base}-{n}"));
         n += 1;
     }
-    Ok(root)
+    let guard = ProjectGuard::prepare(&root, manifest)?;
+    Ok((root, guard))
 }
 
 fn configure_creation(folder: &Path, manifest: &mut Manifest, existing: Option<ExistingFiles>, reserved: bool) -> Result<(), ToolError> {
@@ -1042,8 +1056,7 @@ impl Workspace {
     /// Create a new workspace folder under `projects_dir` (a fresh, unique folder).
     pub fn create(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
         let manifest = Manifest::new(name, request, target)?;
-        let root = fresh_root(projects_dir, name)?;
-        let guard = ProjectGuard::prepare(&root, &manifest)?;
+        let (root, guard) = fresh_root(projects_dir, &manifest)?;
         Self::publish(root, manifest, guard)
     }
 
@@ -1098,8 +1111,7 @@ impl Workspace {
         let parent = self.root.parent().ok_or_else(|| ToolError::invalid(format!("{} has no parent folder to copy it into.", self.root.display())))?;
         let m = Self::read_manifest_at(&self.root)?;
         let mut manifest = Manifest::new(name, &m.request, m.target.clone())?;
-        let root = fresh_root(parent, name)?;
-        let guard = ProjectGuard::prepare(&root, &manifest)?;
+        let (root, guard) = fresh_root(parent, &manifest)?;
         let app = if m.app_in_root { self.root.clone() } else { self.root.join("app") };
         let copied = (|| {
             if app.is_dir() {
@@ -1311,8 +1323,8 @@ impl Workspace {
     /// added; files that aren't PNG, JPEG, WebP or GIF are skipped, and a picture over 20 MB
     /// refuses the whole call before anything is copied.
     pub fn add_references(&self, files: &[PathBuf]) -> Result<usize, ToolError> {
-        let _project = self.reserve()?;
-        copy_pictures(&self.reference_dir(), files).map(|v| v.len())
+        let project = self.reserve()?;
+        copy_pictures(&self.reference_dir(), files, &|| project.check(self.identity()?)).map(|v| v.len())
     }
 
     /// Every generated asset so far, oldest first.
@@ -1537,6 +1549,15 @@ pub enum Approval {
     Refuse,
 }
 
+fn generation_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["string", "null"],
+        "minLength": 32,
+        "maxLength": 32,
+        "pattern": "^[0-9A-Fa-f]{32}$",
+    })
+}
+
 /// `Manifest::approvals` in the published schema: only the kinds' names as keys, which a map's
 /// own schema leaves open.
 fn approvals_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -1702,12 +1723,13 @@ fn pictures_in(dir: &Path) -> Vec<PathBuf> {
 
 /// Copy pictures into `dir` as picture-N.ext, numbering on from what's there. Files that aren't
 /// PNG, JPEG, WebP or GIF are skipped; a picture over 20 MB is refused before anything is copied.
-fn copy_pictures(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
+fn copy_pictures(dir: &Path, files: &[PathBuf], check: &dyn Fn() -> Result<(), ToolError>) -> Result<Vec<PathBuf>, ToolError> {
     // Check the whole list first: a mixed add must not leave the valid pictures half-copied when
     // one is too large.
     if let Some(f) = files.iter().find(|f| picture_too_large(f)) {
         return Err(attachment_refusal(f));
     }
+    check()?;
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     let mut next = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);
     let mut added = Vec::new();
@@ -1718,6 +1740,7 @@ fn copy_pictures(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolErro
         next += 1;
         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
         let to = dir.join(format!("picture-{next}.{ext}"));
+        check()?;
         std::fs::copy(f, &to).map_err(|e| ToolError::io(to.display(), e))?;
         added.push(to);
     }
@@ -2072,7 +2095,7 @@ mod tests {
         assert!(!picture_too_large(&exact), "exactly 20 MB is allowed");
         assert!(!picture_too_large(&small));
         let attachments = dir.path().join("attachments");
-        let err = copy_pictures(&attachments, &[small, big]).unwrap_err();
+        let err = copy_pictures(&attachments, &[small, big], &|| Ok(())).unwrap_err();
         assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
         assert!(!attachments.join("picture-1.png").exists(), "nothing is copied before the refusal");
     }
@@ -2093,6 +2116,33 @@ mod tests {
         let err = ws.add_attachments(&[big]).unwrap_err();
         assert_eq!(err.code, ErrorCode::OverLimit, "{err:?}");
         assert!(!ws.attachments_dir().join("picture-1.png").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reference_copies_recheck_a_nested_projects_retained_reservation() {
+        for replace in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = Workspace::create(dir.path(), "Parent", "Build a site", TargetRef::None).unwrap();
+            let root = parent.app_dir().join("child");
+            let child = Workspace::create_at(&root, "Child", "Build another site", TargetRef::None, None).unwrap();
+            let picture = dir.path().join("source.png");
+            std::fs::write(&picture, b"picture bytes").unwrap();
+            let guard = child.reserve().unwrap();
+            // A parent owns app/, but the nested project's guard owns a different lock file.
+            parent.delete().unwrap();
+            assert!(!root.exists());
+            let replacement = replace.then(|| Workspace::create_at(&root, "Replacement", "Keep this project", TargetRef::None, None).unwrap());
+            let before = replacement.as_ref().map(|ws| std::fs::read(ws.root.join(MANIFEST)).unwrap());
+            let error = copy_pictures(&child.reference_dir(), &[picture], &|| guard.check(child.identity()?)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(!child.reference_dir().exists(), "a delayed copy must not recreate reference/ or put pictures in a replacement");
+            if let Some(before) = before {
+                assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), before);
+            } else {
+                assert!(!root.exists(), "the deleted child directory stays absent");
+            }
+        }
     }
 
     #[test]
@@ -2639,6 +2689,55 @@ mod tests {
         assert_eq!(a2.manifest.request, "Clone it");
         std::fs::create_dir(dir.path().join("junk")).unwrap();
         assert_eq!(Workspace::list(dir.path()).len(), 2, "folders without a manifest are skipped");
+    }
+
+    #[test]
+    fn automatic_creation_reuses_only_empty_terminal_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Workspace::create(dir.path(), "Notes", "First project", TargetRef::None).unwrap();
+        let lock = same_file::Handle::from_path(first.inbox_dir().join(lifecycle::LOCK)).unwrap();
+        let mut previous = first.clone();
+        for _ in 0..3 {
+            previous.clone().delete().unwrap();
+            let next = Workspace::create(dir.path(), "Notes", "Next project", TargetRef::None).unwrap();
+            assert_eq!(next.root, first.root, "deleting an empty project frees its automatic name");
+            assert_ne!(next.manifest.generation, previous.manifest.generation);
+            assert_eq!(same_file::Handle::from_path(next.inbox_dir().join(lifecycle::LOCK)).unwrap(), lock);
+            assert_eq!(previous.save().unwrap_err().code, ErrorCode::FileChanged);
+            previous = next;
+        }
+        let personal = previous;
+        std::fs::write(personal.root.join("personal.txt"), b"keep my notes").unwrap();
+        personal.clone().delete().unwrap();
+        let incomplete = dir.path().join("notes-2");
+        std::fs::create_dir(&incomplete).unwrap();
+        let manifest = Manifest::new("Interrupted", "Not published", TargetRef::None).unwrap();
+        drop(ProjectGuard::prepare(&incomplete, &manifest).unwrap());
+        let record = std::fs::read(incomplete.join("inbox").join(lifecycle::RECORD)).unwrap();
+        let next = Workspace::create(dir.path(), "Notes", "Next project", TargetRef::None).unwrap();
+        assert!(next.root.ends_with("notes-3"));
+        assert_eq!(std::fs::read(personal.root.join("personal.txt")).unwrap(), b"keep my notes");
+        assert!(!personal.root.join(MANIFEST).exists() && !incomplete.join(MANIFEST).exists());
+        assert_eq!(std::fs::read(incomplete.join("inbox").join(lifecycle::RECORD)).unwrap(), record);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspecting_an_unknown_inbox_does_not_change_its_lock_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let lock = inbox.join(lifecycle::LOCK);
+        std::fs::write(&lock, b"a personal file").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(folder_state(dir.path()).unwrap(), FolderState::HasFiles { .. }));
+        assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(clashes(dir.path(), ExistingFiles::Edit).contains(&"inbox"));
+        assert!(Workspace::create_at(dir.path(), "Refused", "Keep the existing inbox", TargetRef::None, Some(ExistingFiles::Edit)).is_err());
+        assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::read(&lock).unwrap(), b"a personal file");
+        assert!(!inbox.join(lifecycle::RECORD).exists() && !dir.path().join(MANIFEST).exists());
     }
 
     #[test]

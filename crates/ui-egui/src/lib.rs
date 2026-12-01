@@ -241,7 +241,7 @@ pub enum Done {
     ToAttach(Vec<PathBuf>),
     /// Pictures were pasted: for the project open then (`Some`), or for Make (`None`).
     Pasted {
-        project: Option<PathBuf>,
+        project: Option<craft_anything_engine::workspace::ProjectIdentity>,
         files: Vec<PathBuf>,
         /// The first picture over 20 MB, if any (checked on the worker that read the paste).
         refused: Option<String>,
@@ -605,10 +605,15 @@ pub struct CraftApp {
     pub pending_paste: Option<project::PendingPaste>,
     /// Picture-size checks still running for each project's prompt box, and for Make. Send and
     /// Make Start wait only for their own destination.
-    pending_attach_checks: std::collections::BTreeMap<PathBuf, usize>,
+    pending_attach_checks: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, usize)>,
+    /// Canonical identities find the UI path under which that project's draft was saved.
+    project_draft_roots: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, PathBuf)>,
     pending_make_checks: usize,
     /// Projects whose Send is waiting for their own picture checks to finish.
-    send_after_checks: std::collections::BTreeSet<PathBuf>,
+    send_after_checks: std::collections::BTreeMap<PathBuf, craft_anything_engine::workspace::ProjectIdentity>,
+    /// Failed sends wait for their original project's empty prompt box, without replacing a
+    /// newer draft or being restored into a replacement project at the same path.
+    failed_messages: Vec<project::FailedMessage>,
     /// The Make draft Start was pressed for, while its picture checks finish.
     start_after_pictures: Option<state::MakeDraft>,
     /// Each project's building time and AI use, every build together (read from its usage.json).
@@ -794,8 +799,10 @@ impl CraftApp {
             drafts: Default::default(),
             pending_paste: None,
             pending_attach_checks: Default::default(),
+            project_draft_roots: Default::default(),
             pending_make_checks: 0,
             send_after_checks: Default::default(),
+            failed_messages: Vec::new(),
             start_after_pictures: None,
             usage: Default::default(),
             session_usage: Default::default(),

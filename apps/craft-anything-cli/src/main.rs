@@ -10,6 +10,9 @@ mod rebuild_cmd;
 mod setup_cmd;
 mod tool_args;
 
+#[cfg(test)]
+mod lifecycle_tests;
+
 use clap::{Parser, Subcommand};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Engine, Requires, Session, Settings, ToolOutput};
@@ -234,6 +237,14 @@ fn open_or_create_project(dir: &Path) -> Result<Project, ToolError> {
     Project::create(&dir, &name, Purpose::default())
 }
 
+/// Keep the captured inbox's owner stable while startup opens or creates its investigation.
+fn with_mcp_inbox<T>(inbox: Option<&craft_anything_engine::inbox::InboxDir>, start: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    match inbox {
+        Some(bound) => bound.inbox.with_reservation(|_| start()),
+        None => start(),
+    }
+}
+
 pub fn call_options(cli: &Cli, cancel: &CancelToken) -> CallOptions<'static> {
     let consent = if cli.allow_run { Consent::Granted } else { Consent::NotAsked };
     CallOptions::new(caller()).with_consent(consent).with_cancel(cancel.clone())
@@ -291,7 +302,15 @@ fn run(cli: Cli) -> u8 {
                 eprintln!("craft-anything mcp: {}", error.message);
                 return 1;
             }
-            let engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
+            let engine = match with_mcp_inbox(bound_inbox.as_ref(), || {
+                let engine = make_engine(cli.project.as_deref(), cli.deep_for_run())?;
+                if let Some(bound) = &bound_inbox
+                    && let Some(identity) = bound.inbox.project_identity()?
+                {
+                    engine.session().bind_project_owner(identity);
+                }
+                Ok(engine)
+            }) {
                 Ok(e) => e,
                 Err(e) => {
                     eprintln!("craft-anything mcp: {}", e.message);

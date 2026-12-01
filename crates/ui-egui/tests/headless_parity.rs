@@ -198,6 +198,8 @@ const PLUMBING: &[(&str, &str)] = &[
     ("paste_done", "continues a requested send after its pending paste finishes"),
     ("pasted", "applies the paste_pictures worker's result to the original screen"),
     ("deliver", "continues send_message after its attachments are copied"),
+    ("keep_failed_message", "retains a failed send for its original project's prompt box"),
+    ("restore_failed_message", "restores a failed send only into its original empty prompt box"),
     ("show_update_outcome_on_start", "native startup queues the previous helper result for the first window frame; no document action"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),

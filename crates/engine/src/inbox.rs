@@ -300,6 +300,11 @@ impl Inbox {
         self.owner.as_ref().map(|owner| owner.as_ref().map_err(Clone::clone).and_then(|identity| identity.workspace())).transpose()
     }
 
+    /// The captured owner, without reopening the pathname or adopting a replacement project.
+    pub fn project_identity(&self) -> Result<Option<&crate::workspace::ProjectIdentity>, ToolError> {
+        self.owner.as_ref().map(|owner| owner.as_ref().map_err(Clone::clone)).transpose()
+    }
+
     /// A short compound inbox operation, bound to the task's original project. The callback
     /// must not acquire another project reservation or wait for the person's answer.
     pub fn with_reservation<T>(&self, operation: impl FnOnce(&Path) -> Result<T, ToolError>) -> Result<T, ToolError> {

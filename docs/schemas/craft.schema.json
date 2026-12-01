@@ -106,7 +106,10 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "maxLength": 32,
+      "minLength": 32,
+      "pattern": "^[0-9A-Fa-f]{32}$"
     },
     "last_reply": {
       "description": "The agent's last plain-words summary, shown when the project is reopened.",

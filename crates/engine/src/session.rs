@@ -83,6 +83,8 @@ const MAX_LOADED_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
 pub struct Session {
     pub settings: Settings,
     pub project: Option<Project>,
+    /// A build investigation's captured owner, independent of the session's question inbox.
+    project_owner: Option<(std::path::PathBuf, crate::workspace::ProjectIdentity)>,
     targets: BTreeMap<TargetId, OpenTarget>,
     active: Option<TargetId>,
     ledger: BTreeMap<String, Evidence>,
@@ -301,6 +303,8 @@ impl Session {
     /// Record evidence in the ledger (and the project store, when a project is open).
     pub fn record(&mut self, ev: Evidence) -> Result<(), ToolError> {
         if let Some(project) = &self.project {
+            let owner = self.owner_of(project)?;
+            let _project = owner.as_ref().map(crate::workspace::ProjectIdentity::reserve).transpose()?;
             project.store_evidence(&ev)?;
         }
         // An existing content-addressed file is not overwritten by store_evidence. The new
@@ -358,6 +362,7 @@ impl Session {
     /// cannot be saved into a new project.
     pub fn close_project(&mut self) {
         self.project = None;
+        self.project_owner = None;
         self.clear_ledger();
         self.targets.clear();
         self.active = None;
@@ -483,9 +488,45 @@ impl Session {
         self.project_evidence_digests = digests;
         self.project_evidence_root = Some(root);
         self.project = Some(project);
+        self.project_owner = None;
         crate::tools::investigation_tools::refresh(self);
         Ok(())
     }
+
+    /// Bind the open investigation while its owner's reservation is held. The app may retain
+    /// another run's question inbox, so its investigation keeps this identity separately.
+    pub fn bind_project_owner(&mut self, identity: &crate::workspace::ProjectIdentity) {
+        self.project_owner = self.project.as_ref().filter(|project| project_belongs_to(project, identity)).map(|project| {
+            (crate::workspace::normalized(&project.root), identity.clone())
+        });
+    }
+
+    fn owner_of(&self, project: &Project) -> Result<Option<crate::workspace::ProjectIdentity>, ToolError> {
+        if let Some((root, identity)) = &self.project_owner
+            && *root == crate::workspace::normalized(&project.root)
+        {
+            return Ok(Some(identity.clone()));
+        }
+        let inbox = self.ext.get::<crate::inbox::InboxDir>();
+        Ok(inbox.as_ref().map(|bound| bound.inbox.project_identity()).transpose()?.flatten()
+            .filter(|identity| project_belongs_to(project, identity)).cloned())
+    }
+
+    /// Refresh the attached investigation without opening a replacement at its old pathname.
+    /// An explicit `open_project` starts a new attachment instead.
+    pub fn refresh_project(&mut self) -> Result<(), ToolError> {
+        let Some(project) = self.project.clone() else { return Ok(()) };
+        let owner = self.owner_of(&project)?;
+        let _project = owner.as_ref().map(crate::workspace::ProjectIdentity::reserve).transpose()?;
+        let bound = self.project_owner.clone();
+        self.open_project(project)?;
+        self.project_owner = bound;
+        Ok(())
+    }
+}
+
+fn project_belongs_to(project: &Project, identity: &crate::workspace::ProjectIdentity) -> bool {
+    crate::workspace::normalized(&project.root).starts_with(identity.root()) || crate::workspace::really_inside(identity.root(), &project.root)
 }
 
 #[cfg(test)]

@@ -447,7 +447,7 @@ impl RebuildRun {
             notes: notes.clone(),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { identity: ws.identity()?.clone(), since: Instant::now() }),
+            usage: Some(UsageClock { identity: ws.identity()?.clone(), since: Instant::now(), pending: ProjectUsage::default() }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -470,7 +470,7 @@ impl RebuildRun {
                     ctx.run(&mut ws, entry, api, extractor, kept_without_api, &opts)
                 }));
                 let (ok, message, paused) = run_outcome(result, &mut ws);
-                ctx.record_usage(None);
+                ctx.finish_usage();
                 // The CLI can exit as soon as it sees completion: release the helper while its
                 // supervisor threads are still available to stop it.
                 drop(awake);
@@ -709,6 +709,34 @@ struct Worker {
 struct UsageClock {
     identity: craft_anything_engine::workspace::ProjectIdentity,
     since: Instant,
+    pending: ProjectUsage,
+}
+
+impl UsageClock {
+    fn record(&mut self, turn: Option<&AgentEvent>) {
+        let now = Instant::now();
+        let ms = u64::try_from(now.duration_since(self.since).as_millis()).unwrap_or(u64::MAX);
+        self.since = now;
+        self.pending.work_ms = self.pending.work_ms.saturating_add(ms);
+        if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
+            self.pending.tokens_incomplete |= *tokens_unknown;
+            self.pending.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), ToolError> {
+        ProjectUsage::update_project(&self.identity, |usage| {
+            usage.work_ms = usage.work_ms.saturating_add(self.pending.work_ms);
+            usage.input_tokens = usage.input_tokens.saturating_add(self.pending.input_tokens);
+            usage.output_tokens = usage.output_tokens.saturating_add(self.pending.output_tokens);
+            usage.tokens_incomplete |= self.pending.tokens_incomplete;
+            usage.cost_usd += self.pending.cost_usd;
+            usage.api_billed_usd += self.pending.api_billed_usd;
+            usage.priced |= self.pending.priced;
+        })?;
+        self.pending = ProjectUsage::default();
+        Ok(())
+    }
 }
 
 /// How often a long agent turn saves the time worked so far, so a crash loses little of it.
@@ -784,23 +812,38 @@ fn refuse_deep_session_reuse_in_clean_room(ws: &Workspace, model: &str, args: &[
     Ok(())
 }
 
+fn create_app_dir(ws: &Workspace) -> Result<(), ToolError> {
+    let _project = ws.reserve()?;
+    std::fs::create_dir_all(ws.app_dir()).map_err(|e| ToolError::io(ws.app_dir().display(), e))
+}
+
 impl Worker {
     /// Add the time worked since the last record (and an agent turn's tokens and reported cost)
     /// to the project's usage.json. A question can add its own cost at the same time; a failure is
     /// logged and the build carries on.
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
         let Some(clock) = self.usage.as_mut() else { return };
-        let ms = u64::try_from(clock.since.elapsed().as_millis()).unwrap_or(u64::MAX);
-        clock.since = Instant::now();
-        let saved = ProjectUsage::update_project(&clock.identity, |u| {
-            u.work_ms = u.work_ms.saturating_add(ms);
-            if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
-                u.tokens_incomplete |= *tokens_unknown;
-                u.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
-            }
-        });
-        if let Err(e) = saved {
+        clock.record(turn);
+        if let Err(e) = clock.flush() {
             log::warn!("Couldn't save the project's usage in {}: {}", clock.identity.root().display(), e.message);
+        }
+    }
+
+    /// Completion can let the CLI exit. Finish a deferred sample before publishing it, unless
+    /// stopped while the project is busy. Each reservation waits at most two seconds; stopping
+    /// or dropping the run ends retries without writing the sample into a replacement project.
+    fn finish_usage(&mut self) {
+        let Some(clock) = self.usage.as_mut() else { return };
+        clock.record(None);
+        loop {
+            match clock.flush() {
+                Ok(()) => return,
+                Err(error) if error.code == ErrorCode::TimedOut && !self.stop.is_cancelled() => continue,
+                Err(error) => {
+                    log::warn!("Couldn't finish saving the project's usage in {}: {}", clock.identity.root().display(), error.message);
+                    return;
+                }
+            }
         }
     }
 
@@ -854,13 +897,17 @@ impl Worker {
     /// a run in that session does. Not its inbox: none of this run's tools ask there, and a run
     /// working in the app's session beside it would post its questions to this project (#943).
     fn attach(&self, ws: &Workspace) -> Result<(), ToolError> {
+        let _project = ws.reserve()?;
         let dir = ws.investigation_dir();
         let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
         if let Some(app) = self.engine.app() {
-            app.session().open_project(project.clone())?;
+            let mut session = app.session();
+            session.open_project(project.clone())?;
+            session.bind_project_owner(ws.identity()?);
         }
         let mut s = self.engine.session();
         s.open_project(project)?;
+        s.bind_project_owner(ws.identity()?);
         s.ext.insert(Arc::new(InboxDir::for_project(ws)));
         Ok(())
     }
@@ -1033,7 +1080,7 @@ impl Worker {
         }
         self.attach(ws)?;
         let run_deep = !self.engine.session().clean_room();
-        std::fs::create_dir_all(ws.app_dir()).map_err(|e| ToolError::io(ws.app_dir().display(), e))?;
+        create_app_dir(ws)?;
         let no_kind = || {
             ToolError::new(ErrorCode::BadSettings, "No kind of project matches this request.")
                 .with_remediation("Describe what to make: a website, an app or a game.")
@@ -1757,7 +1804,11 @@ impl Worker {
         let dir = notes::notes_dir(&ws.inbox_dir());
         let mut read: Vec<Note> = {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
-            let _project = ws.reserve()?;
+            let _project = match ws.reserve() {
+                Ok(project) => project,
+                Err(error) if error.code == ErrorCode::TimedOut => return Ok(()),
+                Err(error) => return Err(error),
+            };
             let (read, waiting) = std::mem::take(&mut *notes).into_iter().partition(|n| notes::was_read(&dir, n.id));
             *notes = waiting;
             read
@@ -1772,22 +1823,26 @@ impl Worker {
                 let mut waiting = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
                 read.append(&mut *waiting);
                 *waiting = read;
-                return Err(error);
+                return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
             }
         }
         resume_ghidra(ws, &read);
-        self.taken_in_turn.extend(read.iter().cloned());
-        for n in read {
+        let mut read = read.into_iter();
+        while let Some(n) = read.next() {
             // The agent's hook took the note, so the Just-ask answers in its text were told.
             if !n.questions.is_empty()
                 && let Err(e) = craft_anything_engine::questions::mark_told(ws, &n.questions)
             {
                 log::warn!("couldn't record which questions the builder was told: {}", e.message);
             }
-            self.inbox.with_reservation(|_| {
+            if let Err(error) = self.inbox.with_reservation(|_| {
                 notes::forget(&dir, n.id);
                 Ok(())
-            })?;
+            }) {
+                self.notes.lock().unwrap_or_else(PoisonError::into_inner).splice(0..0, std::iter::once(n).chain(read));
+                return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
+            }
+            self.taken_in_turn.push(n.clone());
             self.emit(RunEvent::Note { shown: n.shown, pictures: n.pictures });
         }
         Ok(())
@@ -1841,8 +1896,8 @@ fn left_notes_are_a_request(ws: &mut Workspace) {
 /// is only logged.
 fn refresh_investigation(session: &mut craft_anything_engine::Session, ws: &Workspace) {
     let project = session.project.clone().filter(|project| project.root == ws.investigation_dir());
-    if let Some(project) = project
-        && let Err(error) = session.open_project(project)
+    if project.is_some()
+        && let Err(error) = session.refresh_project()
     {
         log::warn!("Couldn't refresh the investigation: {}", error.message);
     }

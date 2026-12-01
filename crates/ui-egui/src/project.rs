@@ -15,7 +15,7 @@ use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, R
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
 use craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL;
-use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
+use craft_anything_engine::workspace::{CheckResult, ProjectIdentity, Status, TargetRef, Workspace, suggest_name};
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
@@ -293,16 +293,36 @@ impl CraftApp {
     /// unlisted folder (#2340).
     pub(crate) fn open_workspace_mode(&mut self, ws: Workspace, remember: bool) {
         let root = ws.root.clone();
-        let same = self.workspace.as_ref().is_some_and(|w| w.root == ws.root);
+        let identity = ws.identity().ok().cloned();
+        let wait_root = identity.as_ref().map_or(root.as_path(), ProjectIdentity::root).to_path_buf();
+        let previous_draft = identity.as_ref().and_then(|project| {
+            self.project_draft_roots.insert(project.root().to_path_buf(), (project.clone(), root.clone()))
+        });
+        let same = self.workspace.as_ref().is_some_and(|w| same_project(w, &ws));
         if !same {
             // What was typed here stays with this project; the next one's comes back.
             let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
             if let Some(old) = &self.workspace
+                && old.root != ws.root
                 && (!typed.0.trim().is_empty() || !typed.1.is_empty())
             {
                 self.state.unsent.insert(old.root.clone(), typed);
             }
-            (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(&ws.root).unwrap_or_default();
+            let saved_root = match previous_draft {
+                Some((project, saved_root)) if identity.as_ref() == Some(&project) => saved_root,
+                Some((_, saved_root)) => {
+                    self.state.unsent.remove(&saved_root);
+                    root.clone()
+                }
+                None => root.clone(),
+            };
+            // A deferred request belongs to the old incarnation, including pictures saved
+            // while another project was showing. A replacement must not inherit that draft.
+            if self.send_after_checks.get(&wait_root).is_some_and(|project| identity.as_ref() != Some(project)) {
+                self.state.unsent.remove(&saved_root);
+                self.send_after_checks.remove(&wait_root);
+            }
+            (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(&saved_root).unwrap_or_default();
             // Events so far go to the project they belong to before the screen changes.
             self.poll_run();
             self.preview = None;
@@ -321,9 +341,15 @@ impl CraftApp {
         self.refresh_side_panel();
         self.state.screen = Screen::Project;
         // A Send pressed before its picture checks finished, on a project they left: send now.
-        if !self.pending_attach_checks.contains_key(&root) && self.send_after_checks.remove(&root) {
+        let checking = self.pending_attach_checks.get(&wait_root).is_some_and(|(project, left)| *left > 0 && identity.as_ref() == Some(project));
+        if !checking
+            && let Some(project) = self.send_after_checks.get(&wait_root)
+            && identity.as_ref() == Some(project)
+        {
+            self.send_after_checks.remove(&wait_root);
             self.send_message();
         }
+        self.restore_failed_message();
     }
 
     /// Ask for a change (or continue after a pause or error).
@@ -693,7 +719,10 @@ impl CraftApp {
         if self.state.screen == Screen::Project
             && let Some(ws) = self.workspace.clone()
         {
-            self.check_pictures(files, PictureTarget::Project(ws.root));
+            match ws.identity() {
+                Ok(identity) => self.check_pictures(files, PictureTarget::Project(identity.clone())),
+                Err(error) => self.toast(error.message, true),
+            }
             return;
         }
         self.check_pictures(files, PictureTarget::Make);
@@ -702,7 +731,19 @@ impl CraftApp {
     /// Read picture sizes off the UI thread, then apply the result on it.
     fn check_pictures(&mut self, files: Vec<PathBuf>, target: PictureTarget) {
         match &target {
-            PictureTarget::Attach(Some(root)) => *self.pending_attach_checks.entry(root.clone()).or_default() += 1,
+            PictureTarget::Attach(Some(identity)) => {
+                if let Some(ws) = &self.workspace
+                    && ws.identity().is_ok_and(|project| project == identity)
+                {
+                    self.project_draft_roots.insert(identity.root().to_path_buf(), (identity.clone(), ws.root.clone()));
+                }
+                let (project, left) = self.pending_attach_checks.entry(identity.root().to_path_buf()).or_insert_with(|| (identity.clone(), 0));
+                if &*project != identity {
+                    *project = identity.clone();
+                    *left = 0;
+                }
+                *left += 1;
+            }
             PictureTarget::Attach(None) => {}
             PictureTarget::Make => self.pending_make_checks += 1,
             PictureTarget::Project(_) => {}
@@ -727,8 +768,12 @@ impl CraftApp {
 
     /// Keep checked pictures with a project the person switched away from, so their saved Send
     /// can use them when they come back.
-    fn keep_attachments(&mut self, root: &Path, files: Vec<PathBuf>) {
-        let saved = self.state.unsent.entry(root.to_path_buf()).or_default();
+    fn keep_attachments(&mut self, identity: &ProjectIdentity, files: Vec<PathBuf>) {
+        let Some((project, root)) = self.project_draft_roots.get(identity.root()) else { return };
+        if project != identity {
+            return;
+        }
+        let saved = self.state.unsent.entry(root.clone()).or_default();
         for f in files {
             if !saved.1.contains(&f) {
                 saved.1.push(f);
@@ -764,12 +809,21 @@ impl CraftApp {
             return;
         }
         match &target {
-            PictureTarget::Attach(root) => {
-                let showing = root.as_ref().is_none_or(|r| self.workspace.as_ref().is_some_and(|w| &w.root == r));
+            PictureTarget::Attach(project) => {
+                if let Some(identity) = project
+                    && let Err(error) = identity.check_read(identity.root())
+                {
+                    self.picture_check_finished(&target, true);
+                    return self.toast(error.message, true);
+                }
+                let showing = project.as_ref().map_or_else(
+                    || self.workspace.is_none(),
+                    |identity| self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|current| current == identity)),
+                );
                 if showing {
                     self.attach_checked(files);
-                } else if let Some(root) = root {
-                    self.keep_attachments(root, files);
+                } else if let Some(identity) = project {
+                    self.keep_attachments(identity, files);
                 }
             }
             PictureTarget::Make => {
@@ -782,9 +836,9 @@ impl CraftApp {
                 }
                 self.add_pictures_checked(files);
             }
-            PictureTarget::Project(root) => {
+            PictureTarget::Project(identity) => {
                 let showing = self.state.screen == Screen::Project;
-                let ws = self.workspace.clone().filter(|w| &w.root == root);
+                let ws = self.workspace.clone().filter(|ws| ws.identity().is_ok_and(|current| current == identity));
                 if let Some(ws) = ws.filter(|_| showing) {
                     self.jobs.spawn(tr("Add pictures"), false, move |_| Ok(Done::PicturesAdded(ws.add_references(&files).map_err(|e| e.message))));
                 } else {
@@ -798,18 +852,24 @@ impl CraftApp {
     /// One worker check finished: clear its wait, then send or start if that was the last check for
     /// the destination the person is waiting on.
     fn picture_check_finished(&mut self, target: &PictureTarget, refused: bool) {
-        if let PictureTarget::Attach(Some(root)) = target {
-            if let Some(left) = self.pending_attach_checks.get_mut(root) {
+        if let PictureTarget::Attach(Some(identity)) = target {
+            let root = identity.root();
+            if let Some((project, left)) = self.pending_attach_checks.get_mut(root)
+                && &*project == identity
+            {
                 *left = left.saturating_sub(1);
                 if *left == 0 {
                     self.pending_attach_checks.remove(root);
                 }
             }
-            if refused {
+            let waiting = self.send_after_checks.get(root).is_some_and(|project| project == identity);
+            let checking = self.pending_attach_checks.get(root).is_some_and(|(project, left)| project == identity && *left > 0);
+            if refused && waiting {
                 self.send_after_checks.remove(root);
-            } else if !self.pending_attach_checks.contains_key(root)
-                && self.send_after_checks.contains(root)
-                && self.workspace.as_ref().is_some_and(|w| &w.root == root)
+            } else if !refused
+                && !checking
+                && waiting
+                && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|current| current == identity))
             {
                 self.send_after_checks.remove(root);
                 self.send_message();
@@ -2503,7 +2563,7 @@ fn questions_controls(app: &mut CraftApp, ui: &mut Ui, now: craft_anything_engin
 /// meanwhile (the message then goes once the picture is in, with it).
 pub struct PendingPaste {
     pub job: u64,
-    pub root: PathBuf,
+    pub project: ProjectIdentity,
     pub send: bool,
     /// The pasted picture was actually attached (false when it was refused, e.g. over 20 MB).
     pub attached: bool,
@@ -2511,10 +2571,16 @@ pub struct PendingPaste {
 
 /// Where pictures that passed the worker check go.
 pub enum PictureTarget {
-    /// `Some(root)`: only attach while that project is still open.
-    Attach(Option<PathBuf>),
+    /// `Some(identity)`: only attach to that project's original incarnation.
+    Attach(Option<ProjectIdentity>),
     Make,
-    Project(PathBuf),
+    Project(ProjectIdentity),
+}
+
+pub(crate) struct FailedMessage {
+    project: ProjectIdentity,
+    text: String,
+    attachments: Vec<PathBuf>,
 }
 
 /// The first picture over 20 MB (or, with `videos`, video over 100 MB), by display name. Reads
@@ -2539,8 +2605,10 @@ impl CraftApp {
     /// runs on a worker.
     pub fn attach(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
-            let root = self.workspace.as_ref().map(|w| w.root.clone());
-            self.check_pictures(files, PictureTarget::Attach(root));
+            match self.workspace.as_ref().map(|ws| ws.identity().cloned()).transpose() {
+                Ok(project) => self.check_pictures(files, PictureTarget::Attach(project)),
+                Err(error) => self.toast(error.message, true),
+            }
         }
     }
 
@@ -2569,7 +2637,10 @@ impl CraftApp {
         // Where it goes is decided now: another project may be open by the time it's read.
         let project = if attach {
             match &self.workspace {
-                Some(ws) => Some(ws.root.clone()),
+                Some(ws) => match ws.identity() {
+                    Ok(identity) => Some(identity.clone()),
+                    Err(error) => return self.toast(error.message, true),
+                },
                 None => return,
             }
         } else {
@@ -2579,9 +2650,10 @@ impl CraftApp {
         let mut keep: Vec<PathBuf> = self.state.project_attachments.iter().chain(&self.state.make.pictures).cloned().collect();
         keep.extend(self.state.unsent.values().flat_map(|(_, files)| files.iter().cloned()));
         keep.extend(self.drafts.values().flat_map(|d| d.attachments.iter().cloned()));
+        keep.extend(self.failed_messages.iter().flat_map(|message| message.attachments.iter().cloned()));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let root = project.clone();
+            let pending = project.clone();
             let job = self.jobs.spawn(tr("Paste pictures"), false, move |_| {
                 let files = crate::paste::read_pictures(&craft_anything_engine::workspace::pasted_dir(), &keep)?;
                 if files.is_empty() {
@@ -2591,8 +2663,8 @@ impl CraftApp {
                 Ok(Done::Pasted { project, files, refused })
             });
             // A message sent before the picture is in waits for it (`send_message`).
-            if let Some(root) = root {
-                self.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
+            if let Some(project) = pending {
+                self.pending_paste = Some(PendingPaste { job, project, send: false, attached: false });
             }
         }
     }
@@ -2607,17 +2679,26 @@ impl CraftApp {
     /// typed stays in the box to send again.
     pub(crate) fn paste_done(&mut self, job: u64, ok: bool) {
         let Some(p) = self.pending_paste.take_if(|p| p.job == job) else { return };
-        if p.send && ok && p.attached && self.state.screen == Screen::Project && self.workspace.as_ref().is_some_and(|w| w.root == p.root) {
+        if p.send
+            && ok
+            && p.attached
+            && self.state.screen == Screen::Project
+            && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|identity| identity == &p.project))
+        {
             self.send_message();
         }
     }
 
     /// Pasted pictures were read: attached to the project they were pasted in while its screen is
     /// still showing, or added to Make's pictures while Make is still showing.
-    pub(crate) fn pasted(&mut self, project: Option<PathBuf>, files: Vec<PathBuf>, refused: Option<String>) {
-        let showing = |root: &PathBuf| self.state.screen == Screen::Project && self.workspace.as_ref().is_some_and(|w| &w.root == root);
+    pub(crate) fn pasted(&mut self, project: Option<ProjectIdentity>, files: Vec<PathBuf>, refused: Option<String>) {
+        let showing = |project: &ProjectIdentity| {
+            self.state.screen == Screen::Project
+                && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|identity| identity == project))
+                && project.check_read(project.root()).is_ok()
+        };
         match project {
-            Some(root) if showing(&root) => {
+            Some(project) if showing(&project) => {
                 let attached = match refused {
                     Some(name) => {
                         self.show_picture_refused(&name);
@@ -2652,12 +2733,19 @@ impl CraftApp {
             return self.toast(tr("This project is waiting its turn. Send your message once it starts."), true);
         }
         // Attached pictures are still being checked: send this project's text once they finish.
-        if self.pending_attach_checks.get(&ws.root).is_some_and(|left| *left > 0) {
-            self.send_after_checks.insert(ws.root.clone());
+        let identity = match ws.identity() {
+            Ok(identity) => identity,
+            Err(error) => return self.toast(error.message, true),
+        };
+        if let Some((project, left)) = self.pending_attach_checks.get(identity.root())
+            && *left > 0
+            && identity == project
+        {
+            self.send_after_checks.insert(identity.root().to_path_buf(), identity.clone());
             return;
         }
         // A picture still being pasted goes with the message: it's sent once the picture is in.
-        if self.pasting().is_some_and(|p| p.root == ws.root) {
+        if self.pasting().is_some_and(|p| ws.identity().is_ok_and(|identity| identity == &p.project)) {
             if let Some(p) = self.pending_paste.as_mut() {
                 p.send = true;
             }
@@ -2666,29 +2754,54 @@ impl CraftApp {
         self.state.project_input.clear();
         let attachments = std::mem::take(&mut self.state.project_attachments);
         if attachments.is_empty() {
-            return self.deliver(ws, text, attachments, Ok(Vec::new()));
+            self.deliver(ws, text, attachments, Ok(Vec::new()));
+        } else {
+            // Pictures are copied into the project on a worker, then the message goes.
+            self.jobs.spawn(tr("Attach pictures"), false, move |_| {
+                let files = ws.add_attachments(&attachments).map_err(|e| e.message);
+                Ok(Done::Attached { ws: Box::new(ws), text, attachments, files })
+            });
         }
-        // Pictures are copied into the project on a worker, then the message goes.
-        self.jobs.spawn(tr("Attach pictures"), false, move |_| {
-            let files = ws.add_attachments(&attachments).map_err(|e| e.message);
-            Ok(Done::Attached { ws: Box::new(ws), text, attachments, files })
-        });
+        self.restore_failed_message();
+    }
+
+    fn keep_failed_message(&mut self, ws: &Workspace, text: String, attachments: Vec<PathBuf>) {
+        if let Ok(project) = ws.identity() {
+            self.failed_messages.push(FailedMessage { project: project.clone(), text, attachments });
+            self.restore_failed_message();
+        }
+    }
+
+    /// The person can finish a newer draft first; a failed send returns only to its own empty
+    /// prompt box, either after that Send or when the original project is opened again.
+    fn restore_failed_message(&mut self) {
+        if !self.state.project_input.trim().is_empty() || !self.state.project_attachments.is_empty() {
+            return;
+        }
+        let Some(ws) = &self.workspace else { return };
+        let Some(index) = self.failed_messages.iter().position(|message| ws.identity().is_ok_and(|identity| identity == &message.project)) else {
+            return;
+        };
+        let message = self.failed_messages.remove(index);
+        self.state.project_input = message.text;
+        self.state.project_attachments = message.attachments;
     }
 
     /// Send a message once its pictures are in the project (`files`: their copies there); if they
     /// couldn't be copied, it goes back in the box.
     pub(crate) fn deliver(&mut self, mut ws: Workspace, text: String, attachments: Vec<PathBuf>, files: Result<Vec<PathBuf>, String>) {
         if !self.workspace.as_ref().is_some_and(|shown| same_project(shown, &ws)) {
+            self.keep_failed_message(&ws, text, attachments);
             return self.toast(tr("Your message wasn't sent: another project was opened while its pictures were copied."), true);
         }
         if let Err(error) = ws.reload() {
+            self.keep_failed_message(&ws, text, attachments);
             return self.toast(error.message, true);
         }
         let files = match files {
             Ok(f) => f,
             Err(e) => {
-                self.state.project_input = text;
-                self.state.project_attachments = attachments;
+                self.keep_failed_message(&ws, text, attachments);
                 return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
             }
         };
@@ -2855,6 +2968,127 @@ mod tests {
         assert_eq!(app.state.project_input, "Current draft");
         assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("another project was opened")));
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_deferred_picture_check_cannot_send_or_finish_a_replacements_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = Workspace::create_at(&directory.path().join("project"), "Old", "Old project", TargetRef::None, None).unwrap();
+        let old_picture = directory.path().join("old.png");
+        let new_picture = directory.path().join("new.png");
+        std::fs::write(&old_picture, b"old picture").unwrap();
+        std::fs::write(&new_picture, b"new picture").unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(old.clone());
+        settle_conversation(&mut app);
+        let old_job = app.jobs.next_id();
+        app.attach(vec![old_picture]);
+        app.state.project_input = "Old deferred request".into();
+        app.send_message();
+        let old_checked = wait_for_job(&mut app, old_job);
+        old.clone().delete().unwrap();
+        let replacement = Workspace::create_at(&old.root, "Current", "New project", TargetRef::None, None).unwrap();
+        app.open_workspace(replacement.clone());
+        assert!(app.state.project_input.is_empty(), "a replacement does not inherit the old deferred draft");
+        app.state.project_input = "Current request".into();
+        let new_job = app.jobs.next_id();
+        app.attach(vec![new_picture]);
+        app.send_message();
+        let new_checked = wait_for_job(&mut app, new_job);
+        app.handle_done(old_checked);
+        assert!(runs.started().is_empty(), "the old completion cannot send the replacement's waiting request");
+        assert_eq!(app.state.project_input, "Current request", "the old completion must not consume the replacement's pending Send");
+        assert!(app.state.project_attachments.is_empty());
+        assert!(!replacement.root.join("attachments").exists(), "no old picture is copied into the replacement");
+        app.handle_done(new_checked);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while runs.started().is_empty() && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(runs.started(), [replacement.root.clone()], "only the replacement's own check releases its Send");
+        assert_eq!(std::fs::read(replacement.root.join("attachments/picture-1.png")).unwrap(), b"new picture");
+    }
+
+    #[test]
+    fn checked_reference_pictures_and_pastes_cannot_reach_a_replacement() {
+        for pasted in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let old = Workspace::create_at(&directory.path().join("project"), "Old", "Old project", TargetRef::None, None).unwrap();
+            let identity = old.identity().unwrap().clone();
+            let picture = directory.path().join("picture.png");
+            std::fs::write(&picture, b"old picture").unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            app.open_workspace(old.clone());
+            settle_conversation(&mut app);
+            let job = app.jobs.next_id();
+            if pasted {
+                let project = identity.clone();
+                app.jobs.spawn("Paste pictures", false, move |_| Ok(Done::Pasted { project: Some(project), files: vec![picture], refused: None }));
+                app.pending_paste = Some(PendingPaste { job, project: identity, send: true, attached: false });
+            } else {
+                app.check_pictures(vec![picture], PictureTarget::Project(identity));
+            }
+            let checked = wait_for_job(&mut app, job);
+            old.clone().delete().unwrap();
+            let replacement = Workspace::create_at(&old.root, "Current", "New project", TargetRef::None, None).unwrap();
+            app.open_workspace(replacement.clone());
+            app.state.project_input = "Current draft".into();
+            let next_job = app.jobs.next_id();
+            app.handle_done(checked);
+            assert_eq!(app.jobs.next_id(), next_job, "the old completion must not schedule a copy into the replacement");
+            assert!(runs.started().is_empty());
+            assert_eq!(app.state.project_input, "Current draft");
+            assert!(app.state.project_attachments.is_empty());
+            assert!(!replacement.root.join("reference").exists());
+            assert!(!replacement.root.join("attachments").exists());
+        }
+    }
+
+    #[test]
+    fn a_failed_delivery_keeps_its_request_without_overwriting_a_newer_draft() {
+        for newer in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create_at(&directory.path().join("project"), "Notes", "A notes app", TargetRef::None, None).unwrap();
+            let picture = directory.path().join("picture.png");
+            std::fs::write(&picture, b"old picture").unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            app.open_workspace(ws.clone());
+            settle_conversation(&mut app);
+            app.state.project_input = "Please keep this request".into();
+            app.state.project_attachments = vec![picture.clone()];
+            let job = app.jobs.next_id();
+            app.send_message();
+            let copied = wait_for_job(&mut app, job);
+            assert!(matches!(&copied.result, Ok(Done::Attached { files: Ok(files), .. }) if files.len() == 1));
+            let manifest_path = ws.root.join(craft_anything_engine::workspace::MANIFEST);
+            let manifest = std::fs::read(&manifest_path).unwrap();
+            std::fs::write(&manifest_path, b"{ incomplete manifest").unwrap();
+            if newer {
+                app.state.project_input = "Newer draft".into();
+            }
+            app.handle_done(copied);
+            assert!(runs.started().is_empty());
+            if newer {
+                assert_eq!(app.state.project_input, "Newer draft", "failure never overwrites later typing");
+                assert!(app.state.project_attachments.is_empty());
+                std::fs::write(&manifest_path, &manifest).unwrap();
+                let other = Workspace::create_at(&directory.path().join("other"), "Other", "Another project", TargetRef::None, None).unwrap();
+                app.open_workspace(other);
+                assert!(app.state.project_input.is_empty(), "a failed request stays with its original project");
+                app.open_workspace(Workspace::open(&ws.root).unwrap());
+                assert_eq!(app.state.project_input, "Newer draft", "reopening the same identity also keeps its newer draft");
+                app.send_message();
+                assert_eq!(runs.started(), [ws.root.clone()], "only the newer request is sent");
+                assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::User(user) if user.text() == "Newer draft")));
+            }
+            assert_eq!(app.state.project_input, "Please keep this request", "the failed request remains available to retry");
+            assert_eq!(app.state.project_attachments, [picture]);
+            assert!(app.failed_messages.is_empty(), "recovery happens once");
+        }
     }
 
     #[test]
@@ -3487,19 +3721,19 @@ mod tests {
     fn a_message_sent_while_a_picture_is_pasted_waits_for_it() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let root = ws.root.clone();
+        let identity = ws.identity().unwrap().clone();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
         let shot = d.path().join("shot.png");
         std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (project, files) = (Some(root.clone()), vec![shot.clone()]);
+        let (project, files) = (Some(identity.clone()), vec![shot.clone()]);
         let job = app.jobs.spawn("Paste pictures", false, move |_| {
             let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
             Ok(Done::Pasted { project, files, refused: None })
         });
-        app.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
+        app.pending_paste = Some(PendingPaste { job, project: identity, send: false, attached: false });
         // While it's read, it's the one paste: another Ctrl+V waits (`paste_pictures` checks this).
         assert!(app.pasting().is_some_and(|p| p.job == job));
         app.state.project_input = "Like this".into();
@@ -3616,26 +3850,35 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(&d.path().join("a"), "Alpha", "A notes app", TargetRef::None).unwrap();
         let b = Workspace::create(&d.path().join("b"), "Beta", "A notes app", TargetRef::None).unwrap();
-        let ra = a.root.clone();
+        let bridge = d.path().join("bridge");
+        std::fs::create_dir(&bridge).unwrap();
+        let alias = bridge.join("..").join(a.root.strip_prefix(d.path()).unwrap());
+        let a = Workspace::open(&alias).unwrap();
+        let identity = a.identity().unwrap().clone();
+        assert_ne!(a.root, identity.root(), "exercise a real UI path distinct from its canonical identity");
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(a.clone());
         app.state.screen = Screen::Project;
-        app.pending_attach_checks.insert(ra.clone(), 1);
+        let pic = d.path().join("shot.png");
+        std::fs::write(&pic, b"\x89PNG\r\n\x1a\n").unwrap();
+        let job = app.jobs.next_id();
+        app.attach(vec![pic.clone()]);
         app.state.project_input = "For A".into();
         app.send_message();
-        assert!(app.send_after_checks.contains(&ra));
+        assert_eq!(app.state.project_input, "For A", "the message waits for its noncanonical project's picture check");
+        assert!(app.send_after_checks.contains_key(identity.root()));
+        let checked = wait_for_job(&mut app, job);
 
         app.open_workspace(b.clone());
         app.state.project_input = "For B".into();
         app.send_message();
         assert_eq!(app.state.project_input, "", "B sends without waiting for A's check");
-        let pic = d.path().join("shot.png");
-        std::fs::write(&pic, b"\x89PNG\r\n\x1a\n").unwrap();
-        app.pictures_checked(vec![pic], None, PictureTarget::Attach(Some(ra.clone())));
-        assert!(app.send_after_checks.contains(&ra), "A's Send is kept");
+        app.handle_done(checked);
+        assert!(app.send_after_checks.contains_key(identity.root()), "A's Send is kept");
+        assert_eq!(app.state.unsent.get(&a.root).unwrap().1, [pic], "the checked picture joins the draft under the original UI path");
         assert!(app.state.project_attachments.is_empty(), "B's box is untouched");
 
-        app.open_workspace(a);
+        app.open_workspace(Workspace::open(identity.root()).unwrap());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !app.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text().contains("For A") && t.text().contains("1 picture attached")))
             && std::time::Instant::now() < deadline
@@ -3655,16 +3898,17 @@ mod tests {
     fn a_refused_picture_clears_the_waiting_send() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let root = ws.root.clone();
+        let identity = ws.identity().unwrap().clone();
+        let root = identity.root().to_path_buf();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
-        app.pending_attach_checks.insert(root.clone(), 1);
+        app.pending_attach_checks.insert(root.clone(), (identity.clone(), 1));
         app.state.project_input = "Like this".into();
         app.send_message();
-        assert!(app.send_after_checks.contains(&root));
-        app.pictures_checked(Vec::new(), Some("big.png".into()), PictureTarget::Attach(Some(root.clone())));
-        assert!(!app.send_after_checks.contains(&root));
+        assert!(app.send_after_checks.contains_key(&root));
+        app.pictures_checked(Vec::new(), Some("big.png".into()), PictureTarget::Attach(Some(identity)));
+        assert!(!app.send_after_checks.contains_key(&root));
         assert_eq!(app.state.project_input, "Like this");
         assert!(app.state.project_attachments.is_empty());
     }
@@ -3748,19 +3992,19 @@ mod tests {
     fn a_refused_paste_does_not_send_the_waiting_message() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let root = ws.root.clone();
+        let identity = ws.identity().unwrap().clone();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
         let big = d.path().join("big.png");
         std::fs::File::create(&big).unwrap().set_len(20 * 1024 * 1024 + 1).unwrap();
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (project, files) = (Some(root.clone()), vec![big]);
+        let (project, files) = (Some(identity.clone()), vec![big]);
         let job = app.jobs.spawn("Paste pictures", false, move |_| {
             let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
             Ok(Done::Pasted { project, files, refused: Some("big.png".into()) })
         });
-        app.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
+        app.pending_paste = Some(PendingPaste { job, project: identity, send: false, attached: false });
         app.state.project_input = "Like this".into();
         app.send_message();
         assert_eq!(app.state.project_input, "Like this", "it waits for the picture");
@@ -3783,16 +4027,16 @@ mod tests {
     fn a_paste_reaches_a_project_only_while_its_screen_shows() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let root = ws.root.clone();
+        let identity = ws.identity().unwrap().clone();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(ws);
         let shot = vec![PathBuf::from("pasted-1.png")];
         app.state.screen = Screen::Home;
-        app.pasted(Some(root.clone()), shot.clone(), None);
+        app.pasted(Some(identity.clone()), shot.clone(), None);
         assert!(app.state.project_attachments.is_empty());
         assert!(app.state.toasts.iter().any(|(t, error)| *error && t.contains("another screen")), "{:?}", app.state.toasts);
         app.state.screen = Screen::Project;
-        app.pasted(Some(root), shot.clone(), None);
+        app.pasted(Some(identity), shot.clone(), None);
         assert_eq!(app.state.project_attachments, shot);
     }
 
