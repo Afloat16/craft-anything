@@ -455,6 +455,7 @@ impl RebuildRun {
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
+            accepted_in_turn: false,
             sending_notes: None,
             pending_read: Vec::new(),
             keys: hub.keys.clone(),
@@ -720,6 +721,8 @@ struct Worker {
     /// Notes the builder's hook took during the turn under way. If that turn ends with its
     /// conversation lost or too long, they go to the new one (review of #2043).
     taken_in_turn: Vec<Note>,
+    /// Any submission accepted during this invocation, including its provider retries.
+    accepted_in_turn: bool,
     /// Notes prepared for the next prompt, consumed only after the conversation accepts it.
     sending_notes: Option<Arc<Mutex<Vec<Note>>>>,
     /// The hook already delivered these; bookkeeping can wait, but they are never unsent.
@@ -997,11 +1000,24 @@ impl Worker {
     /// The prompt for notes the person added while the agent worked, if there are any, and the
     /// Just-ask answers it carries so they're marked told once the turn finishes.
     fn added(&mut self, ws: &mut Workspace, deep: bool, sees_pictures: bool) -> Result<Option<AddedNotes>, ToolError> {
-        let notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner));
-        if notes.is_empty() {
-            return Ok(None);
+        let prepared = match self.take_pending_notes() {
+            Some(pending) => self.prepare_notes(ws, deep, sees_pictures, pending)?,
+            None => None,
+        };
+        if prepared.is_none() {
+            // The final check may be the last chance to acknowledge what a hook just took.
+            // A busy acknowledgement stays separate from requests that still need a prompt.
+            self.acknowledge_read_notes(ws)?;
         }
-        let pending = PendingNotes { notes: Arc::new(Mutex::new(notes)), waiting: self.notes.clone() };
+        Ok(prepared)
+    }
+
+    fn take_pending_notes(&self) -> Option<PendingNotes> {
+        let notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner));
+        (!notes.is_empty()).then(|| PendingNotes { notes: Arc::new(Mutex::new(notes)), waiting: self.notes.clone() })
+    }
+
+    fn prepare_notes(&mut self, ws: &mut Workspace, deep: bool, sees_pictures: bool, pending: PendingNotes) -> Result<Option<AddedNotes>, ToolError> {
         let mut notes = pending.notes.lock().unwrap_or_else(PoisonError::into_inner);
         // Removing a pending file wins ownership against the hook's rename. A hook that won
         // first keeps its read marker and is acknowledged by the relay, never this prompt.
@@ -1046,7 +1062,7 @@ impl Worker {
         Ok(Some(AddedNotes { prompt, questions, pending }))
     }
 
-    /// `send` has returned normally: the prompt owns these notes and the feed can show them.
+    /// The adapter accepted the prompt: it owns these notes and the feed can show them.
     fn sent_notes(&mut self, ws: &mut Workspace) {
         let Some(notes) = self.sending_notes.take() else { return };
         let notes = std::mem::take(&mut *notes.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1636,6 +1652,10 @@ impl Worker {
         fingerprints: &mut AppFingerprintCache,
     ) -> Result<String, ToolError> {
         for attempt in 0..EMPTY_TURN_TRIES {
+            if let Err(error) = self.stop.check() {
+                return Err(if attempt == 0 { error } else { self.give_back_taken(ws, error) });
+            }
+            self.accepted_in_turn = false;
             let before = fingerprints.scan(ws, &self.stop).ok();
             // The empty turn never reached the agent, so the retry carries the same fresh context.
             let reply = if attempt == 0 {
@@ -1644,7 +1664,11 @@ impl Worker {
                 // This retries the same prepared prompt. Keep its notes if the next attempt
                 // loses the conversation, just as a provider retry inside one turn does.
                 self.turn_retaining_notes(ws, agent, prompt, deep, fresh.clone(), wait_for_builder_retry)
-            }?;
+            };
+            let reply = match reply {
+                Err(error) if attempt > 0 && !self.accepted_in_turn => return Err(self.give_back_taken(ws, error)),
+                result => result?,
+            };
             if !agent.last_turn_empty() || before.is_none() || fingerprints.scan(ws, &self.stop).ok() != before {
                 return Ok(reply);
             }
@@ -1652,7 +1676,7 @@ impl Worker {
                 self.emit(RunEvent::Agent(AgentEvent::Status { text: EMPTY_TURN_AGAIN.into() }));
             }
         }
-        Err(ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX))
+        Err(self.give_back_taken(ws, ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX)))
     }
 
     /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.
@@ -1674,6 +1698,7 @@ impl Worker {
         wait_for: impl FnMut(&CancelToken, u64) -> Result<(), ToolError>,
     ) -> Result<String, ToolError> {
         self.taken_in_turn.clear();
+        self.accepted_in_turn = false;
         self.turn_retaining_notes(ws, agent, prompt, deep, fresh, wait_for)
     }
 
@@ -1782,11 +1807,12 @@ impl Worker {
         transient_retries_exhausted: bool,
     ) -> Result<String, ToolError> {
         if retry {
-            agent.retry(text);
+            agent.try_retry(text)?;
         } else {
-            agent.send(text);
-            self.sent_notes(ws);
+            agent.try_send(text)?;
         }
+        self.accepted_in_turn = true;
+        self.sent_notes(ws);
         let mut reply = String::new();
         let mut failed = None;
         let mut said = HashMap::new();
@@ -1907,7 +1933,7 @@ impl Worker {
         }
     }
 
-    /// A turn whose conversation was lost ends with `e`: the notes it took wait for the next run.
+    /// A lost or unreceived turn ends with `e`: the notes it took wait for the next run.
     /// That run is sent their text alone, so the Just-ask answers they carried are untold again.
     fn give_back_taken(&mut self, ws: &Workspace, e: ToolError) -> ToolError {
         let taken = std::mem::take(&mut self.taken_in_turn);
@@ -1938,7 +1964,6 @@ impl Worker {
     /// Notes the builder took at a step of this turn (its hook claimed them): they join the feed
     /// now and aren't sent again after the turn.
     fn relay_read_notes(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
-        let dir = notes::notes_dir(&ws.inbox_dir());
         let read = {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
             let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1949,6 +1974,11 @@ impl Worker {
         };
         // The hook already delivered these notes, even if their language choice cannot be saved.
         self.remember_read_notes(read);
+        self.acknowledge_read_notes(ws)
+    }
+
+    fn acknowledge_read_notes(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
+        let dir = notes::notes_dir(&ws.inbox_dir());
         if let Some((kind, _)) = &self.self_check {
             let requests: Vec<&str> = self.pending_read.iter().map(|n| n.shown.as_str()).collect();
             if !requests.is_empty()
@@ -1960,6 +1990,12 @@ impl Worker {
         if self.pending_read.is_empty() {
             return Ok(());
         }
+        let questions: Vec<AskedQuestion> = self.pending_read.iter().flat_map(|note| note.questions.iter().cloned()).collect();
+        if !questions.is_empty()
+            && let Err(error) = craft_anything_engine::questions::mark_told(ws, &questions)
+        {
+            return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
+        }
         if let Err(error) = self.inbox.with_reservation(|_| {
             for note in &self.pending_read {
                 notes::forget(&dir, note.id);
@@ -1970,14 +2006,6 @@ impl Worker {
         }
         let read = std::mem::take(&mut self.pending_read);
         resume_ghidra(ws, &read);
-        for n in read {
-            // The agent's hook took the note, so the Just-ask answers in its text were told.
-            if !n.questions.is_empty()
-                && let Err(e) = craft_anything_engine::questions::mark_told(ws, &n.questions)
-            {
-                log::warn!("couldn't record which questions the builder was told: {}", e.message);
-            }
-        }
         Ok(())
     }
 

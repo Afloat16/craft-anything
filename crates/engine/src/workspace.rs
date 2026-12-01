@@ -2213,6 +2213,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unowned_lock_name_does_not_claim_an_app_but_lifecycle_records_still_do() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = Workspace::create(directory.path(), "Parent", "Build an app", TargetRef::None).unwrap();
+        let app_inbox = parent.app_dir().join("inbox");
+        std::fs::create_dir_all(&app_inbox).unwrap();
+        let foreign_lock = app_inbox.join(lifecycle::LOCK);
+        std::fs::write(&foreign_lock, b"the application's own lock").unwrap();
+        let child = Workspace::create_at(&parent.app_dir().join("child"), "Child", "Save my project", TargetRef::None, None).unwrap();
+        child.save().expect("an application lock name must not block a nested project save");
+        assert_eq!(std::fs::read(&foreign_lock).unwrap(), b"the application's own lock");
+        parent.clone().delete().expect("an application lock name must not block parent deletion");
+        assert!(!parent.app_dir().exists());
+
+        for record in [
+            br#"{"#.as_slice(),
+            br#"{"kind":"craft-anything-project-lifecycle","version":2,"generation":null,"created_ms":1,"app_in_root":false,"state":"active"}"#.as_slice(),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let parent = Workspace::create(directory.path(), "Parent", "Keep uncertain metadata", TargetRef::None).unwrap();
+            let app_inbox = parent.app_dir().join("inbox");
+            std::fs::create_dir_all(&app_inbox).unwrap();
+            std::fs::write(app_inbox.join(lifecycle::LOCK), b"").unwrap();
+            std::fs::write(app_inbox.join(lifecycle::RECORD), record).unwrap();
+            let before = std::fs::read(parent.inbox_dir().join(lifecycle::RECORD)).unwrap();
+            assert!(parent.clone().delete().is_err(), "an unrecognized lifecycle record must still block deletion");
+            assert_eq!(std::fs::read(app_inbox.join(lifecycle::RECORD)).unwrap(), record);
+            assert_eq!(std::fs::read(parent.inbox_dir().join(lifecycle::RECORD)).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn a_message_takes_mp4_webm_and_mov_videos_up_to_100_mb() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, len: u64| {

@@ -194,8 +194,9 @@ The OS lock is the permanent regular `inbox/project.lock`; the lifecycle JSON is
 file so Windows readers never reopen locked data to read its contents. Creation, copying,
 manifest mutations and deletion hold the lock exclusively. Short feed, inbox, note, activity,
 transcript and attachment operations hold it shared. Normal acquisition is bounded by two
-seconds. A question waiter also checks its cancellation and actual deadline while blocked
-by an exclusive project operation. If it cannot acquire the reservation to withdraw the
+seconds. An active question waiter retries this temporary contention while checking its
+cancellation and actual question deadline. A short copy-lock timeout does not end the wait.
+If cancellation or the question deadline prevents acquiring the reservation to withdraw the
 question, it returns an explicit error without handing out an answer or changing the request.
 An already accepted answer holds a shared reservation, so the waiter can still reach its
 request lock and let that acceptance finish before withdrawing.
@@ -205,7 +206,15 @@ root-to-leaf order. Before changing its terminal record or payloads, a deletion 
 existing descendant projects in the paths it will remove. This covers a child operation that
 started before an ancestor became a project. A blocked descendant leaves the parent's
 record and payloads unchanged. The checks do not reserve a future descendant that has not
-yet created any coordination metadata, or an external process's namespace changes.
+yet published a project manifest or coordination metadata, or an external process's namespace
+changes. An unrelated `inbox/project.lock` alone does not make an app directory a project;
+recognized project metadata or a lifecycle record is required.
+
+Discovering a legacy descendant without coordination files does not create an inbox, lock
+file or active record. The scan locks its existing `craft.json` exclusively; a first legacy
+writer holds that manifest shared until it has acquired the permanent project lock. If the
+scan finds that the writer has established the permanent lock, it releases the manifest
+before waiting on that lock, so the writer can continue reading its manifest on Windows.
 
 Deletion then marks the original generation terminal, cleans owned payloads, and
 removes `craft.json` after successful cleanup. A cleanup error keeps the manifest readable;
@@ -215,15 +224,18 @@ folder reuses the same lock inode only after validating a terminal record, absen
 old manifest and owned payloads, and no extra inbox entries. Unknown inboxes and unfinished
 creations are not empty destinations. Personal app files, including an existing root
 `feed.lock`, are preserved; reusing a folder containing them still requires choosing Edit
-or Start from. Ancestor coordination reuses each existing project's inbox lock; no additional
-directory-wide or per-user global lock is created.
+or Start from. Ancestor coordination reuses each existing project's inbox lock, with the
+existing manifest coordinating the first legacy reservation. No additional directory-wide
+or per-user global lock file is created.
 
 A Workspace retains its original directory handle as well as its generation. Loaded feeds,
 inboxes, activity writers, usage clocks, queued notes and API conversations carry that
 original identity; saving does not reopen the path to claim whichever project is there now.
 An attached investigation's evidence, unknowns and annotations use its captured project
 owner through the whole write. An unrelated inbox's identity error does not prevent a
-standalone investigation from saving, while errors for the investigation's own project do.
+standalone investigation from saving, including another `.cany` store inside the same
+workspace. Implicit inbox ownership covers only its `investigation.cany` store and aliases;
+callers can still explicitly bind an investigation to its captured owner.
 Local MCP commands and notes hooks also carry the expected generation, so a command prepared
 by an old run cannot attach to a cooperating replacement created before the command starts.
 Legacy manifests keep `generation = None` on ordinary saves. Their held directory identity
@@ -251,10 +263,16 @@ proved. Same-session legacy drafts continue to use their retained live identity.
 
 ### Pending notes during a run
 
-A prepared follow-up prompt retains its note batch until the conversation accepts `send`.
-Preparation, progress-save or preflight errors restore that batch ahead of later arrivals.
+A prepared follow-up prompt retains its note batch until the adapter accepts its submission.
+Preparation, progress-save, preflight errors and local submission refusals restore that batch
+ahead of later arrivals. Two confirmed empty builder attempts return their unreceived notes;
+an empty attempt followed by a locally refused retry also returns them. An accepted retry
+does not duplicate their delivery event.
 An existing regular `*.read.json` marker means the hook already claimed the note; delayed
 bookkeeping does not put it back into the unsent queue or a finished run's next message.
+The final no-prompt check still acknowledges claimed notes, including request settings and
+Just-ask answers, before removing their markers. Busy acknowledgements remain separate from
+unsent requests and can retry without repeating the prompt.
 An explicitly lost conversation may return its claimed notes through the existing recovery
 path. If the original project or its read markers cannot be verified at finished-run handoff,
 the queue stays in that run's memory and the error is logged. This is not durable recovery

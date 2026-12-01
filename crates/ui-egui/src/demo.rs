@@ -335,7 +335,7 @@ pub fn fill_project(app: &mut CraftApp) {
         open_questions: vec!["May the original's logo and text be reused, or must they be placeholders?".into()],
         ..Default::default()
     };
-    app.workspace = Some(ws);
+    app.set_workspace(ws);
     app.state.screen = Screen::Project;
 }
 

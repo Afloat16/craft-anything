@@ -30,6 +30,32 @@ fn waiting_card(items: &[FeedItem], id: &str) -> bool {
 }
 
 #[test]
+fn a_copy_lock_timeout_keeps_the_question_waiter_active() {
+    let (_dir, ws, inbox) = workspace();
+    let id = question(&inbox, "Which colour?");
+    let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+    let (observed, waiting) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let (inbox, id) = (&inbox, &id);
+        let waiter = scope.spawn(move || {
+            inbox.try_wait_observing(id, Duration::from_secs(30), &|| false, read_answer, delivery::sync_directory, || {
+                observed.send(()).unwrap();
+                resumed.recv_timeout(Duration::from_secs(10)).unwrap();
+            })
+        });
+        let observation = waiting.recv_timeout(Duration::from_secs(10));
+        drop(copy);
+        observation.expect("a busy project must retry the still-active question after its lock timeout");
+        inbox.answer(id, &reply("Blue")).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap().unwrap(), Some(reply("Blue")));
+    });
+    assert!(inbox.request_withdrawn(&id).unwrap());
+    assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none(), "the saved reply is returned only once");
+}
+
+#[test]
 fn persistence_failure_leaves_the_request_waiting_without_publishing() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Which colour?");

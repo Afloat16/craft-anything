@@ -1115,27 +1115,36 @@ impl ApiConversation {
         self.resumed
     }
 
-    fn submit(&mut self, text: Option<String>) {
+    fn submit(&mut self, text: Option<String>) -> Result<(), ToolError> {
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.busy.store(true, Ordering::SeqCst);
         if self.to_worker.send(text).is_err() {
             self.busy.store(false, Ordering::SeqCst);
-            self.queued.push(AgentEvent::Error {
-                message: "The assistant isn't running any more.".into(),
-                remediation: Some("Start a new chat.".into()),
-                log: None,
-            });
+            return Err(ToolError::new(ErrorCode::EngineMissing, "The assistant isn't running any more.").with_remediation("Start a new chat."));
         }
+        Ok(())
     }
 }
 
 impl Conversation for ApiConversation {
     fn send(&mut self, text: &str) {
-        self.submit(Some(text.to_string()));
+        if let Err(error) = self.try_send(text) {
+            self.queued.push(AgentEvent::Error { message: error.message, remediation: error.remediation, log: None });
+        }
     }
 
-    fn retry(&mut self, _text: &str) {
-        self.submit(None);
+    fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
+        self.submit(Some(text.to_string()))
+    }
+
+    fn retry(&mut self, text: &str) {
+        if let Err(error) = self.try_retry(text) {
+            self.queued.push(AgentEvent::Error { message: error.message, remediation: error.remediation, log: None });
+        }
+    }
+
+    fn try_retry(&mut self, _text: &str) -> Result<(), ToolError> {
+        self.submit(None)
     }
 
     fn last_failure(&self) -> Option<TurnFailure> {
@@ -1175,6 +1184,24 @@ pub(crate) mod tests {
     use super::*;
     use crate::model::TurnResult;
     use std::collections::VecDeque;
+
+    /// The real submission boundary, with the worker's mailbox controlled by the test.
+    pub(crate) fn mailbox_conversation() -> (ApiConversation, Receiver<Option<String>>, Sender<AgentEvent>) {
+        let (to_worker, requests) = std::sync::mpsc::channel();
+        let (output, events) = std::sync::mpsc::channel();
+        let conversation = ApiConversation {
+            to_worker,
+            events,
+            busy: Arc::default(),
+            stop: Stop::default(),
+            cancel: Arc::new(Mutex::new(CancelToken::default())),
+            waiters: Arc::default(),
+            queued: Vec::new(),
+            resumed: false,
+            failure: Arc::default(),
+        };
+        (conversation, requests, output)
+    }
 
     /// Paths of boolean sub-schemas in `v`.
     fn boolean_subschemas(v: &Value, path: &str, out: &mut Vec<String>) {
