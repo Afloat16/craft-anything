@@ -145,6 +145,18 @@ if mode == "linux":
     clean()
     review_controls = [
         {
+            "label": "empty-turn-done-stop-return",
+            "path": "crates/ai/src/rebuild/mod.rs",
+            "old": "                    if !agent.last_turn_empty() && !agent.session_lost() {\n                        self.finish_taken_prompts()?;\n                    }\n                    if let Err(error) = self.stop.check() {\n                        // TurnDone has confirmed this empty turn. Stopping before the post-turn\n                        // scan must return its notes just as stopping during that scan does.\n                        return Err(if agent.last_turn_empty() { self.give_back_taken(ws, error) } else { error });\n                    }\n                    // An agent-level error",
+            "new": "                    if !agent.last_turn_empty() && !agent.session_lost() {\n                        self.finish_taken_prompts()?;\n                    }\n                    self.stop.check()?;\n                    // An agent-level error",
+            "package": "craft-anything-ai",
+            "test": "rebuild::tests::lifecycle_followup::cancellation_with_an_empty_turn_done_preserves_the_delivery_across_restart",
+            "assertions": [
+                "an empty TurnDone followed by Stop must return the original accepted note",
+                "left: []"
+            ]
+        },
+        {
             "label": "sending-before-acceptance",
             "path": "crates/ai/src/rebuild/notes.rs",
             "old": "    std::fs::rename(&path, sending(dir, id)).map_err(|error| ToolError::io(path.display(), error))",

@@ -1065,10 +1065,20 @@ fn cancellation_during_a_pre_submit_scan_preserves_the_unreceived_notes() {
 
 #[test]
 fn cancellation_during_a_post_turn_scan_returns_the_accepted_notes_and_their_answers() {
+    cancelled_empty_turn_preserves_its_delivery(false);
+}
+
+#[test]
+fn cancellation_with_an_empty_turn_done_preserves_the_delivery_across_restart() {
+    cancelled_empty_turn_preserves_its_delivery(true);
+}
+
+fn cancelled_empty_turn_preserves_its_delivery(cancel_in_poll: bool) {
     use craft_anything_engine::questions::{self, AskedQuestion};
 
     struct Empty {
         sends: usize,
+        cancel_in_poll: Option<CancelToken>,
     }
     impl Conversation for Empty {
         fn send(&mut self, _: &str) {
@@ -1078,6 +1088,9 @@ fn cancellation_during_a_post_turn_scan_returns_the_accepted_notes_and_their_ans
             true
         }
         fn poll(&mut self) -> Vec<AgentEvent> {
+            if let Some(stop) = &self.cancel_in_poll {
+                stop.cancel();
+            }
             vec![AgentEvent::TurnDone {
                 backend: "fixture".into(),
                 input_tokens: 0,
@@ -1099,17 +1112,19 @@ fn cancellation_during_a_post_turn_scan_returns_the_accepted_notes_and_their_ans
     let asked = AskedQuestion { deep: false, ..AskedQuestion::new("What should stay?".into(), "The layout.".into(), true, "Fixture".into(), None, 0) };
     questions::add(&ws, asked).unwrap();
     let run = bare_run(&ws);
-    let id = run.add_note("Keep this request".into(), "Keep this request".into(), Vec::new());
+    let pictures = if cancel_in_poll { vec![PathBuf::from("pictures/request.png")] } else { Vec::new() };
+    let id = run.add_note("Keep this request".into(), "Keep this request".into(), pictures);
+    let original = run.waiting().into_iter().find(|note| note.id == id).unwrap();
     let mut worker = notes_worker(&ws, &run);
     let (tx, events) = std::sync::mpsc::channel();
     worker.tx = tx;
     let added = worker.added(&mut ws, false, true).unwrap().unwrap();
-    let mut agent = Empty { sends: 0 };
+    let mut agent = Empty { sends: 0, cancel_in_poll: cancel_in_poll.then(|| worker.stop.clone()) };
     let mut fingerprints = AppFingerprintCache::default();
     let mut scans = 0;
     let result = worker.builder_turn_scanning(&mut ws, &mut agent, &added.prompt, false, None, |ws, stop| {
         scans += 1;
-        if scans == 2 {
+        if !cancel_in_poll && scans == 2 {
             stop.cancel();
         }
         fingerprints.scan(ws, stop)
@@ -1117,10 +1132,18 @@ fn cancellation_during_a_post_turn_scan_returns_the_accepted_notes_and_their_ans
     if result.is_ok() {
         questions::mark_told(&ws, &added.questions).unwrap();
     }
-    assert_eq!(result.expect_err("a cancelled scan cannot masquerade as changed files").code, ErrorCode::Cancelled);
-    assert_eq!((scans, agent.sends), (2, 1), "the accepted empty turn is not retried after cancellation");
+    if cancel_in_poll {
+        assert_eq!(result.expect_err("Stop after an empty TurnDone must still cancel the run").code, ErrorCode::Cancelled);
+        assert_eq!((scans, agent.sends), (1, 1), "the completed empty turn stops before another scan or submission");
+    } else {
+        assert_eq!(result.expect_err("a cancelled scan cannot masquerade as changed files").code, ErrorCode::Cancelled);
+        assert_eq!((scans, agent.sends), (2, 1), "the accepted empty turn is not retried after cancellation");
+    }
     drop(added);
     let returned = run.try_take_notes().unwrap();
+    if cancel_in_poll {
+        assert_eq!(returned, std::slice::from_ref(&original), "an empty TurnDone followed by Stop must return the original accepted note");
+    }
     assert_eq!(returned.iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
     assert_eq!(returned[0].questions.len(), 1);
     assert_eq!(questions::untold(&ws, false).len(), 1, "the caller cannot acknowledge answers after a cancelled turn");

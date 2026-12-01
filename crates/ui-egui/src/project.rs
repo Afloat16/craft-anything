@@ -3443,7 +3443,8 @@ mod tests {
         app.state.project_attachments = vec![picture.clone()];
         let ctx = egui::Context::default();
         let events = vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
-        let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        output.textures_delta.clear();
         assert!(matches!(app.state.screen, Screen::Home));
         assert!(same_project(app.workspace.as_ref().unwrap(), &a), "Escape leaves the previous workspace installed");
 
