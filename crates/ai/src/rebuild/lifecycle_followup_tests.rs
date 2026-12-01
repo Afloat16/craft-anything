@@ -133,7 +133,8 @@ fn a_busy_note_poll_keeps_waiting_notes_and_a_deleted_owner_still_fails() {
     let before = worker.notes.lock().unwrap().len();
     assert!(before > 0);
     worker.relay_read_notes(&mut ws).unwrap();
-    assert_eq!(worker.notes.lock().unwrap().len(), before);
+    assert!(worker.notes.lock().unwrap().is_empty(), "a claimed note is not an unsent request");
+    assert_eq!(worker.pending_read.len(), before, "its acknowledgement waits for the copy");
     drop(copy);
     worker.relay_read_notes(&mut ws).unwrap();
     assert!(worker.notes.lock().unwrap().is_empty());
@@ -193,8 +194,9 @@ fn note_relay_defers_a_copy_started_after_polling_without_consuming_or_replaying
         let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request, held: Mutex::new(None) });
         worker.self_check = Some((kind.clone(), 1.0));
         worker.relay_read_notes(&mut ws).expect("a copy begun after note polling must defer without stopping the build");
-        assert_eq!(worker.notes.lock().unwrap().len(), 2, "a busy stage keeps both notes pending");
-        assert!(worker.taken_in_turn.is_empty(), "pending notes have not been acknowledged");
+        assert!(worker.notes.lock().unwrap().is_empty(), "already delivered notes cannot return to the unsent queue");
+        assert_eq!(worker.pending_read.len(), 2, "a busy stage keeps both acknowledgements pending");
+        assert_eq!(worker.taken_in_turn.len(), 2, "a lost conversation can still return what its hook already took");
         drop(kind.held.lock().unwrap().take());
         worker.relay_read_notes(&mut ws).unwrap();
         assert!(worker.notes.lock().unwrap().is_empty());
@@ -202,4 +204,294 @@ fn note_relay_defers_a_copy_started_after_polling_without_consuming_or_replaying
         worker.relay_read_notes(&mut ws).unwrap();
         assert_eq!(worker.taken_in_turn.len(), 2, "retrying does not replay acknowledged notes");
     }
+}
+
+#[test]
+fn unsent_notes_survive_a_busy_cleanup_and_are_consumed_only_after_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Pending notes", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+    let id = run.add_note("Keep this memory-only request".into(), "Keep this request".into(), Vec::new());
+    let first = run.waiting().pop().unwrap();
+    assert!(!notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.json")).exists(), "the busy hand-over left only the in-memory note");
+    let mut worker = notes_worker(&ws, &run);
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    let later = Note { id: id + 1, text: "And this later request".into(), shown: "Later request".into(), ..first.clone() };
+    let waiting = worker.notes.clone();
+    let arrived = later.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut waiting = waiting.lock().unwrap();
+                if waiting.is_empty() {
+                    waiting.push(arrived);
+                    return;
+                }
+                assert!(Instant::now() < until, "the fixture must observe the drained batch");
+                drop(waiting);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let error = match worker.added(&mut ws, true, true) {
+            Err(error) => error,
+            Ok(_) => panic!("cleanup must wait for the active copy"),
+        };
+        assert_eq!(error.code, ErrorCode::TimedOut);
+    });
+    drop(copy);
+    assert_eq!(run.waiting(), [first.clone(), later.clone()], "failed cleanup restores older notes ahead of new arrivals");
+    assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "unsent notes must not appear as delivered");
+    let invalid = notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.json"));
+    std::fs::create_dir_all(&invalid).unwrap();
+    assert!(worker.added(&mut ws, true, true).is_err(), "an undeletable hand-over cannot count as owning the note");
+    assert_eq!(run.waiting(), [first.clone(), later.clone()]);
+    std::fs::remove_dir(&invalid).unwrap();
+    let added = worker.added(&mut ws, true, true).unwrap().unwrap();
+    assert!(added.prompt.contains(&first.text) && added.prompt.contains(&later.text));
+    assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "preparing a prompt does not deliver it");
+    deliver_added(&mut worker, &mut ws, &added);
+    drop(added);
+    assert!(run.waiting().is_empty(), "an accepted prompt consumes its batch instead of restoring it");
+    assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 2, "each accepted note is published once");
+}
+
+#[test]
+fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+    use crate::model::{Block, ChatModel, Delta, Stop, StopReason, TurnRequest, TurnResult};
+    use craft_anything_engine::workspace::progress::BUILD_PROGRESS_FILE;
+
+    struct NoteDuringTurn {
+        script: Scripted,
+        notes: Arc<Mutex<Vec<Note>>>,
+    }
+    impl ChatModel for NoteDuringTurn {
+        fn turn(&mut self, request: &TurnRequest<'_>, delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            self.notes.lock().unwrap().push(Note {
+                id: 901,
+                text: "The pending follow-up".into(),
+                shown: "The pending follow-up".into(),
+                pictures: Vec::new(),
+                questions: Vec::new(),
+                added: std::time::SystemTime::now(),
+            });
+            self.script.turn(request, delta, stop)
+        }
+        fn model(&self) -> String {
+            self.script.model()
+        }
+    }
+
+    struct FailAfterPreparation {
+        stop: Option<CancelToken>,
+    }
+    impl TargetKind for FailAfterPreparation {
+        fn id(&self) -> &'static str { "prepared-note-fixture" }
+        fn words(&self) -> KindWords { kind("app").words() }
+        fn detect(&self, _: &DetectCx) -> Option<u32> { Some(u32::MAX) }
+        fn default_stack(&self, _: &DetectCx) -> &'static str { "Rust (console)" }
+        fn goal(&self) -> &'static str { "an app" }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> { Vec::new() }
+        fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+            if requests.contains(&"The pending follow-up") {
+                if let Some(stop) = &self.stop {
+                    stop.cancel();
+                } else {
+                    let path = ws.root.join(BUILD_PROGRESS_FILE);
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    for cancelled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Prepared notes", "Build an app", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.capture_dir()).unwrap();
+        ws.manifest.stack = "Rust (console)".into();
+        ws.save().unwrap();
+        let mut worker = check_worker(&ws, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let seen = Arc::default();
+        let model = NoteDuringTurn {
+            script: Scripted {
+                turns: [turn(vec![Block::Text { text: "Completed the first request".into() }], StopReason::EndTurn)].into(),
+                seen: Arc::clone(&seen),
+            },
+            notes: worker.notes.clone(),
+        };
+        let slot = ModelSlot {
+            name: "Scripted".into(), model: Box::new(model), local: true, effort: None,
+            max_turns: 10, context_tokens: 0, tools: Default::default(),
+        };
+        let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+        let entry = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Scripted".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(),
+                base_url: None, ssh_host: None, enabled: true,
+            },
+            options: Default::default(),
+        };
+        let mut opts = RunOptions { message: Some("Build the first request".into()), ..RunOptions::default() };
+        opts.kinds.register(Arc::new(FailAfterPreparation { stop: cancelled.then(|| worker.stop.clone()) }));
+        let error = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1, "the prepared follow-up has not reached a second model turn");
+        if cancelled {
+            assert_eq!(error.code, ErrorCode::Cancelled);
+        } else {
+            assert!(error.message.contains("build-progress.json"), "the actual progress-write error is retained: {error:?}");
+        }
+        assert_eq!(worker.notes.lock().unwrap().iter().map(|note| note.text.as_str()).collect::<Vec<_>>(), ["The pending follow-up"], "pre-send failures must restore the prepared request");
+        assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "a pre-send failure cannot publish a delivered-note event");
+    }
+}
+
+#[test]
+fn hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage() {
+    for stage in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Claimed notes", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Already delivered by the hook".into(), "Already delivered".into(), Vec::new());
+        let notes_dir = notes::notes_dir(&ws.inbox_dir());
+        assert_eq!(notes::claim(&notes_dir).len(), 1);
+        let mut worker = notes_worker(&ws, &run);
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let copy = (stage == 0).then(|| ws.identity().unwrap().reserve_exclusive().unwrap());
+        let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request: stage == 1, held: Mutex::new(None) });
+        if stage != 0 {
+            worker.self_check = Some((kind.clone(), 1.0));
+        }
+        worker.relay_read_notes(&mut ws).unwrap();
+        run.running.store(false, Ordering::SeqCst);
+        assert!(run.take_notes().is_empty(), "finished-run handoff cannot resend a hook-claimed note");
+        assert!(run.waiting().is_empty(), "the busy relay separates delivered notes from unsent requests");
+        assert_eq!(worker.pending_read.len(), 1, "the busy relay leaves its acknowledgement pending");
+        drop(copy);
+        drop(kind.held.lock().unwrap().take());
+        assert!(worker.added(&mut ws, true, true).unwrap().is_none(), "a hook-claimed note must never re-enter the next prompt after a busy relay");
+        assert!(notes::was_read(&notes_dir, id), "preparing a prompt must preserve the hook's claim marker");
+        assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })));
+        worker.relay_read_notes(&mut ws).unwrap();
+        assert!(run.waiting().is_empty());
+        assert!(!notes::was_read(&notes_dir, id));
+        assert_eq!(worker.taken_in_turn.len(), 1);
+        worker.relay_read_notes(&mut ws).unwrap();
+        assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "the delayed acknowledgement is published once");
+    }
+}
+
+#[test]
+fn extraction_directory_creation_keeps_the_original_project_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
+    ws.clone().delete().unwrap();
+    assert_eq!(create_original_dir(&ws).expect_err("extraction must not recreate a deleted project").code, ErrorCode::NotFound);
+    assert!(!ws.app_dir().exists(), "deletion's terminal reservation must not grow new payload");
+    let replacement = Workspace::create_at(&ws.root, "Replacement", "Keep it", TargetRef::None, None).unwrap();
+    assert_eq!(create_original_dir(&ws).expect_err("extraction must reject a replacement project").code, ErrorCode::FileChanged);
+    assert!(!replacement.app_dir().exists());
+    create_original_dir(&replacement).unwrap();
+    assert!(replacement.app_dir().join("Original").is_dir(), "a current owner can prepare extraction");
+}
+
+#[test]
+fn finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Finished notes", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let claimed = run.add_note("The hook already got this".into(), "Read request".into(), Vec::new());
+    let notes_dir = notes::notes_dir(&ws.inbox_dir());
+    assert_eq!(notes::claim(&notes_dir).len(), 1);
+    let mut worker = notes_worker(&ws, &run);
+    let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+    worker.relay_read_notes(&mut ws).unwrap();
+    assert_eq!(worker.pending_read.len(), 1);
+    run.running.store(false, Ordering::SeqCst);
+    assert!(run.take_notes().is_empty(), "a finished run cannot hand a hook-delivered note to another run");
+    assert!(notes::was_read(&notes_dir, claimed), "the busy acknowledgement has not removed the marker");
+    let error = worker.give_back_taken(&ws, ToolError::new(ErrorCode::ProgramFailed, "The conversation was lost"));
+    assert_eq!(error.message, "The conversation was lost");
+    assert!(worker.pending_read.is_empty(), "returned notes are no longer pending delivery acknowledgement");
+    let returned = run.take_notes();
+    assert_eq!(returned.iter().map(|note| note.id).collect::<Vec<_>>(), [claimed], "explicit lost-conversation returns override their old read markers");
+    assert!(run.returned_notes.lock().unwrap().is_empty(), "successful handoff releases the returned IDs");
+    drop(copy);
+
+    // A hook may finish after the last relay. Finished-run handoff checks that claim too,
+    // without taking a write reservation from an unrelated source copy.
+    let late = run.add_note("Claimed after the last relay".into(), "Late claim".into(), Vec::new());
+    assert_eq!(notes::claim(&notes_dir).len(), 1);
+    let unread = run.add_note("Still waiting".into(), "Still waiting".into(), Vec::new());
+    let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+    let left = run.take_notes();
+    assert_eq!(left.iter().map(|note| note.id).collect::<Vec<_>>(), [unread], "a late read marker cannot become the next prompt");
+    assert!(notes::was_read(&notes_dir, late));
+    drop(copy);
+
+    // Prompt-delivered notes belong to the same turn as hook-delivered notes: a backend
+    // explicitly losing that conversation must return both kinds, even after send returned.
+    struct Lost {
+        sent: Vec<String>,
+        empty_first: bool,
+    }
+    impl Conversation for Lost {
+        fn send(&mut self, text: &str) { self.sent.push(text.into()); }
+        fn session_lost(&self) -> bool { !self.last_turn_empty() }
+        fn last_turn_empty(&self) -> bool { self.empty_first && self.sent.len() == 1 }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            let mut events = Vec::new();
+            if !self.last_turn_empty() {
+                events.push(AgentEvent::Error { message: "The prepared conversation was lost".into(), remediation: None, log: None });
+            }
+            events.push(AgentEvent::TurnDone {
+                backend: "fixture".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false,
+                cost_usd: None, cost_is_estimate: false,
+            });
+            events
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool { false }
+    }
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    for empty_first in [false, true] {
+        let prompt_note = run.add_note("Recover the accepted prompt".into(), "Recover the prompt".into(), Vec::new());
+        let added = worker.added(&mut ws, true, true).unwrap().unwrap();
+        let (sent, events) = std::sync::mpsc::channel();
+        worker.tx = sent;
+        let mut lost = Lost { sent: Vec::new(), empty_first };
+        let error = worker.builder_turn(&mut ws, &mut lost, &added.prompt, true, None, &mut AppFingerprintCache::default()).unwrap_err();
+        assert_eq!(error.message, "The prepared conversation was lost");
+        assert_eq!(lost.sent.len(), 1 + usize::from(empty_first), "an empty turn retries the same builder invocation exactly once");
+        assert!(lost.sent.iter().all(|sent| sent == &added.prompt));
+        drop(added);
+        assert_eq!(run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(), [prompt_note], "a lost conversation returns its accepted prompt notes, including after an empty-turn retry");
+        assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "returning a note cannot publish a duplicate delivery");
+        assert!(run.returned_notes.lock().unwrap().is_empty());
+    }
+
+    // An invalid marker is an error, not proof that the builder received anything. The same
+    // retained run can hand its queue over once the bad record is removed.
+    let malformed = run.add_note("Keep this undecided request".into(), "Undecided".into(), Vec::new());
+    std::fs::create_dir(notes_dir.join(format!("{malformed}.read.json"))).unwrap();
+    assert!(run.take_notes().is_empty());
+    assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [malformed], "failed claim classification must preserve the entire queue");
+    std::fs::remove_dir(notes_dir.join(format!("{malformed}.read.json"))).unwrap();
+    assert_eq!(run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(), [malformed]);
+
+    let stale = run.add_note("Keep the original owner's request".into(), "Original owner".into(), Vec::new());
+    ws.clone().delete().unwrap();
+    let replacement = Workspace::create_at(&ws.root, "Replacement", "Keep it", TargetRef::None, None).unwrap();
+    assert!(run.take_notes().is_empty());
+    assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [stale], "failed identity checks must not consume the old queue");
+    assert!(!notes::notes_dir(&replacement.inbox_dir()).exists());
 }

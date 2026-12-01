@@ -477,6 +477,30 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// The durable part of a project's identity, used only to restore its saved prompt.
+/// A legacy directory handle cannot prove identity after the process exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDraftIdentity {
+    root: PathBuf,
+    generation: String,
+}
+
+impl SavedDraftIdentity {
+    fn capture(project: &craft_anything_engine::workspace::ProjectIdentity) -> Option<Self> {
+        let generation = project.generation().filter(|generation| !generation.is_empty())?;
+        Some(Self { root: project.root().to_path_buf(), generation: generation.to_owned() })
+    }
+
+    fn matches(&self, project: &craft_anything_engine::workspace::ProjectIdentity) -> bool {
+        !self.generation.is_empty() && self.root.as_path() == project.root() && Some(self.generation.as_str()) == project.generation()
+    }
+}
+
+struct SavedProjectDraft {
+    text: String,
+    identity: Option<SavedDraftIdentity>,
+}
+
 /// UI preferences remembered between launches (through eframe's storage).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -502,6 +526,10 @@ pub struct Prefs {
     /// What was typed in each project's box and not sent yet, by project folder.
     #[serde(default)]
     pub unsent: std::collections::BTreeMap<PathBuf, String>,
+    /// Only drafts with a matching durable project identity are restored automatically.
+    /// Older unbound drafts remain saved without being assigned to a project by path alone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unsent_identities: std::collections::BTreeMap<PathBuf, SavedDraftIdentity>,
 }
 
 pub const PREFS_KEY: &str = "craft-anything-ui";
@@ -608,6 +636,9 @@ pub struct CraftApp {
     pending_attach_checks: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, usize)>,
     /// Canonical identities find the UI path under which that project's draft was saved.
     project_draft_roots: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, PathBuf)>,
+    /// Preferences loaded from another process stay separate until their generation matches.
+    /// Unverified and replaced-project drafts are kept here, never adopted by a later open.
+    restored_project_drafts: std::collections::BTreeMap<PathBuf, SavedProjectDraft>,
     pending_make_checks: usize,
     /// Projects whose Send is waiting for their own picture checks to finish.
     send_after_checks: std::collections::BTreeMap<PathBuf, craft_anything_engine::workspace::ProjectIdentity>,
@@ -800,6 +831,7 @@ impl CraftApp {
             pending_paste: None,
             pending_attach_checks: Default::default(),
             project_draft_roots: Default::default(),
+            restored_project_drafts: Default::default(),
             pending_make_checks: 0,
             send_after_checks: Default::default(),
             failed_messages: Vec::new(),
@@ -914,7 +946,16 @@ impl CraftApp {
         if let Some(d) = p.make {
             self.state.make = d;
         }
-        self.state.unsent = p.unsent.into_iter().map(|(root, text)| (root, (text, Vec::new()))).collect();
+        self.state.unsent.clear();
+        let mut identities = p.unsent_identities;
+        self.restored_project_drafts = p
+            .unsent
+            .into_iter()
+            .map(|(root, text)| {
+                let identity = identities.remove(&root);
+                (root, SavedProjectDraft { text, identity })
+            })
+            .collect();
         // Back to the project that was open, with its conversation, if it's still there.
         // Restoring `last_project` must not silently re-add an unlisted folder to `project_folders` (#2340).
         if let Some(ws) = p.last_project.and_then(|root| craft_anything_engine::workspace::Workspace::open(&root).ok()) {
@@ -924,17 +965,36 @@ impl CraftApp {
 
     pub fn prefs(&self) -> Prefs {
         let mut unsent: std::collections::BTreeMap<PathBuf, String> =
-            self.state.unsent.iter().filter(|(_, (t, _))| !t.trim().is_empty()).map(|(r, (t, _))| (r.clone(), t.clone())).collect();
+            self.restored_project_drafts.iter().map(|(root, draft)| (root.clone(), draft.text.clone())).collect();
+        let mut unsent_identities: std::collections::BTreeMap<PathBuf, SavedDraftIdentity> =
+            self.restored_project_drafts.iter().filter_map(|(root, draft)| draft.identity.clone().map(|identity| (root.clone(), identity))).collect();
+        for (root, (text, _)) in &self.state.unsent {
+            if text.trim().is_empty() {
+                continue;
+            }
+            unsent.insert(root.clone(), text.clone());
+            unsent_identities.remove(root);
+            if let Some(identity) =
+                self.project_draft_roots.values().find(|(_, saved_root)| saved_root == root).and_then(|(project, _)| SavedDraftIdentity::capture(project))
+            {
+                unsent_identities.insert(root.clone(), identity);
+            }
+        }
         if let Some(ws) = &self.workspace
             && !self.state.project_input.trim().is_empty()
         {
             unsent.insert(ws.root.clone(), self.state.project_input.clone());
+            unsent_identities.remove(&ws.root);
+            if let Some(identity) = ws.identity().ok().and_then(SavedDraftIdentity::capture) {
+                unsent_identities.insert(ws.root.clone(), identity);
+            }
         }
         let m = &self.state.make;
         let make = (!m.request.trim().is_empty() || !m.url.trim().is_empty() || !m.pictures.is_empty()).then(|| m.clone());
         Prefs {
             make,
             unsent,
+            unsent_identities,
             sidebar_folded: self.state.sidebar_folded,
             pins_collapsed: self.state.pins_collapsed,
             purpose: self.state.purpose,

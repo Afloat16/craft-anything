@@ -200,6 +200,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("deliver", "continues send_message after its attachments are copied"),
     ("keep_failed_message", "retains a failed send for its original project's prompt box"),
     ("restore_failed_message", "restores a failed send only into its original empty prompt box"),
+    ("restore_saved_project_draft", "restores a preference draft only after its project generation matches"),
     ("show_update_outcome_on_start", "native startup queues the previous helper result for the first window frame; no document action"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),

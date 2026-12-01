@@ -123,9 +123,30 @@ pub fn take_back(dir: &Path, id: u64) -> bool {
     std::fs::remove_file(pending(dir, id)).is_ok()
 }
 
+/// Claim a waiting note for the next prompt against the hook's atomic rename. A note with
+/// neither file is memory-only (its hand-over write failed); a read marker belongs to the hook.
+/// An I/O error must not be mistaken for ownership while a pending file can still be claimed.
+pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
+    match std::fs::remove_file(pending(dir, id)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => was_read_checked(dir, id).map(|claimed| !claimed),
+        Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+    }
+}
+
 /// The builder has read the note (it was claimed).
 pub fn was_read(dir: &Path, id: u64) -> bool {
     read(dir, id).is_file()
+}
+
+pub(super) fn was_read_checked(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
+    let path = read(dir, id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(craft_anything_evidence::ToolError::invalid(format!("The note read marker isn't a regular file: {}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(craft_anything_evidence::ToolError::io(path.display(), error)),
+    }
 }
 
 /// Done with a note: its files go.

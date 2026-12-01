@@ -97,7 +97,27 @@ impl Answer {
 #[derive(Debug, Clone)]
 pub struct Inbox {
     dir: PathBuf,
-    owner: Option<Result<crate::workspace::ProjectIdentity, ToolError>>,
+    owner: Option<InboxProject>,
+}
+
+#[derive(Debug, Clone)]
+struct InboxProject {
+    root: PathBuf,
+    identity: Result<crate::workspace::ProjectIdentity, ToolError>,
+}
+
+impl InboxProject {
+    fn new(root: &Path, identity: Result<crate::workspace::ProjectIdentity, ToolError>) -> Self {
+        let root = identity.as_ref().map_or_else(
+            |_| crate::workspace::real_path(root).unwrap_or_else(|| crate::workspace::normalized(root)),
+            |identity| identity.root().to_path_buf(),
+        );
+        Self { root, identity }
+    }
+
+    fn identity(&self) -> Result<&crate::workspace::ProjectIdentity, ToolError> {
+        self.identity.as_ref().map_err(Clone::clone)
+    }
 }
 
 pub(crate) enum SubmissionStatus {
@@ -231,16 +251,19 @@ impl Inbox {
     pub fn new(dir: impl Into<PathBuf>) -> Inbox {
         let mut dir = crate::workspace::absolute(&dir.into());
         let owner = dir.parent().filter(|_| dir.file_name().is_some_and(|name| name == "inbox")).and_then(|root| {
-            match std::fs::symlink_metadata(root.join(crate::workspace::MANIFEST)) {
+            let identity = match std::fs::symlink_metadata(root.join(crate::workspace::MANIFEST)) {
                 Ok(_) => Some(crate::workspace::Workspace::open(root).and_then(|ws| ws.identity().cloned())),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(dir.join(crate::workspace::lifecycle::RECORD)) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     _ => Some(Err(crate::workspace::lifecycle::changed())),
                 },
                 Err(error) => Some(Err(ToolError::io(root.display(), error))),
-            }
+            };
+            identity.map(|identity| InboxProject::new(root, identity))
         });
-        if let Some(Ok(identity)) = &owner {
+        if let Some(owner) = &owner
+            && let Ok(identity) = owner.identity()
+        {
             dir = identity.root().join("inbox");
         }
         Inbox { dir, owner }
@@ -261,20 +284,20 @@ impl Inbox {
             owner = Err(ToolError::invalid("The inbox is outside its project."));
         }
         let dir = mapped.unwrap_or(dir);
-        Inbox { dir, owner: Some(owner) }
+        Inbox { dir, owner: Some(InboxProject::new(&ws.root, owner)) }
     }
 
     fn reserve(&self) -> Result<Option<crate::workspace::ProjectGuard>, ToolError> {
-        self.owner.as_ref().map(|owner| owner.as_ref().map_err(Clone::clone).and_then(|identity| identity.reserve())).transpose()
+        self.owner.as_ref().map(|owner| owner.identity().and_then(|identity| identity.reserve())).transpose()
     }
 
     fn reserve_waiting(&self, interrupted: &dyn Fn() -> Result<(), ToolError>) -> Result<Option<crate::workspace::ProjectGuard>, ToolError> {
-        self.owner.as_ref().map(|owner| owner.as_ref().map_err(Clone::clone).and_then(|identity| identity.reserve_waiting(interrupted))).transpose()
+        self.owner.as_ref().map(|owner| owner.identity().and_then(|identity| identity.reserve_waiting(interrupted))).transpose()
     }
 
     fn check_reservation(&self, guard: Option<&crate::workspace::ProjectGuard>) -> Result<(), ToolError> {
         if let Some(owner) = &self.owner {
-            let identity = owner.as_ref().map_err(Clone::clone)?;
+            let identity = owner.identity()?;
             let guard = guard.ok_or_else(crate::workspace::lifecycle::changed)?;
             guard.check(identity)?;
             let relative = self.dir.strip_prefix(identity.root()).map_err(|_| ToolError::invalid("The inbox is outside its project."))?;
@@ -297,12 +320,17 @@ impl Inbox {
     /// Current choices from the project this inbox was originally attached to. A stale
     /// inbox must not adopt the preferences or permissions of a replacement project.
     pub fn workspace(&self) -> Result<Option<crate::workspace::Workspace>, ToolError> {
-        self.owner.as_ref().map(|owner| owner.as_ref().map_err(Clone::clone).and_then(|identity| identity.workspace())).transpose()
+        self.owner.as_ref().map(|owner| owner.identity().and_then(|identity| identity.workspace())).transpose()
     }
 
     /// The captured owner, without reopening the pathname or adopting a replacement project.
     pub fn project_identity(&self) -> Result<Option<&crate::workspace::ProjectIdentity>, ToolError> {
-        self.owner.as_ref().map(|owner| owner.as_ref().map_err(Clone::clone)).transpose()
+        self.owner.as_ref().map(InboxProject::identity).transpose()
+    }
+
+    /// The selected owner remains known even when its manifest could not supply an identity.
+    pub(crate) fn project_root(&self) -> Option<&Path> {
+        self.owner.as_ref().map(|owner| owner.root.as_path())
     }
 
     /// A short compound inbox operation, bound to the task's original project. The callback
@@ -316,7 +344,7 @@ impl Inbox {
     /// Check a local builder's serialized expectation before attaching its MCP session. New
     /// creations always have a generation, so an old legacy command cannot adopt a new project.
     pub fn expect_generation(&self, expected: &str) -> Result<(), ToolError> {
-        let identity = self.owner.as_ref().ok_or_else(crate::workspace::lifecycle::changed)?.as_ref().map_err(Clone::clone)?;
+        let identity = self.owner.as_ref().ok_or_else(crate::workspace::lifecycle::changed)?.identity()?;
         if identity.generation().unwrap_or("legacy") != expected {
             return Err(crate::workspace::lifecycle::changed());
         }
@@ -431,7 +459,7 @@ impl Inbox {
 
     fn check_read(&self) -> Result<(), ToolError> {
         if let Some(owner) = &self.owner {
-            let identity = owner.as_ref().map_err(Clone::clone)?;
+            let identity = owner.identity()?;
             identity.check_read(identity.root())?;
         }
         Ok(())

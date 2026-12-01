@@ -109,6 +109,16 @@ impl ProjectIdentity {
 
     fn reserve_for(&self, terminal: bool, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<ProjectGuard, ToolError> {
         self.check_directory(&self.root)?;
+        let ancestors = ProjectGuard::ancestors(&self.root, wait)?;
+        let mut guard = self.reserve_self(terminal, wait, exclusive)?;
+        guard.ancestors = ancestors;
+        Ok(guard)
+    }
+
+    // Ancestors are already reserved in root-to-leaf order. A parent deletion also uses this
+    // entry point for its descendants, without trying to reacquire its own exclusive lock.
+    fn reserve_self(&self, terminal: bool, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<ProjectGuard, ToolError> {
+        self.check_directory(&self.root)?;
         let manifest = Workspace::read_manifest_at(&self.root)?;
         if !self.matches(&manifest) {
             return Err(changed());
@@ -207,6 +217,7 @@ pub struct ProjectGuard {
     record: Option<Record>,
     created_inbox: bool,
     exclusive: bool,
+    ancestors: Vec<ProjectGuard>,
 }
 
 impl ProjectGuard {
@@ -254,7 +265,7 @@ impl ProjectGuard {
         }
         let coordination =
             Handle::from_file(file.try_clone().map_err(|error| ToolError::io(path.display(), error))?).map_err(|error| ToolError::io(path.display(), error))?;
-        let mut guard = Self { root: root.to_path_buf(), directory, coordination, _lock: file, record: None, created_inbox, exclusive };
+        let mut guard = Self { root: root.to_path_buf(), directory, coordination, _lock: file, record: None, created_inbox, exclusive, ancestors: Vec::new() };
         guard.check_directory()?;
         let record_path = inbox.join(RECORD);
         guard.record = match std::fs::symlink_metadata(&record_path) {
@@ -271,6 +282,82 @@ impl ProjectGuard {
             Err(error) => return Err(ToolError::io(record_path.display(), error)),
         };
         Ok(guard)
+    }
+
+    fn at(root: &Path, wait: Option<&dyn Fn() -> Result<(), ToolError>>, exclusive: bool) -> Result<Option<Self>, ToolError> {
+        let inbox = root.join("inbox");
+        let coordinated = match std::fs::symlink_metadata(&inbox) {
+            Ok(metadata) if ordinary_directory(&metadata) => entry_exists(&inbox.join(LOCK))? || entry_exists(&inbox.join(RECORD))?,
+            Ok(_) => false,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+            Err(error) => return Err(ToolError::io(inbox.display(), error)),
+        };
+        if !coordinated {
+            // An app or fixture can have an unrelated craft.json. Only a supported legacy
+            // project can initialize a missing reservation; newer identities refuse to do so.
+            let Ok(workspace) = Workspace::open(root) else { return Ok(None) };
+            if workspace.is_read_only() || workspace.manifest.generation.is_some() {
+                return Ok(None);
+            }
+            return workspace.identity()?.reserve_self(true, wait, exclusive).map(Some);
+        }
+        if entry_exists(&root.join(MANIFEST))? {
+            let workspace = Workspace::open(root)?;
+            return workspace.identity()?.reserve_self(true, wait, exclusive).map(Some);
+        }
+        // Preparing and terminal shells have no manifest. Their existing coordination file
+        // still serializes a creator or cleanup; unknown partial state is not safe to remove.
+        let guard = Self::open(root, false, wait, exclusive)?;
+        if guard.record.is_none() {
+            return Err(invalid_reservation(&inbox));
+        }
+        Ok(Some(guard))
+    }
+
+    fn ancestors(root: &Path, wait: Option<&dyn Fn() -> Result<(), ToolError>>) -> Result<Vec<Self>, ToolError> {
+        let mut roots: Vec<_> = root.ancestors().skip(1).collect();
+        roots.reverse();
+        let mut guards = Vec::new();
+        for root in roots {
+            if let Some(guard) = Self::at(root, wait, false)? {
+                guards.push(guard);
+            }
+        }
+        Ok(guards)
+    }
+
+    /// Called with the deleting parent's exclusive reservation, before its terminal record or
+    /// any payload changes. Existing children that began before this ancestor was a project
+    /// may not hold its shared lock, so also reserve their own coordination files directly.
+    pub(super) fn descendants(paths: &[PathBuf]) -> Result<Vec<Self>, ToolError> {
+        let mut pending = paths.to_vec();
+        pending.sort();
+        pending.reverse();
+        let mut guards = Vec::new();
+        while let Some(root) = pending.pop() {
+            let metadata = match std::fs::symlink_metadata(&root) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(ToolError::io(root.display(), error)),
+            };
+            if !ordinary_directory(&metadata) {
+                continue;
+            }
+            if let Some(guard) = Self::at(&root, None, true)? {
+                guards.push(guard);
+            }
+            let mut children = Vec::new();
+            for entry in std::fs::read_dir(&root).map_err(|error| ToolError::io(root.display(), error))? {
+                let entry = entry.map_err(|error| ToolError::io(root.display(), error))?;
+                let kind = entry.file_type().map_err(|error| ToolError::io(entry.path().display(), error))?;
+                if kind.is_dir() && !kind.is_symlink() {
+                    children.push(entry.path());
+                }
+            }
+            children.sort();
+            pending.extend(children.into_iter().rev());
+        }
+        Ok(guards)
     }
 
     pub(super) fn prepare(root: &Path, manifest: &Manifest) -> Result<Self, ToolError> {
@@ -330,6 +417,9 @@ impl ProjectGuard {
     }
 
     fn check_directory(&self) -> Result<(), ToolError> {
+        for ancestor in &self.ancestors {
+            ancestor.check_directory()?;
+        }
         let current = Handle::from_path(&self.root).map_err(|_| changed())?;
         let lock = Handle::from_path(self.root.join("inbox").join(LOCK)).map_err(|_| changed())?;
         if self.directory != current || self.coordination != lock {

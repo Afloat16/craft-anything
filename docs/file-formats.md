@@ -200,7 +200,14 @@ question, it returns an explicit error without handing out an answer or changing
 An already accepted answer holds a shared reservation, so the waiter can still reach its
 request lock and let that acceptance finish before withdrawing.
 
-Deletion first marks the original generation terminal, then cleans owned payloads, and
+An operation on a nested project first reserves existing project ancestors shared, in
+root-to-leaf order. Before changing its terminal record or payloads, a deletion also reserves
+existing descendant projects in the paths it will remove. This covers a child operation that
+started before an ancestor became a project. A blocked descendant leaves the parent's
+record and payloads unchanged. The checks do not reserve a future descendant that has not
+yet created any coordination metadata, or an external process's namespace changes.
+
+Deletion then marks the original generation terminal, cleans owned payloads, and
 removes `craft.json` after successful cleanup. A cleanup error keeps the manifest readable;
 only deletion of that same incarnation may continue. Successful deletion deliberately leaves
 the small `inbox/project.lock` and `inbox/project-lifecycle.json` shell. Recreating in that
@@ -208,11 +215,15 @@ folder reuses the same lock inode only after validating a terminal record, absen
 old manifest and owned payloads, and no extra inbox entries. Unknown inboxes and unfinished
 creations are not empty destinations. Personal app files, including an existing root
 `feed.lock`, are preserved; reusing a folder containing them still requires choosing Edit
-or Start from. No reservation in the parent folder or a per-user global namespace is needed.
+or Start from. Ancestor coordination reuses each existing project's inbox lock; no additional
+directory-wide or per-user global lock is created.
 
 A Workspace retains its original directory handle as well as its generation. Loaded feeds,
 inboxes, activity writers, usage clocks, queued notes and API conversations carry that
 original identity; saving does not reopen the path to claim whichever project is there now.
+An attached investigation's evidence, unknowns and annotations use its captured project
+owner through the whole write. An unrelated inbox's identity error does not prevent a
+standalone investigation from saving, while errors for the investigation's own project do.
 Local MCP commands and notes hooks also carry the expected generation, so a command prepared
 by an old run cannot attach to a cooperating replacement created before the command starts.
 Legacy manifests keep `generation = None` on ordinary saves. Their held directory identity
@@ -224,9 +235,30 @@ This coordinates processes implementing this protocol on filesystems that suppor
 locks. A process without access to the shared reservation fails rather than choosing another
 lock. It does not make arbitrary external renames or file edits atomic, stop an older Craft
 binary or an external builder from writing, or provide a crash-atomic filesystem transaction.
-Investigation and target-tool I/O, whole-build ownership and attaching to another process's
+Target-tool I/O, whole-build ownership and attaching to another process's
 running build remain separate concerns; the latter are tracked in
 [PR #1972](https://github.com/storytold/craft-anything/pull/1972).
+
+### Saved UI drafts
+
+UI preferences retain the existing `unsent` map from project path to text. The optional
+`unsent_identities` map records each draft's original canonical project root and nonempty
+generation. After restart, only a matching generation may restore the text into an empty
+prompt. Opening a replacement does not relabel an older saved draft with the new generation.
+Drafts from older preferences, and legacy projects without a generation, keep their saved
+text but are not restored automatically across a restart because their identity cannot be
+proved. Same-session legacy drafts continue to use their retained live identity.
+
+### Pending notes during a run
+
+A prepared follow-up prompt retains its note batch until the conversation accepts `send`.
+Preparation, progress-save or preflight errors restore that batch ahead of later arrivals.
+An existing regular `*.read.json` marker means the hook already claimed the note; delayed
+bookkeeping does not put it back into the unsent queue or a finished run's next message.
+An explicitly lost conversation may return its claimed notes through the existing recovery
+path. If the original project or its read markers cannot be verified at finished-run handoff,
+the queue stays in that run's memory and the error is logged. This is not durable recovery
+for memory-only notes after process exit.
 
 ## Newer files
 

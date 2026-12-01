@@ -1157,6 +1157,19 @@ impl Workspace {
         self.identity()?.check_directory(&self.root)?;
         let mut guard = self.identity()?.reserve_delete()?;
         let manifest = Self::read_manifest_at(&self.root)?;
+        let mut paths = Vec::new();
+        if !manifest.app_in_root {
+            paths.push(self.root.join("app"));
+        }
+        paths.extend(OWN_NAMES.iter().filter(|name| **name != MANIFEST && **name != "inbox").map(|name| self.root.join(name)));
+        let inbox = self.inbox_dir();
+        for entry in std::fs::read_dir(&inbox).map_err(|error| ToolError::io(inbox.display(), error))? {
+            let entry = entry.map_err(|error| ToolError::io(inbox.display(), error))?;
+            if entry.file_name() != lifecycle::LOCK && entry.file_name() != lifecycle::RECORD {
+                paths.push(entry.path());
+            }
+        }
+        let _descendants = ProjectGuard::descendants(&paths)?;
         // First end this incarnation. A cleanup failure remains readable and can be deleted
         // again, but no writer may revive its manifest, conversation, inbox, logs or usage.
         guard.terminate()?;
@@ -1170,18 +1183,8 @@ impl Workspace {
             let result = if metadata.is_dir() && !metadata.file_type().is_symlink() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
             result.map_err(|error| ToolError::io(path.display(), error))
         };
-        if !manifest.app_in_root {
-            gone(&self.root.join("app"))?;
-        }
-        for name in OWN_NAMES.iter().filter(|name| **name != MANIFEST && **name != "inbox") {
-            gone(&self.root.join(name))?;
-        }
-        let inbox = self.inbox_dir();
-        for entry in std::fs::read_dir(&inbox).map_err(|error| ToolError::io(inbox.display(), error))? {
-            let entry = entry.map_err(|error| ToolError::io(inbox.display(), error))?;
-            if entry.file_name() != lifecycle::LOCK && entry.file_name() != lifecycle::RECORD {
-                gone(&entry.path())?;
-            }
+        for path in paths {
+            gone(&path)?;
         }
         // A partial deletion keeps craft.json so the same incarnation can be retried. The
         // terminal reservation and its parent directory deliberately survive successful delete.
@@ -2129,8 +2132,10 @@ mod tests {
             let picture = dir.path().join("source.png");
             std::fs::write(&picture, b"picture bytes").unwrap();
             let guard = child.reserve().unwrap();
-            // A parent owns app/, but the nested project's guard owns a different lock file.
-            parent.delete().unwrap();
+            assert_eq!(parent.clone().delete().unwrap_err().code, ErrorCode::TimedOut);
+            // A nonparticipating external remover can still change the namespace. Keep the
+            // before-write identity checks as well as coordinating Craft's own deletions.
+            std::fs::remove_dir_all(&parent.root).unwrap();
             assert!(!root.exists());
             let replacement = replace.then(|| Workspace::create_at(&root, "Replacement", "Keep this project", TargetRef::None, None).unwrap());
             let before = replacement.as_ref().map(|ws| std::fs::read(ws.root.join(MANIFEST)).unwrap());
@@ -2142,6 +2147,68 @@ mod tests {
             } else {
                 assert!(!root.exists(), "the deleted child directory stays absent");
             }
+        }
+    }
+
+    #[test]
+    fn nested_picture_writes_and_parent_deletion_reserve_each_other() {
+        for late_parent in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("parent");
+            std::fs::create_dir(&root).unwrap();
+            let mut parent = (!late_parent).then(|| Workspace::create_at(&root, "Parent", "Keep the child while it writes", TargetRef::None, None).unwrap());
+            let app = root.join("app");
+            std::fs::create_dir(&app).unwrap();
+            std::fs::write(app.join(MANIFEST), br#"{"fixture": true}"#).unwrap();
+            let child = Workspace::create_at(&app.join("child"), "Child", "Keep my pictures", TargetRef::None, None).unwrap();
+            let picture = directory.path().join("source.png");
+            std::fs::write(&picture, b"picture bytes").unwrap();
+            let guard = child.reserve().unwrap();
+            if late_parent {
+                // The parent's fresh directory existed before its reservation was published.
+                // This child operation therefore has no ancestor lock to protect it.
+                let manifest = Manifest::new("Parent", "Keep the existing child operation", TargetRef::None).unwrap();
+                let preparing = ProjectGuard::prepare(&root, &manifest).unwrap();
+                parent = Some(Workspace::publish(root.clone(), manifest, preparing).unwrap());
+            }
+            let parent = parent.unwrap();
+            let record_path = parent.inbox_dir().join(lifecycle::RECORD);
+            let before = std::fs::read(&record_path).unwrap();
+            let deletion_waits = || {
+                let error = parent.clone().delete().expect_err("a parent deletion must wait for the nested picture write");
+                assert_eq!(error.code, ErrorCode::TimedOut);
+                assert_eq!(std::fs::read(&record_path).unwrap(), before, "a blocked deletion must not terminate the parent");
+            };
+            // Try the real deletion after each identity check, immediately before mkdir/copy.
+            let copied = copy_pictures(&child.reference_dir(), std::slice::from_ref(&picture), &|| {
+                guard.check(child.identity()?)?;
+                deletion_waits();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&copied[0]).unwrap(), b"picture bytes");
+            let attached = copy_attachments(&child.attachments_dir(), std::slice::from_ref(&picture), &mut |path| {
+                deletion_waits();
+                open_regular_file(path).map(|(file, _)| Box::new(file) as Box<dyn std::io::Read>)
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&attached[0]).unwrap(), b"picture bytes");
+            drop(guard);
+
+            // In the other order, the parent's exclusive deletion excludes both public APIs.
+            parent
+                .delete_using(|path| {
+                    if path == root.join("app") {
+                        assert_eq!(child.add_references(std::slice::from_ref(&picture)).unwrap_err().code, ErrorCode::TimedOut);
+                        assert_eq!(child.add_attachments(std::slice::from_ref(&picture)).unwrap_err().code, ErrorCode::TimedOut);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!app.exists(), "ordinary craft.json fixtures do not make the app undeletable");
+            assert_eq!(child.add_references(std::slice::from_ref(&picture)).unwrap_err().code, ErrorCode::FileChanged);
+            assert_eq!(child.add_attachments(std::slice::from_ref(&picture)).unwrap_err().code, ErrorCode::FileChanged);
+            assert!(!child.root.exists(), "a delayed picture write must not recreate the deleted child");
         }
     }
 

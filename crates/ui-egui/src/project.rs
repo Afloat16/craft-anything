@@ -322,6 +322,9 @@ impl CraftApp {
                 self.send_after_checks.remove(&wait_root);
             }
             (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(&saved_root).unwrap_or_default();
+            if let Some(identity) = &identity {
+                self.restore_saved_project_draft(identity);
+            }
             // Events so far go to the project they belong to before the screen changes.
             self.poll_run();
             self.preview = None;
@@ -349,6 +352,20 @@ impl CraftApp {
             self.send_message();
         }
         self.restore_failed_message();
+    }
+
+    fn restore_saved_project_draft(&mut self, project: &ProjectIdentity) {
+        if !self.state.project_input.trim().is_empty() || !self.state.project_attachments.is_empty() {
+            return;
+        }
+        let saved_root = self.restored_project_drafts.iter().find_map(|(root, draft)| {
+            draft.identity.as_ref().is_some_and(|identity| identity.matches(project)).then(|| root.clone())
+        });
+        if let Some(root) = saved_root
+            && let Some(draft) = self.restored_project_drafts.remove(&root)
+        {
+            self.state.project_input = draft.text;
+        }
     }
 
     /// Ask for a change (or continue after a pause or error).
@@ -2850,6 +2867,28 @@ mod tests {
     use super::*;
     use craft_anything_ai::AgentEvent;
 
+    #[derive(Default)]
+    struct DraftStorage(std::collections::BTreeMap<String, String>);
+
+    impl eframe::Storage for DraftStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    fn save_draft_preferences(app: &mut CraftApp) -> DraftStorage {
+        let mut storage = DraftStorage::default();
+        eframe::App::save(app, &mut storage);
+        storage
+    }
+
     fn settle_conversation(app: &mut CraftApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while (app.conversation_jobs.reading.is_some() || !app.conversation_jobs.answers.is_empty()) && std::time::Instant::now() < deadline {
@@ -2933,6 +2972,100 @@ mod tests {
         assert!(same_project(app.workspace.as_ref().unwrap(), &replacement));
         assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("deleted, replaced")));
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_persisted_draft_returns_to_its_original_project_but_not_a_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = Workspace::create(directory.path(), "Old", "Original project", TargetRef::None).unwrap();
+        let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
+        let new_app = || crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut first = new_app();
+        first.open_workspace(other.clone());
+        first.state.project_input = "Other project's words".into();
+        first.open_workspace(old.clone());
+        first.state.project_input = "Original project's words".into();
+        let stored_identity = first.prefs().unsent_identities[&old.root].clone();
+        let storage = save_draft_preferences(&mut first);
+        settle_conversation(&mut first);
+        drop(first);
+
+        let mut same = new_app();
+        same.load_prefs(Some(&storage));
+        assert_eq!(same.state.project_input, "Original project's words", "the original project still recovers its draft after restart");
+        same.open_workspace(other.clone());
+        assert_eq!(same.state.project_input, "Other project's words", "a saved inactive project's draft also recovers");
+        same.open_workspace(Workspace::open(&old.root.join(".")).unwrap());
+        assert_eq!(same.state.project_input, "Original project's words", "an alias of the same identity keeps its draft");
+        settle_conversation(&mut same);
+        drop(same);
+
+        old.clone().delete().unwrap();
+        let replacement = Workspace::create_at(&old.root, "Replacement", "New project", TargetRef::None, None).unwrap();
+        let mut restarted = new_app();
+        restarted.load_prefs(Some(&storage));
+        assert!(same_project(restarted.workspace.as_ref().unwrap(), &replacement));
+        assert!(restarted.state.project_input.is_empty(), "a replacement must not inherit a persisted draft");
+        restarted.open_workspace(other);
+        restarted.open_workspace(replacement.clone());
+        assert!(restarted.state.project_input.is_empty(), "opening the replacement again cannot adopt the saved draft");
+        let retained = restarted.prefs();
+        assert_eq!(retained.unsent.get(&old.root).map(String::as_str), Some("Original project's words"), "the old draft is retained");
+        assert_eq!(retained.unsent_identities.get(&old.root), Some(&stored_identity), "a rejected draft keeps its original generation");
+
+        restarted.state.project_input = "Replacement's own words".into();
+        let replacement_storage = save_draft_preferences(&mut restarted);
+        let mut next = new_app();
+        next.load_prefs(Some(&replacement_storage));
+        assert_eq!(next.state.project_input, "Replacement's own words", "the replacement can save and recover its own new draft");
+    }
+
+    #[test]
+    fn unverified_drafts_remain_saved_without_adopting_the_project_after_restart() {
+        for legacy_project in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let template = Workspace::create(directory.path(), "Template", "Project", TargetRef::None).unwrap();
+            let project = if legacy_project {
+                let root = directory.path().join("legacy");
+                std::fs::create_dir(&root).unwrap();
+                let mut manifest = template.manifest.clone();
+                manifest.generation = None;
+                std::fs::write(root.join(craft_anything_engine::workspace::MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+                Workspace::open(&root).unwrap()
+            } else {
+                template
+            };
+            let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
+            let new_app = || crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            let mut first = new_app();
+            first.open_workspace(project.clone());
+            first.state.project_input = "Unverified saved words".into();
+            first.open_workspace(other.clone());
+            first.open_workspace(project.clone());
+            assert_eq!(first.state.project_input, "Unverified saved words", "live legacy identities still retain same-session drafts");
+            let mut prefs = first.prefs();
+            if legacy_project {
+                assert!(!prefs.unsent_identities.contains_key(&project.root), "a legacy handle is not a durable generation");
+            }
+            // Preferences from older versions carried only paths and text.
+            prefs.unsent_identities.clear();
+            let mut storage = DraftStorage::default();
+            storage.0.insert(crate::PREFS_KEY.into(), serde_json::to_string(&prefs).unwrap());
+            let mut restarted = new_app();
+            restarted.load_prefs(Some(&storage));
+            assert!(restarted.state.project_input.is_empty(), "an unverified draft is not injected into the current project");
+            restarted.open_workspace(other);
+            restarted.open_workspace(project.clone());
+            assert!(restarted.state.project_input.is_empty(), "a later live open must not claim an unverified draft");
+            let retained = restarted.prefs();
+            assert_eq!(retained.unsent.get(&project.root).map(String::as_str), Some("Unverified saved words"));
+            assert!(!retained.unsent_identities.contains_key(&project.root), "the unverified draft is not relabelled with the current identity");
+            let saved_again = save_draft_preferences(&mut restarted);
+            let mut next = new_app();
+            next.load_prefs(Some(&saved_again));
+            assert!(next.state.project_input.is_empty());
+            assert_eq!(next.prefs().unsent.get(&project.root).map(String::as_str), Some("Unverified saved words"), "unverified text survives another save");
+        }
     }
 
     #[test]

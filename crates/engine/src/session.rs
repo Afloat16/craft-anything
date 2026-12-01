@@ -293,6 +293,7 @@ impl Session {
     /// Persist the active target's annotations to the project, if one is open.
     pub fn save_annotations(&self) -> Result<(), ToolError> {
         if let (Some(project), Ok(t)) = (&self.project, self.active()) {
+            let _project = self.reserve_project(project)?;
             project.save_annotations(&t.target.sha256, &t.annotations)?;
         }
         Ok(())
@@ -303,8 +304,7 @@ impl Session {
     /// Record evidence in the ledger (and the project store, when a project is open).
     pub fn record(&mut self, ev: Evidence) -> Result<(), ToolError> {
         if let Some(project) = &self.project {
-            let owner = self.owner_of(project)?;
-            let _project = owner.as_ref().map(crate::workspace::ProjectIdentity::reserve).transpose()?;
+            let _project = self.reserve_project(project)?;
             project.store_evidence(&ev)?;
         }
         // An existing content-addressed file is not overwritten by store_evidence. The new
@@ -394,6 +394,7 @@ impl Session {
 
     pub fn put_unknown(&mut self, u: Unknown) -> Result<(), ToolError> {
         if let Some(project) = &self.project {
+            let _project = self.reserve_project(project)?;
             project.store_unknown(&u)?;
         }
         self.unknowns.insert(u.id.clone(), u);
@@ -499,7 +500,7 @@ impl Session {
         self.project_owner = self
             .project
             .as_ref()
-            .filter(|project| project_belongs_to(project, identity))
+            .filter(|project| project_belongs_to(project, identity.root()))
             .map(|project| (crate::workspace::normalized(&project.root), identity.clone()));
     }
 
@@ -509,8 +510,16 @@ impl Session {
         {
             return Ok(Some(identity.clone()));
         }
-        let inbox = self.ext.get::<crate::inbox::InboxDir>();
-        Ok(inbox.as_ref().map(|bound| bound.inbox.project_identity()).transpose()?.flatten().filter(|identity| project_belongs_to(project, identity)).cloned())
+        let Some(bound) = self.ext.get::<crate::inbox::InboxDir>() else { return Ok(None) };
+        let Some(root) = bound.inbox.project_root() else { return Ok(None) };
+        if !project_belongs_to(project, root) {
+            return Ok(None);
+        }
+        Ok(bound.inbox.project_identity()?.cloned())
+    }
+
+    fn reserve_project(&self, project: &Project) -> Result<Option<crate::workspace::ProjectGuard>, ToolError> {
+        self.owner_of(project)?.map(|identity| identity.reserve()).transpose()
     }
 
     /// Refresh the attached investigation without opening a replacement at its old pathname.
@@ -526,8 +535,8 @@ impl Session {
     }
 }
 
-fn project_belongs_to(project: &Project, identity: &crate::workspace::ProjectIdentity) -> bool {
-    crate::workspace::normalized(&project.root).starts_with(identity.root()) || crate::workspace::really_inside(identity.root(), &project.root)
+fn project_belongs_to(project: &Project, root: &std::path::Path) -> bool {
+    crate::workspace::normalized(&project.root).starts_with(root) || crate::workspace::really_inside(root, &project.root)
 }
 
 #[cfg(test)]
@@ -543,6 +552,104 @@ mod tests {
 
     fn ledger_ids(session: &Session) -> Vec<String> {
         session.ledger().map(|e| e.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_failed_inbox_identity_blocks_only_its_own_investigation() {
+        use crate::inbox::InboxDir;
+        use crate::workspace::{MANIFEST, TargetRef, Workspace};
+        for outside_inbox in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(dir.path(), "Broken", "Keep it", TargetRef::None).unwrap();
+            let owned = Project::create(&ws.investigation_dir(), "Owned", Purpose::default()).unwrap();
+            let standalone = Project::create(&dir.path().join("standalone.cany"), "Standalone", Purpose::default()).unwrap();
+            std::fs::write(ws.root.join(MANIFEST), b"{ incomplete manifest").unwrap();
+            let inbox = if outside_inbox {
+                InboxDir { inbox: crate::inbox::Inbox::for_project(&ws, dir.path().join("elsewhere")) }
+            } else {
+                InboxDir::new(ws.inbox_dir())
+            };
+            let failed = inbox.inbox.project_identity().unwrap_err();
+            let mut session = crate::testing::session();
+            session.ext.insert(std::sync::Arc::new(inbox));
+            session.open_project(standalone.clone()).unwrap();
+            let item = evidence("standalone despite unrelated inbox failure");
+            session.record(item.clone()).expect("an unrelated failed inbox must not block standalone evidence");
+            assert_eq!(standalone.load_evidence(&item.id).unwrap().id, item.id);
+            let unknown = Unknown::new("Standalone question", "storage", Severity::Medium);
+            session.put_unknown(unknown.clone()).unwrap();
+            let target = Target::from_bytes(dir.path().join("fixture.bin"), "fixture.bin".into(), b"fixture".to_vec());
+            session.add_target(target.clone());
+            session.active_mut().unwrap().annotations.comments.insert(1, "standalone annotation".into());
+            session.save_annotations().unwrap();
+            assert_eq!(standalone.load_annotations(&target.sha256).unwrap().comments.get(&1).map(String::as_str), Some("standalone annotation"));
+            session.refresh_project().unwrap();
+            assert!(session.unknown(&unknown.id).is_some());
+
+            session.open_project(owned).unwrap();
+            assert_eq!(session.record(evidence("owned failure")).unwrap_err().message, failed.message);
+            assert_eq!(session.put_unknown(Unknown::new("Owned question", "storage", Severity::Medium)).unwrap_err().message, failed.message);
+            session.add_target(target);
+            assert_eq!(session.save_annotations().unwrap_err().message, failed.message);
+            assert_eq!(session.refresh_project().unwrap_err().message, failed.message);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_inbox_keeps_its_captured_owner_when_an_alias_disappears() {
+        use crate::inbox::InboxDir;
+        use crate::workspace::{MANIFEST, TargetRef, Workspace};
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Original", "Keep its ownership", TargetRef::None).unwrap();
+        let project = Project::create(&ws.investigation_dir(), "Owned", Purpose::default()).unwrap();
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&ws.root, &alias).unwrap();
+        std::fs::write(ws.root.join(MANIFEST), b"{ incomplete manifest").unwrap();
+        let inbox = InboxDir::new(alias.join("inbox"));
+        let failed = inbox.inbox.project_identity().unwrap_err();
+        std::fs::remove_file(alias).unwrap();
+        let mut session = crate::testing::session();
+        session.open_project(project).unwrap();
+        session.ext.insert(std::sync::Arc::new(inbox));
+        let error = session.record(evidence("owned after alias disappeared")).expect_err("a failed inbox must retain its original owner after its alias disappears");
+        assert_eq!(error.message, failed.message);
+    }
+
+    #[test]
+    fn retained_unknowns_and_annotations_cannot_reach_a_replacement() {
+        use crate::inbox::InboxDir;
+        use crate::workspace::{MANIFEST, TargetRef, Workspace};
+        for explicit_owner in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(dir.path(), "Original", "Keep it", TargetRef::None).unwrap();
+            let project = Project::create(&ws.investigation_dir(), "Original", Purpose::default()).unwrap();
+            let target = Target::from_bytes(dir.path().join("fixture.bin"), "fixture.bin".into(), b"fixture".to_vec());
+            let mut session = crate::testing::session();
+            session.open_project(project).unwrap();
+            if explicit_owner {
+                let _project = ws.reserve().unwrap();
+                session.bind_project_owner(ws.identity().unwrap());
+            } else {
+                session.ext.insert(std::sync::Arc::new(InboxDir::for_project(&ws)));
+            }
+            session.add_target(target);
+            session.put_unknown(Unknown::new("Original question", "storage", Severity::Medium)).unwrap();
+            session.save_annotations().unwrap();
+            ws.clone().delete().unwrap();
+            let replacement = Workspace::create_at(&ws.root, "Replacement", "Leave it intact", TargetRef::None, None).unwrap();
+            let manifest = std::fs::read(replacement.root.join(MANIFEST)).unwrap();
+            let unknown = Unknown::new("Stale question", "storage", Severity::Medium);
+            let unknown_id = unknown.id.clone();
+            let error = session.put_unknown(unknown).expect_err("a retained unknown must not reach the replacement");
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(session.unknown(&unknown_id).is_none());
+            session.active_mut().unwrap().annotations.comments.insert(1, "stale annotation".into());
+            let error = session.save_annotations().expect_err("retained annotations must not reach the replacement");
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(!replacement.investigation_dir().exists());
+            assert_eq!(std::fs::read(replacement.root.join(MANIFEST)).unwrap(), manifest);
+        }
     }
 
     /// A session that opens a second project must not carry the first project's ledger or open
