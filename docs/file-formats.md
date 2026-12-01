@@ -21,14 +21,39 @@ is `crates/engine/src/versioned.rs`.
 | `<project>/pinned/<n>/pin.json` | `engine::pins` (`Pin`) | `PIN_VERSION` = 3 (`version`; missing = 1, any other value that is not a whole number is refused; 2 records the selected program for a copied direct launch; 3 marks a website's pin, `site`) | brought forward | read as far as its fields are known, never written over (renaming is refused) |
 | `<folder>/standin.json` | `engine::tools::standin_tools` (`analysis::standin::StandIn`; written only by `web_standin_build`) | `STANDIN_VERSION` = 2 (`version`, required; 2 adds each sample's place in the recording, `order`, and `write` for an answer to a write; a version-1 file has neither: its answers replay in turn, and a write gets each one once) | brought forward | refused, with "update Craft Anything", and never written over |
 | `<folder>/craft-pseudocode-export.json` | `engine::tools::program_facts_tools` (`ExportState`; written by `native_source_folder_write`) | `EXPORT_STATE_VERSION` = 2 (`version`, required; 2 records the source of each function) | version 1 records migrate as built-in code, preserving completed files | refused and never written over |
-| `<project>/feed.json` | `engine::feed` (written by the run and answer clients) | `FEED_VERSION` = 6 (`{version, items}`; a bare list = 0; 4 adds `PlanDismissed`; 5 stops open steps at a run's end; 6 adds optional `Ask.submission` delivery identity) | older answers retain their legacy meaning with no submission identity; saved as current | never written over; the conversation is rebuilt from the project for display |
+| `<project>/feed.json` | `engine::feed` (written by the run and answer clients) | `FEED_VERSION` = 7 (`{version, items, note_deliveries}`; a bare list = 0; 4 adds `PlanDismissed`; 5 stops open steps at a run's end; 6 adds optional `Ask.submission`; 7 binds displayed note rows to retained identities) | older answers retain their legacy meaning with no submission identity; older User rows have no note identity; saved as current | never written over; the conversation is rebuilt from the project for display |
+| `<project>/inbox/notes/<id>*.json` | `ai::rebuild::notes` | 1 (`version, id, text, left, questions, prompt, returned`; questions default to empty and both flags to false) | a missing version is legacy 0; original text, pictures and request time are retained | unknown versions and ambiguous acceptance states are preserved and the next start is refused |
 | `<project>/inbox/<id>.delivery.json` | `engine::inbox::delivery` (written while holding the request's sidecar OS lock) | `format = "craft-anything-inbox-delivery"`, `version = 1`; request id, submission hash, answer hash and `staged`/`delivered` state | absent means no receipt, not proof of delivery | unsupported, malformed, linked, non-regular and oversized records are preserved and the submission is refused |
 
 A saved `User` message with pictures is `{text, pictures: [paths]}`, where the pictures are the
-copies in the project's `attachments/`; one without pictures stays the plain string earlier
-versions wrote.
+copies in the project's `attachments/`; an ordinary message without pictures stays the plain
+string earlier versions wrote. An identified note uses `{text, pictures, delivery}`, including an
+empty picture list when appropriate. The single object form preserves the optional delivery
+identity when reading either old or new rows. Display comparisons still use words and pictures;
+identity comparisons use `delivery` separately.
 
-Other JSON in a project (`assets.json`, `inbox/` except `build-progress.json`, `queued-request.json`, `project-lifecycle.json` and `*.delivery.json`, `checks/`,
+Version 7 writes a note's identified User row and its `note_deliveries` entry together in the
+same atomic feed replacement. Entries are an ordered list of `{id, user, covered_by?}`, with the
+original visible content in `user`. An optional `covered_by` points directly to an existing initial
+request's receipt: that note was included in the request's User row and has no separate row.
+The initial row and its covering receipts are saved together, including before submission.
+These receipts record display identity, not adapter acceptance: the separate note state controls
+whether its prompt can be replayed. A local refusal therefore keeps the note recoverable without
+showing its words twice. A covering request may have been cleared, without making its notes
+appear as separate rows. The first persisted association is retained on an exact retry.
+Retrying the same id and content does not append another row; using
+the id for different words or pictures is refused. Equal content with different ids, or an
+ordinary User message with the same content, remains separate.
+
+Clearing a note row retains its receipt as a tombstone. Recovery does not resurrect that row,
+and neither a writer that retained the old row nor one that predates the delivery can bring it
+back. Under the existing feed lock, saves merge delivery identities and actual identified rows
+from the latest saved file, keeping persisted note order before newly added notes. They do not
+reconstruct a row from a tombstone's text. Receipt and row conflicts are preserved and reported.
+This extends the existing lifecycle reservation and atomic save path; a failed write or sync
+is not a successful persistence result.
+
+Other JSON in a project (`assets.json`, `inbox/` except `notes/`, `build-progress.json`, `queued-request.json`, `project-lifecycle.json` and `*.delivery.json`, `checks/`,
 evidence records) has no version yet; add one the first time its shape changes.
 
 The queued request keeps the person's words, attachment paths and original request time, not a
@@ -67,6 +92,28 @@ A missing file counts as unfinished even when a call's writing budget is zero.
 The state must be a regular file of at most 256 MiB. Broken, unrecognised and newer states are
 refused before files are written. The generated schema is
 [`pseudocode-export.schema.json`](schemas/pseudocode-export.schema.json).
+
+## Rebuild note delivery
+
+An unclaimed note is `<id>.json`; a locally prepared prompt is `<id>.prompt.json`. Both retain
+the original words, pictures and request time for a later run. A send first moves its prepared
+notes to `<id>.sending.json` under the captured project's lifecycle reservation. Only a local
+adapter refusal permits them to return to the prepared state. Sending and retrying without
+notes use the same project identity guard.
+
+Local acceptance moves the record to `<id>.read.json` with `prompt = true`. Until the turn's
+outcome is known, a remaining sending record or accepted prompt is ambiguous on restart:
+the run stops and preserves it for inspection instead of automatically replaying it. A
+confirmed completed prompt can be retired. A request returned after an unreceived or lost
+turn retains its original identity and time with `returned = true`; preparing it again
+rechecks which answers the current mode may receive.
+
+A hook claims the pending name as `<id>.read.json` with `prompt = false`. Its saved questions
+are the exact answers attached to that delivery. Recovery acknowledges this delivery without
+sending its text again. Before completing acknowledgement, it ensures the identified note
+row is saved in the feed; the same delivery id makes this retry harmless, including when an
+earlier feed write succeeded but subsequent bookkeeping failed. Settings and answer updates
+must also succeed before the delivery record is retired.
 
 ## Damaged project conversations
 
@@ -268,8 +315,9 @@ Preparation, progress-save, preflight errors and local submission refusals resto
 ahead of later arrivals. Two confirmed empty builder attempts return their unreceived notes;
 an empty attempt followed by a locally refused retry also returns them. An accepted retry
 does not duplicate their delivery event.
-An existing regular `*.read.json` marker means the hook already claimed the note; delayed
-bookkeeping does not put it back into the unsent queue or a finished run's next message.
+An existing regular `*.read.json` marker with `prompt = false` means the hook already claimed
+the note; delayed bookkeeping does not put it back into the unsent queue or a finished run's
+next message. Accepted prompts use the same suffix with `prompt = true`, as described above.
 The final no-prompt check still acknowledges claimed notes, including request settings and
 Just-ask answers, before removing their markers. Busy acknowledgements remain separate from
 unsent requests and can retry without repeating the prompt.

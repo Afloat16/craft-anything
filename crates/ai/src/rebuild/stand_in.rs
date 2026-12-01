@@ -44,9 +44,23 @@ impl StandIns {
             let running = Arc::new(AtomicBool::new(true));
             let clean_room = opts.clean_room.unwrap_or(false);
             let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
-            if let Some(shown) = opts.shown {
-                feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures)));
-            }
+            let initial_user = if opts.carried_notes.is_empty() {
+                opts.shown.as_ref().map(|shown| {
+                    let user = feed::UserItem::new(shown.clone(), opts.shown_pictures.clone());
+                    feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(user.clone()));
+                    user
+                })
+            } else {
+                let notes: Vec<_> = opts.carried_notes.iter().map(|carried| Note {
+                    id: carried.id,
+                    text: carried.note.text.clone(),
+                    shown: carried.note.shown.clone(),
+                    pictures: carried.note.pictures.clone(),
+                    questions: Vec::new(),
+                    added: carried.note.added.unwrap_or(std::time::UNIX_EPOCH),
+                }).collect();
+                feed.lock().unwrap_or_else(PoisonError::into_inner).persist_initial_request(&opts, &notes)?
+            };
             all.lock().unwrap_or_else(PoisonError::into_inner).push(Handle {
                 root: ws.root.clone(),
                 continuing: opts.continuing,
@@ -64,6 +78,8 @@ impl StandIns {
                 preview: Arc::default(),
                 notes: Arc::default(),
                 returned_notes: Arc::default(),
+                initial_note_ids: opts.carried_notes.iter().map(|note| note.id).collect(),
+                initial_user,
                 clean_room,
                 feed,
                 root: ws.root.clone(),

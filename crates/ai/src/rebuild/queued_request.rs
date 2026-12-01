@@ -2,7 +2,7 @@
 //! attachments and identities of waiting notes it already carries. Restarting uses the current
 //! builder, mode and limits, and never starts a run by itself.
 
-use super::{RunOptions, Workspace, notes};
+use super::{CarriedDisplay, RunOptions, Workspace, notes};
 use craft_anything_engine::versioned;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::fs::{read_file_capped, write_atomic};
@@ -52,6 +52,8 @@ pub(super) struct QueuedRequest {
     shown_pictures: Vec<PathBuf>,
     #[serde(default)]
     carried_notes: Vec<notes::Carried>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carried_display: Option<CarriedDisplay>,
 }
 
 impl QueuedRequest {
@@ -64,6 +66,7 @@ impl QueuedRequest {
             shown: opts.shown.clone(),
             shown_pictures: opts.shown_pictures.clone(),
             carried_notes: opts.carried_notes.clone(),
+            carried_display: opts.carried_display.clone(),
         })
     }
 }
@@ -119,6 +122,7 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
         opts.shown.clone_from(&saved.shown);
         opts.shown_pictures.clone_from(&saved.shown_pictures);
         opts.carried_notes.clone_from(&saved.carried_notes);
+        opts.carried_display.clone_from(&saved.carried_display);
     }
     Ok(saved)
 }
@@ -189,6 +193,7 @@ mod tests {
         assert_eq!(opts.max_rounds, 2);
         assert_eq!(opts.clean_room, Some(true));
         assert!(opts.carried_notes.is_empty(), "a version-1 request proves no waiting notes were carried");
+        assert!(opts.carried_display.is_none(), "legacy records do not guess which words were a separate request");
     }
 
     #[test]
@@ -204,11 +209,16 @@ mod tests {
                 added: Some(asked),
             },
         };
-        let opts = RunOptions { carried_notes: vec![note.clone()], asked, ..request("Add a search box") };
+        let display = CarriedDisplay {
+            request: Some(super::super::feed::UserItem::new("Also keep this request".into(), vec![PathBuf::from("attachments/request.png")])),
+            asked: asked - std::time::Duration::from_nanos(1),
+        };
+        let opts = RunOptions { carried_notes: vec![note.clone()], carried_display: Some(display.clone()), asked, ..request("Add a search box") };
         save(&ws, &opts).unwrap();
         let mut restored = RunOptions::default();
         restore(&Workspace::open(&ws.root).unwrap(), &mut restored).unwrap();
         assert_eq!(restored.carried_notes, [note]);
+        assert_eq!(restored.carried_display, Some(display), "the original visible request and its identity survive queueing and restart");
         assert_eq!(restored.message, opts.message);
         assert_eq!(restored.asked, asked, "the queued request keeps its original time, including subsecond precision");
         assert_eq!(load(&ws).unwrap().unwrap().version, VERSION);

@@ -187,6 +187,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("created", "continues start_make after its creation worker finishes"),
     ("open_workspace_mode", "implements open_workspace and startup restoration"),
     ("conversation_read", "applies a matching display worker result for read_conversation"),
+    ("queued_user_read", "applies the waiting request's worker projection to its precise optimistic row"),
     ("conversation_job_failed", "recovers a failed conversation worker without discarding its visible history"),
     ("answer_written", "completes answer_request and refreshes its delivery projection"),
     ("pictures_checked", "continues attachment or reference-picture actions after their preflight"),

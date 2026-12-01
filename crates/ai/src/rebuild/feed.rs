@@ -125,10 +125,18 @@ pub fn plan_from(input: &Value) -> Option<Vec<PlanStep>> {
 
 /// A run's feed: every event goes in, and it's saved at most every couple of seconds while it
 /// changes and at once when the run ends.
+struct InitialRequest {
+    id: String,
+    user: UserItem,
+    parts: Vec<(String, UserItem)>,
+}
+
 pub(super) struct FeedLog {
     root: PathBuf,
     workspace: Workspace,
     feed: LoadedFeed,
+    /// Live hook rows whose display receipts still need a confirmed save.
+    unconfirmed_notes: HashSet<String>,
     saved_at: Option<std::time::Instant>,
     activity: Arc<Activity>,
     log: ActivityFile,
@@ -137,7 +145,7 @@ pub(super) struct FeedLog {
 impl FeedLog {
     pub(super) fn open(ws: &Workspace) -> FeedLog {
         let activity = Arc::new(Activity::new(vec![ws.app_dir(), ws.root.clone()]));
-        FeedLog { root: ws.root.clone(), workspace: ws.clone(), feed: load_for_write(ws), saved_at: None, activity, log: ActivityFile::for_project(ws) }
+        FeedLog { root: ws.root.clone(), workspace: ws.clone(), feed: load_for_write(ws), unconfirmed_notes: HashSet::new(), saved_at: None, activity, log: ActivityFile::for_project(ws) }
     }
 
     pub(super) fn activity(&self) -> Arc<Activity> {
@@ -158,6 +166,115 @@ impl FeedLog {
     pub(super) fn push(&mut self, item: FeedItem) {
         self.feed.push(item);
         self.save(true);
+    }
+
+    /// Commit a delivered note and its stable identity together. An unconfirmed write keeps
+    /// the note's delivery receipt for a later retry instead of treating an in-memory row as saved.
+    pub(super) fn persist_note(&mut self, id: &str, user: UserItem) -> Result<bool, ToolError> {
+        let mut candidate = self.feed.clone();
+        let added = candidate.record_note(id, user)?;
+        if !added && !self.unconfirmed_notes.contains(id) {
+            self.workspace.identity()?.check_read(&self.workspace.root)?;
+            return Ok(false);
+        }
+        let guard = self.workspace.reserve()?;
+        save_reserved(&self.root, &mut candidate, &guard)?;
+        let visible = candidate.iter().any(|item| matches!(item, FeedItem::User(user) if user.delivery_id() == Some(id)));
+        self.feed = candidate;
+        self.unconfirmed_notes.clear();
+        self.saved_at = Some(std::time::Instant::now());
+        Ok(added && visible)
+    }
+
+    /// A hook has already handed these words over. Keep its live row while a copy prevents
+    /// saving, but require persist_note to confirm the receipt before acknowledging the hook.
+    pub(super) fn show_note(&mut self, id: &str, user: UserItem) -> Result<bool, ToolError> {
+        self.workspace.identity()?.check_read(&self.workspace.root)?;
+        let mut candidate = self.feed.clone();
+        if !candidate.record_note(id, user)? {
+            return Ok(false);
+        }
+        self.feed = candidate;
+        self.unconfirmed_notes.insert(id.to_owned());
+        Ok(true)
+    }
+
+    /// Save the initial visible request and its covered note identities together. These are
+    /// display receipts only: preparing, refusing or accepting a prompt still uses SavedNote.
+    fn initial_request(&self, opts: &RunOptions, notes: &[Note]) -> Result<Option<InitialRequest>, ToolError> {
+        if opts.shown.is_none() {
+            return Ok(None);
+        }
+        let candidate = &self.feed;
+        let (request, user, parts) = if let Some(display) = &opts.carried_display {
+            let mut parts = Vec::new();
+            for note in notes {
+                let id = note_delivery_id(note);
+                let user = UserItem::new(note.shown.clone(), note.pictures.clone());
+                if !candidate.has_note(&id, &user)? {
+                    parts.push((id, user));
+                }
+            }
+            if let Some(user) = &display.request {
+                let at = display.asked.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let id = format!("message-{}-{}", at.as_secs(), at.subsec_nanos());
+                if !candidate.has_note(&id, user)? {
+                    parts.push((id, user.clone()));
+                }
+            }
+            if parts.is_empty() {
+                return Ok(None);
+            }
+            let request = format!("request/{}", parts.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join("/"));
+            let text = parts.iter().map(|(_, user)| user.text()).collect::<Vec<_>>().join("\n\n");
+            let pictures = parts.iter().flat_map(|(_, user)| user.pictures().iter().cloned()).collect();
+            (request, UserItem::new(text, pictures), parts)
+        } else {
+            // Older queued requests did not keep the uncombined words. Preserve their exact
+            // visible request, and stop rather than guessing when some component was shown.
+            let Some(shown) = &opts.shown else { return Ok(None) };
+            let at = opts.asked.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let request = format!("legacy-request-{}-{}/{}", at.as_secs(), at.subsec_nanos(), notes.iter().map(note_delivery_id).collect::<Vec<_>>().join("/"));
+            let user = UserItem::new(shown.clone(), opts.shown_pictures.clone());
+            if candidate.has_note(&request, &user)? {
+                return Ok(None);
+            }
+            let mut parts = Vec::new();
+            for note in notes {
+                let id = note_delivery_id(note);
+                let shown = UserItem::new(note.shown.clone(), note.pictures.clone());
+                if candidate.has_note(&id, &shown)? {
+                    return Err(ToolError::invalid("This older saved request combines notes already shown in the conversation.")
+                        .with_remediation("Review the saved request before sending it again. Its notes and original request were left unchanged."));
+                }
+                parts.push((id, shown));
+            }
+            (request, user, parts)
+        };
+        Ok(Some(InitialRequest { id: request, user, parts }))
+    }
+
+    pub(super) fn preview_initial_request(&self, opts: &RunOptions, notes: &[Note]) -> Result<Option<UserItem>, ToolError> {
+        self.initial_request(opts, notes).map(|request| request.map(|request| request.user))
+    }
+
+    pub(super) fn persist_initial_request(&mut self, opts: &RunOptions, notes: &[Note]) -> Result<Option<UserItem>, ToolError> {
+        let Some(request) = self.initial_request(opts, notes)? else {
+            self.workspace.identity()?.check_read(&self.workspace.root)?;
+            return Ok(None);
+        };
+        let mut candidate = self.feed.clone();
+        candidate.record_note(&request.id, request.user.clone())?;
+        for (id, user) in request.parts {
+            candidate.cover_note(&id, user, &request.id)?;
+        }
+        let guard = self.workspace.reserve()?;
+        save_reserved(&self.root, &mut candidate, &guard)?;
+        let visible = candidate.iter().any(|item| matches!(item, FeedItem::User(user) if user.delivery_id() == Some(request.id.as_str())));
+        self.feed = candidate;
+        self.unconfirmed_notes.clear();
+        self.saved_at = Some(std::time::Instant::now());
+        Ok(visible.then_some(request.user))
     }
 
     pub(super) fn persist_submission(
@@ -234,6 +351,82 @@ impl FeedLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfirmed_hook_row_stays_live_but_must_be_saved_before_acknowledgement() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Busy display", "Build it", TargetRef::None).unwrap();
+        let mut log = FeedLog::open(&ws);
+        let user = UserItem::new("Already read by the hook".into(), Vec::new());
+        let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+        assert!(log.show_note("hook-note", user.clone()).unwrap());
+        assert_eq!(log.persist_note("hook-note", user.clone()).unwrap_err().code, ErrorCode::TimedOut);
+        assert!(log.items().iter().any(|item| matches!(item, FeedItem::User(user) if user.delivery_id() == Some("hook-note"))));
+        assert!(log.unconfirmed_notes.contains("hook-note"), "a live row is not a confirmed save");
+        drop(copy);
+        assert!(!log.persist_note("hook-note", user).unwrap(), "confirming the save must not emit another already visible row");
+        assert!(log.unconfirmed_notes.is_empty());
+        assert_eq!(load(&ws).iter().filter(|item| matches!(item, FeedItem::User(user) if user.delivery_id() == Some("hook-note"))).count(), 1);
+    }
+
+    #[test]
+    fn carried_display_uses_original_identities_when_a_new_request_or_equal_words_join() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Carried display", "Build it", TargetRef::None).unwrap();
+        let first = Note {
+            id: 71, text: "Same words".into(), shown: "Same words".into(), pictures: Vec::new(), questions: Vec::new(),
+            added: std::time::UNIX_EPOCH + Duration::from_secs(7),
+        };
+        let mut opts = RunOptions {
+            message: Some(first.text.clone()), shown: Some(first.shown.clone()),
+            carried_notes: vec![notes::Carried::from(&first)],
+            carried_display: Some(CarriedDisplay { request: None, asked: first.added }),
+            ..RunOptions::default()
+        };
+        let mut log = FeedLog::open(&ws);
+        let _ = log.persist_initial_request(&opts, std::slice::from_ref(&first)).unwrap();
+        let mut log = FeedLog::open(&ws);
+        let _ = log.persist_initial_request(&opts, std::slice::from_ref(&first)).unwrap();
+        let rows = |log: &FeedLog| log.items().iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Same words")).count();
+        assert_eq!(rows(&log), 1, "a retained-only Continue does not repeat a displayed note");
+
+        opts.carried_display = Some(CarriedDisplay {
+            request: Some(UserItem::new("Same words".into(), Vec::new())),
+            asked: first.added + Duration::from_secs(2),
+        });
+        let _ = log.persist_initial_request(&opts, std::slice::from_ref(&first)).unwrap();
+        assert_eq!(rows(&log), 2, "a genuinely new user request is not deduplicated by equal text");
+        let second = Note { id: first.id + 1, added: first.added + Duration::from_secs(3), ..first.clone() };
+        let _ = log.persist_initial_request(&opts, &[first.clone(), second.clone()]).unwrap();
+        assert_eq!(rows(&log), 3, "a later note is new while the saved request keeps its original display identity");
+        let _ = log.persist_initial_request(&opts, &[first.clone(), second.clone()]).unwrap();
+        assert_eq!(rows(&log), 3);
+
+        let mut cleared = load_for_write(&ws);
+        cleared.clear();
+        craft_anything_engine::feed::save(&ws.root, &mut cleared).unwrap();
+        let mut log = FeedLog::open(&ws);
+        let _ = log.persist_initial_request(&opts, &[first, second]).unwrap();
+        assert!(log.items().is_empty(), "clearing a displayed request does not invite its retained notes to recreate it");
+    }
+
+
+    #[test]
+    fn a_stale_note_publisher_keeps_another_writers_cleared_delivery_hidden() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Cleared note", "Build it", TargetRef::None).unwrap();
+        let mut stale = FeedLog::open(&ws);
+        let user = UserItem::new("The delivered request".into(), Vec::new());
+        let mut current = load_for_write(&ws);
+        current.record_note("delivery", user.clone()).unwrap();
+        craft_anything_engine::feed::save(&ws.root, &mut current).unwrap();
+        current.clear();
+        craft_anything_engine::feed::save(&ws.root, &mut current).unwrap();
+        assert!(!stale.persist_note("delivery", user.clone()).unwrap(), "a merged tombstone must not produce another live Note event");
+        assert!(!stale.items().iter().any(|item| matches!(item, FeedItem::User(user) if user.delivery_id() == Some("delivery"))));
+        assert!(!stale.persist_note("delivery", user).unwrap(), "the retained tombstone also makes a later retry a no-op");
+        assert!(!load(&ws).iter().any(|item| matches!(item, FeedItem::User(user) if user.delivery_id() == Some("delivery"))));
+    }
 
     #[test]
     fn a_finished_old_run_does_not_import_or_overwrite_a_replacements_replies() {

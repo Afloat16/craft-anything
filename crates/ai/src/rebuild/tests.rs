@@ -570,6 +570,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -693,6 +694,8 @@ fn a_note_written_for_the_hook_carries_its_answers() {
         preview: Arc::default(),
         notes: Arc::default(),
         returned_notes: Arc::default(),
+        initial_note_ids: HashSet::new(),
+        initial_user: None,
         clean_room: false,
         feed,
         root: ws.root.clone(),
@@ -731,6 +734,8 @@ fn bare_run(ws: &Workspace) -> RebuildRun {
         preview: Arc::default(),
         notes: Arc::default(),
         returned_notes: Arc::default(),
+        initial_note_ids: HashSet::new(),
+        initial_user: None,
         clean_room: false,
         feed,
         root: ws.root.clone(),
@@ -763,6 +768,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: run.returned_notes.clone(),
     }
@@ -1796,6 +1802,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -2011,6 +2018,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -3550,6 +3558,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
@@ -4159,6 +4168,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4208,6 +4218,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4253,6 +4264,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4434,6 +4446,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4505,6 +4518,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4760,6 +4774,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5225,6 +5240,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5287,6 +5303,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5360,6 +5377,7 @@ fn the_builders_conversation_travels_with_the_project() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5444,6 +5462,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        initial_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5544,6 +5563,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             taken_in_turn: Vec::new(),
             accepted_in_turn: false,
             sending_notes: None,
+            initial_notes: None,
             pending_read: Vec::new(),
             returned_notes: Arc::default(),
         };
