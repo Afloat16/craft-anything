@@ -685,7 +685,13 @@ impl CraftApp {
             // Every note of a finished run was read or goes next: none can be taken back now.
             self.drafts.retain(|_, d| d.root != root);
             // Notes the builder didn't get to (it finished, or "Send now" stopped it) go next.
-            let left = self.runs.get(&root).map(RebuildRun::take_notes).unwrap_or_default();
+            let left = match self.runs.get(&root).map(RebuildRun::try_take_notes).transpose() {
+                Ok(notes) => notes.unwrap_or_default(),
+                Err(error) => {
+                    self.toast(error.message, true);
+                    continue;
+                }
+            };
             let join = |part: fn(&Note) -> &str| left.iter().map(part).collect::<Vec<_>>().join("\n\n");
             let (message, shown) = (join(|n| &n.text), join(|n| &n.shown));
             let pictures: Vec<PathBuf> = left.iter().flat_map(|n| n.pictures.clone()).collect();
@@ -2991,6 +2997,7 @@ mod tests {
         assert_eq!(runs.started(), [old.root], "a finished run's waiting notes must not start in the opened replacement");
         assert!(same_project(app.workspace.as_ref().unwrap(), &replacement));
         assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("deleted, replaced")));
+        assert_eq!(app.runs.get(&replacement.root).unwrap().waiting().len(), 1, "the failed handoff retains the original request");
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
     }
 

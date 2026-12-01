@@ -1169,12 +1169,13 @@ impl Workspace {
                 paths.push(entry.path());
             }
         }
-        let _descendants = ProjectGuard::descendants(&paths)?;
+        let mut descendants = ProjectGuard::descendants(&paths)?;
         // First end this incarnation. A cleanup failure remains readable and can be deleted
         // again, but no writer may revive its manifest, conversation, inbox, logs or usage.
         guard.terminate()?;
-        let gone = |path: &Path| -> Result<(), ToolError> {
+        let mut gone = |path: &Path| -> Result<(), ToolError> {
             before_remove(path)?;
+            descendants.remove_legacy_manifests(path)?;
             let metadata = match std::fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
