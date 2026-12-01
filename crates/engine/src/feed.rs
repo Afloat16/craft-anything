@@ -897,7 +897,6 @@ mod tests {
         )
     }
 
-
     fn note_ids(items: &[FeedItem]) -> Vec<&str> {
         items.iter().filter_map(note_row_id).collect()
     }
@@ -953,8 +952,11 @@ mod tests {
         super::save(&ws.root, &mut earlier).unwrap();
         super::save(&ws.root, &mut later).unwrap();
         assert_eq!(note_ids(&later), ["z-earlier", "a-later"]);
-        assert_eq!(later.iter().filter(|item| matches!(item, FeedItem::User(user) if user == &words)).count(), 3,
-            "an unrelated identical User row and both note identities survive");
+        assert_eq!(
+            later.iter().filter(|item| matches!(item, FeedItem::User(user) if user == &words)).count(),
+            3,
+            "an unrelated identical User row and both note identities survive"
+        );
 
         let event = FeedItem::Agent { text: "An older writer's later update".into(), streaming: false };
         unaware.push(event.clone());
@@ -1027,7 +1029,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), future, "a stale note writer never strips future metadata");
     }
 
-
     #[test]
     fn covered_notes_keep_their_request_relation_without_reviving_cleared_rows() {
         let d = tempfile::tempdir().unwrap();
@@ -1050,8 +1051,11 @@ mod tests {
         assert_eq!(restored.note_deliveries.iter().find(|saved| saved.id == "note").unwrap().covered_by.as_deref(), Some("request"));
         restored.record_note("another-request", UserItem::new("A later request".into(), Vec::new())).unwrap();
         assert!(!restored.cover_note("note", note.clone(), "another-request").unwrap());
-        assert_eq!(restored.note_deliveries.iter().find(|saved| saved.id == "note").unwrap().covered_by.as_deref(), Some("request"),
-            "an idempotent retry keeps its original association");
+        assert_eq!(
+            restored.note_deliveries.iter().find(|saved| saved.id == "note").unwrap().covered_by.as_deref(),
+            Some("request"),
+            "an idempotent retry keeps its original association"
+        );
         assert!(restored.cover_note("note", UserItem::new("Changed words".into(), Vec::new()), "request").is_err());
         super::save(&ws.root, &mut restored).unwrap();
 

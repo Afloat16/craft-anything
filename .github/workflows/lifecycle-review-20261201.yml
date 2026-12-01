@@ -28,11 +28,39 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=bbdf8ab5013a9aed7c3145cd91e41c26615d78c7
-        export LIFECYCLE_SOURCE_TREE=2dd79aa42f6a84fa6388b87f47a7c807006b41d3
+        export LIFECYCLE_SOURCE_SHA=02d92588be2c73bebbadcb12a2e767cced02e2f4
+        export LIFECYCLE_SOURCE_TREE=f4aac1ea41dfb501affff68519691f8d6c5b30e3
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/lifecycle-review-20261201/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$RUNNER_TEMP/lifecycle-review-runner.py" linux
+
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=02d92588be2c73bebbadcb12a2e767cced02e2f4
+        export LIFECYCLE_SOURCE_TREE=f4aac1ea41dfb501affff68519691f8d6c5b30e3
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-review-20261201/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-review-runner.py" windows
+

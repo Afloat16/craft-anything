@@ -53,7 +53,7 @@ reconstruct a row from a tombstone's text. Receipt and row conflicts are preserv
 This extends the existing lifecycle reservation and atomic save path; a failed write or sync
 is not a successful persistence result.
 
-Other JSON in a project (`assets.json`, `inbox/` except `notes/`, `build-progress.json`, `queued-request.json`, `project-lifecycle.json` and `*.delivery.json`, `checks/`,
+Other JSON in a project (`assets.json`, `inbox/` except `notes/`, `build-progress.json`, `project-lifecycle.json` and `*.delivery.json`, `checks/`,
 evidence records) has no version yet; add one the first time its shape changes.
 
 The queued request keeps the person's words, attachment paths and original request time, not a
@@ -61,7 +61,16 @@ builder choice, mode, run budget or queue position. The next manual start restor
 new message was supplied. Version 3 requires the original `asked` time, including its subsecond
 precision. Versions 1 and 2 lacked it and conservatively use the Unix epoch, so restarting cannot
 make an old request clear a later timestamped Ghidra stop. A new explicit message keeps its own
-request time. The file is capped at 16 MiB; malformed, oversized, unreadable and newer records are
+request time.
+
+Version 3 optionally keeps `carried_display: {request, asked}`: the separate visible request
+before waiting notes were prepended, and that request's original time. `request` is a UserItem
+or null when the message consists only of carried notes. This metadata lets a retry display
+only previously unseen note identities and a genuinely new request while retaining every
+carried note in the builder's prompt. Missing metadata stays unknown; the reader does not infer
+request boundaries from matching text. It is display metadata, not evidence of adapter acceptance.
+
+The file is capped at 16 MiB; malformed, oversized, unreadable and newer records are
 never treated as an absent request or overwritten. Reading does not consume it. Starting a
 worker removes the matching saved record; a failed start or a pause leaves it for retry. This
 backup does not provide exactly-once delivery across a crash after the worker has started.

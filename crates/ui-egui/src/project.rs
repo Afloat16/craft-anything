@@ -387,8 +387,7 @@ impl CraftApp {
                 self.state.unsent.insert(old.root.clone(), typed);
             }
         }
-        let previous =
-            identity.as_ref().and_then(|project| self.project_draft_roots.insert(project.root().to_path_buf(), (project.clone(), root.clone())));
+        let previous = identity.as_ref().and_then(|project| self.project_draft_roots.insert(project.root().to_path_buf(), (project.clone(), root.clone())));
         let saved_root = match previous {
             Some((project, saved_root)) if identity.as_ref() == Some(&project) => saved_root,
             Some((_, saved_root)) => {
@@ -409,7 +408,8 @@ impl CraftApp {
                 self.restore_saved_project_draft(project);
             }
         } else {
-            if saved_root != root && !self.state.unsent.contains_key(&root)
+            if saved_root != root
+                && !self.state.unsent.contains_key(&root)
                 && let Some(draft) = self.state.unsent.remove(&saved_root)
             {
                 self.state.unsent.insert(root.clone(), draft);
@@ -458,9 +458,7 @@ impl CraftApp {
             {
                 read.retained_items -= 1;
             }
-            optimistic = optimistic.and_then(|(current, user)| {
-                (current != row).then(|| (if current > row { current - 1 } else { current }, user))
-            });
+            optimistic = optimistic.and_then(|(current, user)| (current != row).then(|| (if current > row { current - 1 } else { current }, user)));
         }
         match started {
             Ok((Started::Running, user)) => {
@@ -576,12 +574,7 @@ impl CraftApp {
 
     pub fn pause(&mut self) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
-        let queued = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.identity().ok())
-            .and_then(|project| self.runs.project_queue_root(project))
-            .map(Path::to_path_buf);
+        let queued = self.workspace.as_ref().and_then(|ws| ws.identity().ok()).and_then(|project| self.runs.project_queue_root(project)).map(Path::to_path_buf);
         let stopped = if let Some(queued) = queued {
             self.runs.stop(&queued)
         } else if let Some(run) = self.open_run().filter(|run| run.is_running()) {
@@ -847,10 +840,15 @@ impl CraftApp {
         events.extend(self.runs.poll_with_identity(&self.hub));
         let raw_events: Vec<_> = events.iter().skip(already_displayed).map(|update| (update.root.clone(), update.event.clone())).collect();
         crate::raw_view::record_runs(&mut self.raw, &raw_events);
-        let adopted: Vec<_> = self.conversation_jobs.queued.iter().filter_map(|(root, queued)| {
-            let run = self.runs.project_run_root(&queued.project).and_then(|root| self.runs.get(root))?;
-            (Some(run.started()) != queued.before).then(|| (root.clone(), run.initial_user()))
-        }).collect();
+        let adopted: Vec<_> = self
+            .conversation_jobs
+            .queued
+            .iter()
+            .filter_map(|(root, queued)| {
+                let run = self.runs.project_run_root(&queued.project).and_then(|root| self.runs.get(root))?;
+                (Some(run.started()) != queued.before).then(|| (root.clone(), run.initial_user()))
+            })
+            .collect();
         for (root, user) in adopted {
             if let Some(queued) = self.conversation_jobs.queued.remove(&root)
                 && self.workspace.as_ref().is_some_and(|ws| project_matches(Some(&queued.project), ws))
@@ -935,10 +933,13 @@ impl CraftApp {
                     clock.saved_again(display_root, true);
                     self.session_usage.tokens_incomplete |= *tokens_unknown;
                     self.session_usage.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
-                    self.last_run
-                        .entry(display_root.clone())
-                        .or_default()
-                        .add_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate);
+                    self.last_run.entry(display_root.clone()).or_default().add_turn(
+                        *input_tokens,
+                        *output_tokens,
+                        *tokens_unknown,
+                        *cost_usd,
+                        *cost_is_estimate,
+                    );
                 }
                 // A run's first event is its first step: the clock starts there.
                 _ if !clock.working() => clock.saved_again(display_root, true),
@@ -3254,7 +3255,9 @@ mod tests {
 
     fn settle_conversation(app: &mut CraftApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while (app.conversation_jobs.reading.is_some() || !app.conversation_jobs.answers.is_empty() || app.conversation_jobs.queued.values().any(|queued| queued.job.is_some()))
+        while (app.conversation_jobs.reading.is_some()
+            || !app.conversation_jobs.answers.is_empty()
+            || app.conversation_jobs.queued.values().any(|queued| queued.job.is_some()))
             && std::time::Instant::now() < deadline
         {
             app.take_finished_jobs();
@@ -3439,13 +3442,7 @@ mod tests {
         app.state.project_input = "Only for Alpha".into();
         app.state.project_attachments = vec![picture.clone()];
         let ctx = egui::Context::default();
-        let events = vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }];
+        let events = vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
         let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
         assert!(matches!(app.state.screen, Screen::Home));
         assert!(same_project(app.workspace.as_ref().unwrap(), &a), "Escape leaves the previous workspace installed");

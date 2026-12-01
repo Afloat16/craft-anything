@@ -86,19 +86,10 @@ impl RunSet {
 
     /// Extend the restored request before it is accepted or saved in the queue. Cleanup still
     /// refers to the same saved request that was restored, so a later replacement stays intact.
-    pub fn start_with(
-        &mut self,
-        hub: &AiHub,
-        mut ws: Workspace,
-        mut opts: RunOptions,
-        prepare: impl FnOnce(&mut RunOptions),
-    ) -> Result<Started, ToolError> {
+    pub fn start_with(&mut self, hub: &AiHub, mut ws: Workspace, mut opts: RunOptions, prepare: impl FnOnce(&mut RunOptions)) -> Result<Started, ToolError> {
         let project = ws.identity()?.clone();
         let previous = self.project_run_root(&project).map(Path::to_path_buf);
-        if self.is_running(&ws.root)
-            || self.position(&ws.root).is_some()
-            || self.is_project_busy(&project)
-        {
+        if self.is_running(&ws.root) || self.position(&ws.root).is_some() || self.is_project_busy(&project) {
             return Err(
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
