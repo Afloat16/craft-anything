@@ -1142,11 +1142,7 @@ fn cancelled_empty_turn_preserves_its_delivery(cancel_in_poll: bool) {
     drop(added);
     let returned = run.try_take_notes().unwrap();
     if cancel_in_poll {
-        assert_eq!(
-            returned,
-            std::slice::from_ref(&original),
-            "an empty TurnDone followed by Stop must return the original accepted note"
-        );
+        assert_eq!(returned, std::slice::from_ref(&original), "an empty TurnDone followed by Stop must return the original accepted note");
     }
     assert_eq!(returned.iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
     assert_eq!(returned[0].questions.len(), 1);
