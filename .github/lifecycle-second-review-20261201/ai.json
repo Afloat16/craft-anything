@@ -130,8 +130,30 @@
           "after": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {"
         }
       ]
+    },
+    {
+      "id": "notes-busy-delivery-hidden-until-ack",
+      "positive_id": "notes-claimed-relay-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a hook-delivered note must remain in the finished feed while acknowledgement is busy"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        // Delivery already happened: keep it in the shared feed even if acknowledgement\n        // stays busy until this worker exits. Cleanup must not publish it a second time.\n        for note in &read {\n            self.emit(RunEvent::Note { shown: note.shown.clone(), pictures: note.pictures.clone() });\n        }\n",
+          "after": ""
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "                log::warn!(\"couldn't record which questions the builder was told: {}\", e.message);\n            }\n        }\n        Ok(())\n    }\n\n    fn relay_inbox(&mut self) {",
+          "after": "                log::warn!(\"couldn't record which questions the builder was told: {}\", e.message);\n            }\n            self.emit(RunEvent::Note { shown: n.shown, pictures: n.pictures });\n        }\n        Ok(())\n    }\n\n    fn relay_inbox(&mut self) {"
+        }
+      ]
     }
   ],
-  "source_sha": "9c4d1821b79da0659907a2c033e58a0eb7ab0ad1",
-  "source_tree": "216cca34cd46aaa395f9ff389d29874b52421ba3"
+  "source_sha": "e61d0a9c004c11802bf547198bdbf33c3f750f10",
+  "source_tree": "577a3ab0e2582ba5f40738988aa0b004ff9c55b0"
 }

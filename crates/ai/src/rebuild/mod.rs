@@ -1055,8 +1055,10 @@ impl Worker {
         }
         for note in notes {
             self.taken_in_turn.push(note.clone());
-            self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner).remove(&note.id);
-            self.emit(RunEvent::Note { shown: note.shown, pictures: note.pictures });
+            let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner).remove(&note.id);
+            if !returned {
+                self.emit(RunEvent::Note { shown: note.shown, pictures: note.pictures });
+            }
         }
         // A cancelled step can't be reported, but the conversation already accepted the notes.
         let _ = self.step(ws, Step::Build, Status::Building, "Reading what you added…");
@@ -1924,6 +1926,11 @@ impl Worker {
 
     fn remember_read_notes(&mut self, read: Vec<Note>) {
         self.reset_progress_after_notes |= read.iter().any(|note| !note.text.trim().is_empty());
+        // Delivery already happened: keep it in the shared feed even if acknowledgement
+        // stays busy until this worker exits. Cleanup must not publish it a second time.
+        for note in &read {
+            self.emit(RunEvent::Note { shown: note.shown.clone(), pictures: note.pictures.clone() });
+        }
         self.taken_in_turn.extend(read.iter().cloned());
         self.pending_read.extend(read);
     }
@@ -1970,7 +1977,6 @@ impl Worker {
             {
                 log::warn!("couldn't record which questions the builder was told: {}", e.message);
             }
-            self.emit(RunEvent::Note { shown: n.shown, pictures: n.pictures });
         }
         Ok(())
     }

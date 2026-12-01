@@ -358,9 +358,10 @@ impl CraftApp {
         if !self.state.project_input.trim().is_empty() || !self.state.project_attachments.is_empty() {
             return;
         }
-        let saved_root = self.restored_project_drafts.iter().find_map(|(root, draft)| {
-            draft.identity.as_ref().is_some_and(|identity| identity.matches(project)).then(|| root.clone())
-        });
+        let saved_root = self
+            .restored_project_drafts
+            .iter()
+            .find_map(|(root, draft)| draft.identity.as_ref().is_some_and(|identity| identity.matches(project)).then(|| root.clone()));
         if let Some(root) = saved_root
             && let Some(draft) = self.restored_project_drafts.remove(&root)
         {

@@ -612,7 +612,8 @@ mod tests {
         let mut session = crate::testing::session();
         session.open_project(project).unwrap();
         session.ext.insert(std::sync::Arc::new(inbox));
-        let error = session.record(evidence("owned after alias disappeared")).expect_err("a failed inbox must retain its original owner after its alias disappears");
+        let error =
+            session.record(evidence("owned after alias disappeared")).expect_err("a failed inbox must retain its original owner after its alias disappears");
         assert_eq!(error.message, failed.message);
     }
 

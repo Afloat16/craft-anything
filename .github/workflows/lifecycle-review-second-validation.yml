@@ -30,8 +30,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
-        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
+        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -66,8 +66,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
-        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
+        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -102,8 +102,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
-        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
+        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -138,8 +138,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
-        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
+        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
@@ -173,8 +173,8 @@ jobs:
       gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
-        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_SOURCE_SHA=e61d0a9c004c11802bf547198bdbf33c3f750f10
+        export LIFECYCLE_SOURCE_TREE=577a3ab0e2582ba5f40738988aa0b004ff9c55b0
         export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
         export CARGO_TERM_COLOR=never
         mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"

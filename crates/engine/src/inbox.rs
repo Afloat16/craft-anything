@@ -108,10 +108,9 @@ struct InboxProject {
 
 impl InboxProject {
     fn new(root: &Path, identity: Result<crate::workspace::ProjectIdentity, ToolError>) -> Self {
-        let root = identity.as_ref().map_or_else(
-            |_| crate::workspace::real_path(root).unwrap_or_else(|| crate::workspace::normalized(root)),
-            |identity| identity.root().to_path_buf(),
-        );
+        let root = identity
+            .as_ref()
+            .map_or_else(|_| crate::workspace::real_path(root).unwrap_or_else(|| crate::workspace::normalized(root)), |identity| identity.root().to_path_buf());
         Self { root, identity }
     }
 

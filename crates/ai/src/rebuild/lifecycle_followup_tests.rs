@@ -290,12 +290,24 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
         stop: Option<CancelToken>,
     }
     impl TargetKind for FailAfterPreparation {
-        fn id(&self) -> &'static str { "prepared-note-fixture" }
-        fn words(&self) -> KindWords { kind("app").words() }
-        fn detect(&self, _: &DetectCx) -> Option<u32> { Some(u32::MAX) }
-        fn default_stack(&self, _: &DetectCx) -> &'static str { "Rust (console)" }
-        fn goal(&self) -> &'static str { "an app" }
-        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> { Vec::new() }
+        fn id(&self) -> &'static str {
+            "prepared-note-fixture"
+        }
+        fn words(&self) -> KindWords {
+            kind("app").words()
+        }
+        fn detect(&self, _: &DetectCx) -> Option<u32> {
+            Some(u32::MAX)
+        }
+        fn default_stack(&self, _: &DetectCx) -> &'static str {
+            "Rust (console)"
+        }
+        fn goal(&self) -> &'static str {
+            "an app"
+        }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
+            Vec::new()
+        }
         fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
             if requests.contains(&"The pending follow-up") {
                 if let Some(stop) = &self.stop {
@@ -328,14 +340,23 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
             notes: worker.notes.clone(),
         };
         let slot = ModelSlot {
-            name: "Scripted".into(), model: Box::new(model), local: true, effort: None,
-            max_turns: 10, context_tokens: 0, tools: Default::default(),
+            name: "Scripted".into(),
+            model: Box::new(model),
+            local: true,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
         };
         let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
         let entry = crate::BackendEntry {
             config: crate::BackendConfig {
-                name: "Scripted".into(), kind: BackendKind::OpenaiCompatible, model: "scripted".into(),
-                base_url: None, ssh_host: None, enabled: true,
+                name: "Scripted".into(),
+                kind: BackendKind::OpenaiCompatible,
+                model: "scripted".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
             },
             options: Default::default(),
         };
@@ -348,7 +369,11 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
         } else {
             assert!(error.message.contains("build-progress.json"), "the actual progress-write error is retained: {error:?}");
         }
-        assert_eq!(worker.notes.lock().unwrap().iter().map(|note| note.text.as_str()).collect::<Vec<_>>(), ["The pending follow-up"], "pre-send failures must restore the prepared request");
+        assert_eq!(
+            worker.notes.lock().unwrap().iter().map(|note| note.text.as_str()).collect::<Vec<_>>(),
+            ["The pending follow-up"],
+            "pre-send failures must restore the prepared request"
+        );
         assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "a pre-send failure cannot publish a delivered-note event");
     }
 }
@@ -358,7 +383,7 @@ fn hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage() {
     for stage in 0..3 {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(dir.path(), "Claimed notes", "Build it", TargetRef::None).unwrap();
-        let run = bare_run(&ws);
+        let mut run = bare_run(&ws);
         let id = run.add_note("Already delivered by the hook".into(), "Already delivered".into(), Vec::new());
         let notes_dir = notes::notes_dir(&ws.inbox_dir());
         assert_eq!(notes::claim(&notes_dir).len(), 1);
@@ -375,17 +400,34 @@ fn hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage() {
         assert!(run.take_notes().is_empty(), "finished-run handoff cannot resend a hook-claimed note");
         assert!(run.waiting().is_empty(), "the busy relay separates delivered notes from unsent requests");
         assert_eq!(worker.pending_read.len(), 1, "the busy relay leaves its acknowledgement pending");
+        if stage == 0 {
+            worker.emit(RunEvent::Finished { ok: true, message: "Finished while copying".into(), paused: false });
+            drop(worker);
+            assert_eq!(
+                run.feed_now().iter().filter(|item| matches!(item, feed::FeedItem::User(user) if user.text() == "Already delivered")).count(),
+                1,
+                "a hook-delivered note must remain in the finished feed while acknowledgement is busy"
+            );
+            assert!(run.take_notes().is_empty(), "worker exit cannot return a delivered note to the next run");
+            assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+            continue;
+        }
         drop(copy);
         drop(kind.held.lock().unwrap().take());
         assert!(worker.added(&mut ws, true, true).unwrap().is_none(), "a hook-claimed note must never re-enter the next prompt after a busy relay");
         assert!(notes::was_read(&notes_dir, id), "preparing a prompt must preserve the hook's claim marker");
-        assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })));
+        assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "delivery is published before acknowledgement succeeds");
         worker.relay_read_notes(&mut ws).unwrap();
         assert!(run.waiting().is_empty());
         assert!(!notes::was_read(&notes_dir, id));
         assert_eq!(worker.taken_in_turn.len(), 1);
         worker.relay_read_notes(&mut ws).unwrap();
-        assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "the delayed acknowledgement is published once");
+        assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 0, "retrying acknowledgement cannot publish delivery again");
+        assert_eq!(
+            run.feed_now().iter().filter(|item| matches!(item, feed::FeedItem::User(user) if user.text() == "Already delivered")).count(),
+            1,
+            "acknowledgement retries keep exactly one delivered note in the feed"
+        );
     }
 }
 
@@ -444,26 +486,38 @@ fn finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns(
         empty_first: bool,
     }
     impl Conversation for Lost {
-        fn send(&mut self, text: &str) { self.sent.push(text.into()); }
-        fn session_lost(&self) -> bool { !self.last_turn_empty() }
-        fn last_turn_empty(&self) -> bool { self.empty_first && self.sent.len() == 1 }
+        fn send(&mut self, text: &str) {
+            self.sent.push(text.into());
+        }
+        fn session_lost(&self) -> bool {
+            !self.last_turn_empty()
+        }
+        fn last_turn_empty(&self) -> bool {
+            self.empty_first && self.sent.len() == 1
+        }
         fn poll(&mut self) -> Vec<AgentEvent> {
             let mut events = Vec::new();
             if !self.last_turn_empty() {
                 events.push(AgentEvent::Error { message: "The prepared conversation was lost".into(), remediation: None, log: None });
             }
             events.push(AgentEvent::TurnDone {
-                backend: "fixture".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false,
-                cost_usd: None, cost_is_estimate: false,
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
             });
             events
         }
         fn answer_consent(&mut self, _: &str, _: bool) {}
         fn stop(&mut self) {}
-        fn is_busy(&self) -> bool { false }
+        fn is_busy(&self) -> bool {
+            false
+        }
     }
     std::fs::create_dir_all(ws.app_dir()).unwrap();
-    for empty_first in [false, true] {
+    for (empty_first, resend) in [(false, false), (true, false), (false, true)] {
         let prompt_note = run.add_note("Recover the accepted prompt".into(), "Recover the prompt".into(), Vec::new());
         let added = worker.added(&mut ws, true, true).unwrap().unwrap();
         let (sent, events) = std::sync::mpsc::channel();
@@ -474,7 +528,20 @@ fn finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns(
         assert_eq!(lost.sent.len(), 1 + usize::from(empty_first), "an empty turn retries the same builder invocation exactly once");
         assert!(lost.sent.iter().all(|sent| sent == &added.prompt));
         drop(added);
-        assert_eq!(run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(), [prompt_note], "a lost conversation returns its accepted prompt notes, including after an empty-turn retry");
+        if resend {
+            assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [prompt_note]);
+            assert!(run.returned_notes.lock().unwrap().contains(&prompt_note));
+            let again = worker.added(&mut ws, true, true).unwrap().unwrap();
+            deliver_added(&mut worker, &mut ws, &again);
+            drop(again);
+            assert!(run.take_notes().is_empty(), "an accepted resend consumes the returned note");
+        } else {
+            assert_eq!(
+                run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(),
+                [prompt_note],
+                "a lost conversation returns its accepted prompt notes, including after an empty-turn retry"
+            );
+        }
         assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "returning a note cannot publish a duplicate delivery");
         assert!(run.returned_notes.lock().unwrap().is_empty());
     }

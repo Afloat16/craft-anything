@@ -607,7 +607,9 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
     let events: Vec<RunEvent> = rx.try_iter().collect();
     let shown: Vec<_> = events.iter().filter_map(|e| if let RunEvent::Note { shown, .. } = e { Some(shown.as_str()) } else { None }).collect();
     assert_eq!(shown, ["Make it faster", "A blue sky"]);
-    assert!(matches!(events.iter().rev().find(|event| matches!(event, RunEvent::Step { .. })), Some(RunEvent::Step { text, .. }) if text == "Reading what you added…"));
+    assert!(
+        matches!(events.iter().rev().find(|event| matches!(event, RunEvent::Step { .. })), Some(RunEvent::Step { text, .. }) if text == "Reading what you added…")
+    );
 }
 
 /// Accept one prepared note prompt at the real conversation boundary, then finish its turn.
