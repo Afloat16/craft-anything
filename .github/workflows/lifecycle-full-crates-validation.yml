@@ -1,0 +1,41 @@
+name: Validate complete lifecycle crates
+
+'on':
+  push:
+    branches: [validation/20261201-lifecycle-full-crates-46d3a61b]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: linux-lifecycle-full-crates
+      artifact-path: lifecycle-full-crates-logs
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=050e8a99373b93385034debe409ebd109f52e4ba
+        export LIFECYCLE_SOURCE_TREE=09bbc291868e513ddd4375a006c69761b72e6c8f
+        export LIFECYCLE_LOG_DIR="$GITHUB_WORKSPACE/lifecycle-full-crates-logs"
+        export CARGO_TERM_COLOR=never
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-followup-runtime"
+        git show HEAD:.github/lifecycle-followup-20261201/full-crates.py > "$GITHUB_WORKSPACE/lifecycle-followup-runtime/runner.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$GITHUB_WORKSPACE/lifecycle-followup-runtime/runner.py" linux-full-crates
