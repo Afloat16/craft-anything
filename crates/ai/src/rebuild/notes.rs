@@ -80,7 +80,12 @@ fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
     let mut files = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if let Some(id) = entry.file_name().to_str().and_then(|name| name.strip_suffix(".prompt.json").or_else(|| name.strip_suffix(".json"))).and_then(|n| n.parse::<u64>().ok()) {
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".prompt.json").or_else(|| name.strip_suffix(".json")))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
             files.push((id, entry.path()));
         }
     }
@@ -143,14 +148,12 @@ pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anythin
     }
     match std::fs::rename(pending(dir, id), prompt(dir, id)) {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(prompt(dir, id)) {
-                Ok(metadata) if metadata.is_file() => Ok(true),
-                Ok(_) => Err(craft_anything_evidence::ToolError::invalid("The prepared note isn't a regular file.")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => was_read_checked(dir, id).map(|claimed| !claimed),
-                Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(prompt(dir, id)) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(craft_anything_evidence::ToolError::invalid("The prepared note isn't a regular file.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => was_read_checked(dir, id).map(|claimed| !claimed),
+            Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+        },
         Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
     }
 }

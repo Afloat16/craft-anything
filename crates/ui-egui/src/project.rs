@@ -3364,8 +3364,11 @@ mod tests {
             }
             assert_eq!(runs.started(), std::slice::from_ref(&ws.root));
             assert_eq!(count(&app), 2, "the historical request and the accepted retry each appear once");
-            assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, remediation, .. }
-                if message == "Start refused." && remediation.as_deref() == Some("Retry after setup."))), "retry keeps the earlier error detail");
+            assert!(
+                app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, remediation, .. }
+                if message == "Start refused." && remediation.as_deref() == Some("Retry after setup."))),
+                "retry keeps the earlier error detail"
+            );
             assert!(app.failed_messages.is_empty());
             assert!(app.state.project_input.is_empty());
             assert!(app.state.project_attachments.is_empty());

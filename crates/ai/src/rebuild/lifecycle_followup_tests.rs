@@ -902,10 +902,7 @@ fn local_acceptance_and_durable_receipts_share_the_copy_reservation() {
         fn try_send(&mut self, _: &str) -> Result<(), ToolError> {
             self.sends += 1;
             assert_eq!(self.sends, 1, "receipt failures cannot start a fresh conversation for an accepted prompt");
-            assert_eq!(
-                self.identity.reserve_exclusive().err().expect("acceptance must still own the project reservation").code,
-                ErrorCode::TimedOut
-            );
+            assert_eq!(self.identity.reserve_exclusive().err().expect("acceptance must still own the project reservation").code, ErrorCode::TimedOut);
             if let Some(id) = self.broken_receipt {
                 std::fs::create_dir(self.dir.join(format!("{id}.read.json"))).unwrap();
             }
@@ -983,9 +980,7 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
                 questions: Vec::new(),
                 added: std::time::SystemTime::now(),
             };
-            self.inbox.with_reservation(|inbox| {
-                notes::hand_over(&notes::notes_dir(inbox), note.id, &note.text, Some(&notes::Carried::from(&note).note))
-            })?;
+            self.inbox.with_reservation(|inbox| notes::hand_over(&notes::notes_dir(inbox), note.id, &note.text, Some(&notes::Carried::from(&note).note)))?;
             self.notes.lock().unwrap().push(note);
             self.script.turn(request, delta, stop)
         }

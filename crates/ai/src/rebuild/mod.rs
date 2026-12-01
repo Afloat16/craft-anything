@@ -1887,7 +1887,11 @@ impl Worker {
             // after this reservation is released.
             self.inbox.with_reservation(|inbox| {
                 self.stop.check()?;
-                if retry { agent.try_retry(text)? } else { agent.try_send(text)? }
+                if retry {
+                    agent.try_retry(text)?
+                } else {
+                    agent.try_send(text)?
+                }
                 accepted = true;
                 let mut failed = None;
                 for note in pending.lock().unwrap_or_else(PoisonError::into_inner).iter() {
