@@ -2159,7 +2159,11 @@ impl Worker {
                     if !agent.last_turn_empty() && !agent.session_lost() {
                         self.finish_taken_prompts()?;
                     }
-                    self.stop.check()?;
+                    if let Err(error) = self.stop.check() {
+                        // TurnDone has confirmed this empty turn. Stopping before the post-turn
+                        // scan must return its notes just as stopping during that scan does.
+                        return Err(if agent.last_turn_empty() { self.give_back_taken(ws, error) } else { error });
+                    }
                     // An agent-level error (sign-in, crash, limits) ends the run: checking a
                     // build that never happened would only mislead.
                     if let Some((m, r)) = failed {
