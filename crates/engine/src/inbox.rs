@@ -229,7 +229,7 @@ fn retry_wait_read(error: &ToolError, since: &mut Option<Instant>) -> bool {
 
 impl Inbox {
     pub fn new(dir: impl Into<PathBuf>) -> Inbox {
-        let mut dir = dir.into();
+        let mut dir = crate::workspace::absolute(&dir.into());
         let owner = dir.parent().filter(|_| dir.file_name().is_some_and(|name| name == "inbox")).and_then(|root| {
             match std::fs::symlink_metadata(root.join(crate::workspace::MANIFEST)) {
                 Ok(_) => Some(crate::workspace::Workspace::open(root).and_then(|ws| ws.identity().cloned())),

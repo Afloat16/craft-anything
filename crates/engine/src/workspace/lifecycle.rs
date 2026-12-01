@@ -215,7 +215,9 @@ impl ProjectGuard {
         let inbox = root.join("inbox");
         let mut created_inbox = false;
         if create {
-            let mut builder = std::fs::DirBuilder::new();
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder = builder;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt as _;
@@ -422,6 +424,37 @@ mod tests {
 
     fn project(root: &Path) -> Workspace {
         Workspace::create_at(root, "Example", "Keep this project", TargetRef::None, None).unwrap()
+    }
+
+    #[test]
+    fn a_relative_inbox_keeps_the_project_identity_through_delivery_and_recreation() {
+        const CHILD: &str = "CRAFT_TEST_RELATIVE_PROJECT_INBOX";
+        if std::env::var_os(CHILD).is_some() {
+            let ws = Workspace::open(Path::new(".")).unwrap();
+            let inbox = Inbox::new("inbox");
+            inbox.expect_generation(ws.identity().unwrap().generation().unwrap()).unwrap();
+            let id = inbox.post(RequestKind::Question, "Continue?", "", vec![], true, None).unwrap();
+            inbox.answer(&id, &Answer { text: Some("Yes".into()), ..Default::default() }).unwrap();
+            assert_eq!(inbox.try_wait(&id, Duration::from_secs(2), &|| false).unwrap().unwrap().as_text(), "Yes");
+            ws.delete().unwrap();
+            let replacement = project(Path::new("."));
+            assert!(inbox.post(RequestKind::Question, "Old question", "", vec![], true, None).is_err());
+            let current = Inbox::new("inbox");
+            current.expect_generation(replacement.identity().unwrap().generation().unwrap()).unwrap();
+            assert!(current.pending().is_empty());
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let ws = project(directory.path());
+        craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "workspace::lifecycle::tests::a_relative_inbox_keeps_the_project_identity_through_delivery_and_recreation", "--test-threads=1"])
+            .cwd(&ws.root)
+            .env(CHILD, "1")
+            .timeout(Duration::from_secs(10))
+            .stdout_cap(64 * 1024)
+            .stderr_cap(64 * 1024)
+            .run_checked()
+            .expect("a relative inbox must retain the same project authority as an absolute inbox");
     }
 
     #[test]

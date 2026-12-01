@@ -537,12 +537,18 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     if !(1..=60).contains(&p.wait_minutes) {
         return Err(ToolError::invalid("wait_minutes must be 1..=60"));
     }
-    // The tool server is started with the project's inbox (<project>/inbox).
-    let project = p
-        .project
-        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(Path::to_path_buf)))
-        .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?;
-    let ws = open(&project)?;
+    // A tool server retains the project that started it, including when the caller gives the
+    // same path explicitly. Reopening that path must not adopt a replacement project.
+    let bound = ctx.session.ext.get::<InboxDir>().map(|dir| dir.inbox.workspace()).transpose()?.flatten();
+    let ws = if let Some(project) = p.project {
+        let ws = open(&project)?;
+        match bound {
+            Some(bound) if bound.identity()?.root() == ws.identity()?.root() => bound,
+            _ => ws,
+        }
+    } else {
+        bound.ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?
+    };
     if self_check::building_here(&ws.root) {
         return Err(ToolError::new(ErrorCode::FeatureMissing, "This builder can't check its own work while it builds.")
             .with_remediation("Finish the turn: Craft Anything checks the build after it."));
@@ -938,6 +944,27 @@ mod tests {
         let _here = self_check::BuildingHere::new(&ws.root);
         let err = e.call("rebuild_check", json!({"project": ws.root}), ok()).err().unwrap();
         assert_eq!(err.code, ErrorCode::FeatureMissing);
+    }
+
+    #[test]
+    fn a_delayed_check_cannot_adopt_the_replacement_of_its_bound_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let e = Engine::shared(craft_anything_engine::testing::session(), specs());
+        let old = Workspace::create_at(directory.path(), "Old", "Old project", TargetRef::None, None).unwrap();
+        e.session().ext.insert(Arc::new(InboxDir::for_project(&old)));
+        old.clone().delete().unwrap();
+        let current = Workspace::create_at(directory.path(), "Current", "New project", TargetRef::None, None).unwrap();
+        let manifest = std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+        for params in [json!({"wait_minutes": 1}), json!({"project": current.root, "wait_minutes": 1})] {
+            let cancel = CancelToken::default();
+            // Bound the failing version too: a check that was incorrectly posted must not wait.
+            let stop = |_: craft_anything_engine::tool::Progress| cancel.cancel();
+            let error = e.call("rebuild_check", params, CallOptions::new(Caller::Mcp).with_cancel(cancel.clone()).with_progress(&stop)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(error.message.contains("deleted, replaced"), "{}", error.message);
+            assert!(!self_check::asks_dir(&current.root).exists(), "the stale server must not post a check to the new project");
+        }
+        assert_eq!(std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
     }
 
     /// A check the run took but didn't finish isn't reported as "no build is running", and the

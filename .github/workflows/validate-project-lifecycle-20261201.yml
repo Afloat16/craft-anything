@@ -1,7 +1,8 @@
 name: Validate project lifecycle split
 'on':
   push:
-    branches: [validation/20261201-project-lifecycle]
+    branches:
+    - validation/20261201-project-lifecycle
 permissions:
   contents: read
 jobs:
@@ -13,29 +14,157 @@ jobs:
       targets: ''
       tools: ''
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
       env: |
         CARGO_BUILD_JOBS=2
         CARGO_PROFILE_TEST_DEBUG=0
         CARGO_INCREMENTAL=0
       dev-debug: '0'
       dev-strip: true
-      timeout-minutes: 60
-      gate-timeout-minutes: 55
+      artifact-name: project-lifecycle-final
+      artifact-path: lifecycle-validation-logs
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
       command: |
         set -euo pipefail
-        git fetch --no-tags --depth=1 origin 20727ccf964beeb54e3b318bf5f8775611e4f99d
-        git checkout --detach 20727ccf964beeb54e3b318bf5f8775611e4f99d
-        test "$(git rev-parse HEAD)" = "20727ccf964beeb54e3b318bf5f8775611e4f99d"
-        git rev-parse HEAD HEAD^{tree}
+        export LIFECYCLE_SOURCE_SHA=55c71aab6c779fa10db16e191b208d076ee9b0ff
+        export LIFECYCLE_SOURCE_TREE=59d801c9463ae43f5ccb2108947c27de41621455
+        export CARGO_TERM_COLOR=never
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$LIFECYCLE_SOURCE_TREE"
+        git diff --exit-code HEAD
+        git rev-parse HEAD 'HEAD^{tree}'
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-validation-logs"
         cargo xtask fmt --check
-        cargo build --locked -p craft-anything-cli
-        cargo test --locked --no-fail-fast -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -- --test-threads=2
-        cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
         cargo xtask layers
         cargo xtask locks
         cargo xtask secrets
-        git diff --exit-code
+        cargo xtask schemas --check
+        cargo build --locked -p craft-anything-cli
+        python - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import re
+        import subprocess
+
+        source_sha = os.environ["LIFECYCLE_SOURCE_SHA"]
+        source_tree = os.environ["LIFECYCLE_SOURCE_TREE"]
+        logs = Path(os.environ["GITHUB_WORKSPACE"]) / "lifecycle-validation-logs"
+        results = []
+
+        controls = [{'name': 'manifest-fifo',
+          'crate': 'craft-anything-engine',
+          'selector': 'workspace::tests::opening_a_project_refuses_a_named_pipe_manifest_without_waiting',
+          'path': 'crates/engine/src/workspace.rs',
+          'before': '        let bytes = read_file_capped(&path, u64::MAX)?;',
+          'after': '        let bytes = std::fs::read(&path).map_err(|error| ToolError::io(path.display(), error))?;'},
+         {'name': 'relative-inbox',
+          'crate': 'craft-anything-engine',
+          'selector': 'workspace::lifecycle::tests::a_relative_inbox_keeps_the_project_identity_through_delivery_and_recreation',
+          'path': 'crates/engine/src/inbox.rs',
+          'before': '        let mut dir = crate::workspace::absolute(&dir.into());',
+          'after': '        let mut dir = dir.into();'},
+         {'name': 'delayed-check',
+          'crate': 'craft-anything-ai',
+          'selector': 'rebuild::tools::tests::a_delayed_check_cannot_adopt_the_replacement_of_its_bound_project',
+          'path': 'crates/ai/src/rebuild/tools.rs',
+          'before': '    let bound = ctx.session.ext.get::<InboxDir>().map(|dir| '
+                    'dir.inbox.workspace()).transpose()?.flatten();',
+          'after': '    let bound = ctx.session.ext.get::<InboxDir>().map(|dir| '
+                   'Workspace::open(dir.inbox.dir().parent().expect("project inbox")).map(Some)).transpose()?.flatten();'},
+         {'name': 'finished-notes',
+          'crate': 'craft-anything-ui-egui',
+          'selector': 'project::tests::a_finished_runs_notes_cannot_start_in_an_opened_replacement',
+          'path': 'crates/ui-egui/src/project.rs',
+          'before': '                match self.runs.get(&root).map(RebuildRun::workspace).transpose() {',
+          'after': '                match if open.as_ref() == Some(&root) {\n'
+                   '                    Ok(self.workspace.clone())\n'
+                   '                } else {\n'
+                   '                    self.runs.get(&root).map(RebuildRun::workspace).transpose()\n'
+                   '                } {'},
+         {'name': 'attachment-completion',
+          'crate': 'craft-anything-ui-egui',
+          'selector': 'project::tests::an_attachment_job_cannot_deliver_to_an_opened_replacement',
+          'path': 'crates/ui-egui/src/project.rs',
+          'before': '        if !self.workspace.as_ref().is_some_and(|shown| same_project(shown, &ws)) {\n'
+                    '            return self.toast(tr("Your message wasn\'t sent: another project was opened while its '
+                    'pictures were copied."), true);\n'
+                    '        }',
+          'after': '        let Some(current) = self.workspace.clone().filter(|shown| shown.root == ws.root) else {\n'
+                   '            return self.toast(tr("Your message wasn\'t sent: another project was opened while its pictures '
+                   'were copied."), true);\n'
+                   '        };\n'
+                   '        ws = current;'}]
+
+        def run_test(case, phase):
+            command = [
+                "cargo", "test", "--locked", "-p", case["crate"], "--lib", case["selector"],
+                "--", "--exact", "--nocapture", "--test-threads=1",
+            ]
+            print(f"::group::{phase}: {case['name']}", flush=True)
+            lines = []
+            with (logs / f"{case['name']}-{phase}.log").open("w", encoding="utf-8") as output:
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as process:
+                    for line in process.stdout:
+                        print(line, end="", flush=True)
+                        output.write(line)
+                        lines.append(line)
+                    status = process.wait()
+            print("::endgroup::", flush=True)
+            return status, "".join(lines)
+
+        def require_positive(case, phase):
+            status, output = run_test(case, phase)
+            if status != 0 or case["selector"] not in output or not re.search(r"test result: ok\. 1 passed; 0 failed;", output):
+                raise RuntimeError(f"{case['name']}: {phase} did not execute and pass exactly one requested test (exit {status})")
+            results.append({"case": case["name"], "phase": phase, "result": "passed"})
+
+        def require_assertion_failure(case, status, output):
+            compiler_failure = re.search(r"error\[E\d+\]|error: could not compile|error: linking with", output)
+            one_failed = re.search(r"test result: FAILED\. 0 passed; 1 failed;", output)
+            named_failure = re.search(r"(?m)^\s+" + re.escape(case["selector"]) + r"\s*$", output)
+            if status != 101 or compiler_failure or not one_failed or not named_failure or "panicked at" not in output:
+                raise RuntimeError(f"{case['name']}: negative control was not the requested runtime test failure (exit {status})")
+            print(f"Verified runtime regression failure: {case['name']}", flush=True)
+            results.append({"case": case["name"], "phase": "negative", "result": "expected test failure", "exit": status})
+
+        # Every regression first passes on the exact candidate. An empty filter is not a pass.
+        for case in controls:
+            require_positive(case, "positive")
+
+        # Restore one old behavior at a time. Compilation errors cannot satisfy a negative control.
+        for case in controls:
+            path = Path(case["path"])
+            subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True)
+            original = path.read_text(encoding="utf-8")
+            if original.count(case["before"]) != 1:
+                raise RuntimeError(f"{case['name']}: expected source fragment is not unique")
+            try:
+                path.write_text(original.replace(case["before"], case["after"], 1), encoding="utf-8")
+                status, output = run_test(case, "negative")
+                require_assertion_failure(case, status, output)
+            finally:
+                # Restore the published source, never a previous negative control or a moving ref.
+                subprocess.run(["git", "checkout", source_sha, "--", case["path"]], check=True)
+                subprocess.run(["git", "diff", "--exit-code", "HEAD", "--", case["path"]], check=True)
+            require_positive(case, "restored")
+
+        subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True)
+        actual_tree = subprocess.check_output(["git", "write-tree"], text=True).strip()
+        if actual_tree != source_tree:
+            raise RuntimeError(f"restored index tree {actual_tree} differs from published tree {source_tree}")
+        (logs / "regressions.json").write_text(json.dumps({"source_sha": source_sha, "source_tree": source_tree, "results": results}, indent=2) + "\n", encoding="utf-8")
+        print("All five regressions passed, failed with only their old behavior restored, and passed again after source restoration.", flush=True)
+        PY
+        cargo test --locked --no-fail-fast -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli -- --test-threads=2
+        cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
+        git diff --exit-code HEAD
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git write-tree)" = "$LIFECYCLE_SOURCE_TREE"
+        git rev-parse HEAD 'HEAD^{tree}'
   windows:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -50,14 +179,34 @@ jobs:
         CARGO_INCREMENTAL=0
       dev-debug: '0'
       dev-strip: true
+      artifact-name: project-lifecycle-final
+      artifact-path: lifecycle-validation-logs
       timeout-minutes: 60
       gate-timeout-minutes: 55
       command: |
         set -euo pipefail
-        git fetch --no-tags --depth=1 origin 20727ccf964beeb54e3b318bf5f8775611e4f99d
-        git checkout --detach 20727ccf964beeb54e3b318bf5f8775611e4f99d
-        test "$(git rev-parse HEAD)" = "20727ccf964beeb54e3b318bf5f8775611e4f99d"
-        git rev-parse HEAD HEAD^{tree}
+        export LIFECYCLE_SOURCE_SHA=55c71aab6c779fa10db16e191b208d076ee9b0ff
+        export LIFECYCLE_SOURCE_TREE=59d801c9463ae43f5ccb2108947c27de41621455
+        export CARGO_TERM_COLOR=never
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$LIFECYCLE_SOURCE_TREE"
+        git diff --exit-code HEAD
+        git rev-parse HEAD 'HEAD^{tree}'
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-validation-logs"
+        cargo test --locked -p craft-anything-engine --lib workspace::lifecycle::tests::a_relative_inbox_keeps_the_project_identity_through_delivery_and_recreation -- --exact --nocapture --test-threads=1 2>&1 | tee "$GITHUB_WORKSPACE/lifecycle-validation-logs/relative-inbox-positive.log"
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        import re
+        output = (Path(os.environ["GITHUB_WORKSPACE"]) / "lifecycle-validation-logs/relative-inbox-positive.log").read_text(encoding="utf-8")
+        if not re.search(r"test result: ok\. 1 passed; 0 failed;", output):
+            raise RuntimeError("relative inbox positive control did not execute and pass exactly one test")
+        PY
         cargo test --locked --no-fail-fast -p craft-anything-engine -- --test-threads=2
         cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
-        git diff --exit-code
+        git diff --exit-code HEAD
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git write-tree)" = "$LIFECYCLE_SOURCE_TREE"
+        git rev-parse HEAD 'HEAD^{tree}'

@@ -61,6 +61,10 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
     }
 }
 
+fn same_project(left: &Workspace, right: &Workspace) -> bool {
+    matches!((left.identity(), right.identity()), (Ok(left), Ok(right)) if left == right)
+}
+
 // ---- controller -------------------------------------------------------------------------------
 
 impl CraftApp {
@@ -533,6 +537,7 @@ impl CraftApp {
         let mut events = std::mem::take(&mut self.conversation_jobs.bookkeeping);
         let already_displayed = events.len();
         events.extend(self.runs.poll(&self.hub));
+        crate::raw_view::record_runs(&mut self.raw, events.get(already_displayed..).unwrap_or_default());
         self.conversation_jobs.queued.retain(|root, queued| self.runs.get(root).map(RebuildRun::started) == queued.before);
         let open = self.workspace.as_ref().map(|w| w.root.clone());
         let mut refreshed = None;
@@ -623,7 +628,23 @@ impl CraftApp {
             let (message, shown) = (join(|n| &n.text), join(|n| &n.shown));
             let pictures: Vec<PathBuf> = left.iter().flat_map(|n| n.pictures.clone()).collect();
             let carried_notes = left.iter().map(rebuild::notes::Carried::from).collect();
-            if open.as_ref() == Some(&root) {
+            // Notes belong to the finished run's original project, even if another project
+            // has since been created and opened at the same path.
+            let pending_workspace = if left.is_empty() {
+                None
+            } else {
+                match self.runs.get(&root).map(RebuildRun::workspace).transpose() {
+                    Ok(Some(ws)) => Some(ws),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.toast(error.message, true);
+                        continue;
+                    }
+                }
+            };
+            if open.as_ref() == Some(&root)
+                && pending_workspace.as_ref().is_none_or(|pending| self.workspace.as_ref().is_some_and(|shown| same_project(shown, pending)))
+            {
                 if let Some(ws) = self.workspace.as_mut() {
                     let _ = ws.reload();
                 }
@@ -637,16 +658,8 @@ impl CraftApp {
                     self.state.feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
                     self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes);
                 }
-            } else if !left.is_empty() {
+            } else if let Some(ws) = pending_workspace {
                 // Another project's notes start its next run in the background.
-                let ws = match self.runs.get(&root).map(RebuildRun::workspace).transpose() {
-                    Ok(Some(ws)) => ws,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        self.toast(error.message, true);
-                        continue;
-                    }
-                };
                 let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { continue };
                 let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
                 if let Err(e) = self.launch(ws, opts) {
@@ -694,17 +707,19 @@ impl CraftApp {
             PictureTarget::Make => self.pending_make_checks += 1,
             PictureTarget::Project(_) => {}
         }
+        // Only a message takes videos; pictures of the original are pictures only.
+        let videos = matches!(target, PictureTarget::Attach(_));
         self.jobs.spawn(tr("Add pictures"), false, move |_| {
-            let refused = oversized_picture_name(&files);
+            let refused = oversized_name(&files, videos);
             Ok(Done::PicturesChecked { files, refused, target })
         });
     }
 
-    /// Add pictures that already passed the worker check to the project prompt box.
+    /// Add pictures and videos that already passed the worker check to the project prompt box.
     fn attach_checked(&mut self, files: Vec<PathBuf>) {
         let list = &mut self.state.project_attachments;
         for f in files {
-            if craft_anything_engine::workspace::is_picture(&f) && !list.contains(&f) {
+            if craft_anything_engine::workspace::is_attachment(&f) && !list.contains(&f) {
                 list.push(f);
             }
         }
@@ -731,9 +746,13 @@ impl CraftApp {
         }
     }
 
-    /// Show the same refusal paste uses.
+    /// Show the same refusal paste uses, or a video's own limit.
     fn show_picture_refused(&mut self, name: &str) {
-        self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+        if craft_anything_engine::workspace::is_video(Path::new(name)) {
+            self.toast(trf("{name} can't be attached: a message takes videos up to 100 MB.", &[("name", name)]), true);
+        } else {
+            self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+        }
     }
 
     /// The worker checked the pictures: refuse them, attach them, keep them for Make, or copy
@@ -876,6 +895,11 @@ impl CraftApp {
         if let Some(t) = self.previews.get(path) {
             return if let Thumb::Ready(t) = t { Some(t.clone()) } else { None };
         }
+        // A video has no picture to show (nothing here decodes video): its chip shows its name.
+        if !craft_anything_engine::workspace::is_picture(path) {
+            self.previews.insert(path.to_path_buf(), Thumb::Missing);
+            return None;
+        }
         self.previews.insert(path.to_path_buf(), Thumb::Loading);
         let (p, ctx) = (path.to_path_buf(), ctx.clone());
         self.jobs.spawn(tr("Load a picture"), false, move |_| {
@@ -929,6 +953,8 @@ fn plan(feed: &[FeedItem]) -> Option<&[PlanStep]> {
 /// the plan to another height (#826), and the least they can be dragged to.
 const PLAN_HEIGHT: f32 = 240.0;
 const PLAN_MIN: f32 = 48.0;
+/// Where the height the plan's steps were shown at is kept between frames.
+const PLAN_SHOWN: &str = "plan-steps-shown";
 
 /// The divider between the feed and the plan. Dragging it (or Up and Down while it has focus)
 /// sets how tall the plan's steps are, kept across restarts; a double-click goes back to the usual
@@ -950,7 +976,11 @@ fn plan_divider(ui: &mut Ui, t: &Tokens, height: &mut Option<f32>, shown: f32) {
         *height = None;
     } else if by != 0.0 {
         let most = (ui.ctx().content_rect().height() * 0.6).max(PLAN_MIN);
-        *height = Some((height.unwrap_or(shown) + by).clamp(PLAN_MIN, most));
+        // Shrinking starts from the height shown, since a small window may cap a taller saved
+        // one (#2597); growing keeps that saved height for when the window grows.
+        let from = height.unwrap_or(shown);
+        let from = if by < 0.0 { from.min(shown) } else { from };
+        *height = Some((from + by).clamp(PLAN_MIN, most));
     }
 }
 
@@ -1230,6 +1260,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // Pinned plans, picture tiles and controls share the same height as the draft. Use
         // their measured height so a draft cannot grow into space they already occupy.
         let text_limit = room_for_feed_and_composer - min_feed - (comp_h - text_h);
+        // A pinned plan's steps get what's left after everything else, so in a small window they
+        // scroll instead of pushing the prompt box's controls out of sight.
+        let plan_shown = ui.data(|d| d.get_temp::<f32>(egui::Id::new(PLAN_SHOWN))).unwrap_or(PLAN_HEIGHT);
+        let limits = Room { pane: available, text: text_limit, plan: (room_for_feed_and_composer - min_feed - (comp_h - plan_shown)).max(0.0) };
         let feed_h = (room_for_feed_and_composer - comp_h).max(min_feed);
         let rest = Vec2::new(width, feed_h);
         let feed_area = ui.allocate_ui_with_layout(rest, egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1256,7 +1290,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let r = egui::ScrollArea::vertical().id_salt("project-composer").min_scrolled_height(0.0).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad);
-                ui.vertical(|ui| composer(app, ui, max_w, &t, waiting.last(), available, text_limit)).inner
+                ui.vertical(|ui| composer(app, ui, max_w, &t, waiting.last(), &limits)).inner
             })
             .inner
         });
@@ -2219,17 +2253,25 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
     }
 }
 
-fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, pane_height: f32, text_limit: f32) -> f32 {
+/// The heights the composer has to fit in: the pane's, and the most its draft and its pinned
+/// plan's steps may take.
+struct Room {
+    pane: f32,
+    text: f32,
+    plan: f32,
+}
+
+fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, room: &Room) -> f32 {
     let running = app.running();
     if let Some(steps) = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)) {
         let began = app.open_run().filter(|_| running).map(RebuildRun::started);
         let mut fold = false;
-        let shown_id = egui::Id::new("plan-steps-shown");
+        let shown_id = egui::Id::new(PLAN_SHOWN);
         let mut height = app.state.plan_height;
         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
             let shown = ui.data(|d| d.get_temp::<f32>(shown_id)).unwrap_or(PLAN_HEIGHT);
             plan_divider(ui, t, &mut height, shown);
-            fold = checklist(ui, steps, t, began, !running, height.unwrap_or(PLAN_HEIGHT), shown_id);
+            fold = checklist(ui, steps, t, began, !running, height.unwrap_or(PLAN_HEIGHT).min(room.plan), shown_id);
         });
         app.state.plan_height = height;
         if fold {
@@ -2286,6 +2328,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             let asked = app.workspace.as_ref().and_then(|w| app.asked.get(&w.root)).map_or(&[][..], Vec::as_slice);
             crate::just_ask::prompts(&app.state.feed, asked)
         };
+        // Looked up here so the check of shown strings (`cargo xtask i18n-coverage`) sees it;
+        // the paperclip button looks it up again, which leaves a translated tooltip as it is.
+        let attach_tip = tr("Attach pictures or videos (or drop them here; paste pictures)");
         let out = prompt_box::show(
             ui,
             &mut app.state.project_input,
@@ -2294,9 +2339,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 name: "Ask for a change",
                 hint,
                 min_rows: 2,
-                viewport_height: prompt_box::ViewportHeight::Pane(pane_height),
-                text_height_limit: Some(text_limit),
-                attach: Some("Attach pictures (or drop or paste them here)"),
+                viewport_height: prompt_box::ViewportHeight::Pane(room.pane),
+                text_height_limit: Some(room.text),
+                attach: Some(&attach_tip),
                 previews: &previews,
                 // The one way to pause (Continue picks up where it stopped).
                 stop_button: running.then_some("Pause"),
@@ -2472,11 +2517,13 @@ pub enum PictureTarget {
     Project(PathBuf),
 }
 
-/// The first picture over 20 MB, by display name. Reads file sizes, so run it on a worker.
-fn oversized_picture_name(files: &[PathBuf]) -> Option<String> {
+/// The first picture over 20 MB (or, with `videos`, video over 100 MB), by display name. Reads
+/// file sizes, so run it on a worker.
+fn oversized_name(files: &[PathBuf], videos: bool) -> Option<String> {
+    use craft_anything_engine::workspace::{attachment_too_large, picture_too_large};
     files
         .iter()
-        .find(|f| craft_anything_engine::workspace::picture_too_large(f))
+        .find(|f| if videos { attachment_too_large(f) } else { picture_too_large(f) })
         .map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string()))
 }
 
@@ -2488,8 +2535,8 @@ pub struct Draft {
 }
 
 impl CraftApp {
-    /// Pictures for the next message on the open project (pictures only, once each). The size
-    /// check runs on a worker.
+    /// Pictures and videos for the next message on the open project (once each). The size check
+    /// runs on a worker.
     pub fn attach(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
             let root = self.workspace.as_ref().map(|w| w.root.clone());
@@ -2540,7 +2587,7 @@ impl CraftApp {
                 if files.is_empty() {
                     return Err(tr("There's no picture on the clipboard to paste."));
                 }
-                let refused = oversized_picture_name(&files);
+                let refused = oversized_name(&files, false);
                 Ok(Done::Pasted { project, files, refused })
             });
             // A message sent before the picture is in waits for it (`send_message`).
@@ -2619,21 +2666,24 @@ impl CraftApp {
         self.state.project_input.clear();
         let attachments = std::mem::take(&mut self.state.project_attachments);
         if attachments.is_empty() {
-            return self.deliver(ws.root, text, attachments, Ok(Vec::new()));
+            return self.deliver(ws, text, attachments, Ok(Vec::new()));
         }
         // Pictures are copied into the project on a worker, then the message goes.
         self.jobs.spawn(tr("Attach pictures"), false, move |_| {
             let files = ws.add_attachments(&attachments).map_err(|e| e.message);
-            Ok(Done::Attached { root: ws.root, text, attachments, files })
+            Ok(Done::Attached { ws: Box::new(ws), text, attachments, files })
         });
     }
 
     /// Send a message once its pictures are in the project (`files`: their copies there); if they
     /// couldn't be copied, it goes back in the box.
-    pub(crate) fn deliver(&mut self, root: PathBuf, text: String, attachments: Vec<PathBuf>, files: Result<Vec<PathBuf>, String>) {
-        let Some(ws) = self.workspace.clone().filter(|w| w.root == root) else {
+    pub(crate) fn deliver(&mut self, mut ws: Workspace, text: String, attachments: Vec<PathBuf>, files: Result<Vec<PathBuf>, String>) {
+        if !self.workspace.as_ref().is_some_and(|shown| same_project(shown, &ws)) {
             return self.toast(tr("Your message wasn't sent: another project was opened while its pictures were copied."), true);
-        };
+        }
+        if let Err(error) = ws.reload() {
+            return self.toast(error.message, true);
+        }
         let files = match files {
             Ok(f) => f,
             Err(e) => {
@@ -2642,10 +2692,10 @@ impl CraftApp {
                 return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
             }
         };
-        let message = prompt_box::with_attachments(&text, &files, &ws.root);
-        let shown = [text.clone(), prompt_box::attached_line(files.len())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        let message = craft_anything_engine::workspace::with_attachments(&text, &files, &ws.root);
+        let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         match self.open_run() {
-            Some(run) if run.is_running() => {
+            Some(run) if run.is_running() && run.workspace().is_ok_and(|running| same_project(&running, &ws)) => {
                 // It joins the feed when the builder reads it; until then it can be taken back.
                 let id = run.add_note(message, shown, files.clone());
                 self.drafts.insert(id, Draft { root: ws.root.clone(), text, attachments });
@@ -2752,6 +2802,58 @@ mod tests {
         assert!(runs.started().is_empty(), "neither Continue nor a follow-up may adopt the replacement project");
         assert_eq!(app.workspace.as_ref().unwrap().manifest.generation, old.manifest.generation);
         assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("deleted, replaced"))));
+        assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_finished_runs_notes_cannot_start_in_an_opened_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = Workspace::create_at(directory.path(), "Old", "Old project", TargetRef::None, None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(old.clone());
+        settle_conversation(&mut app);
+        app.runs.start(&app.hub, old.clone(), RunOptions::default()).unwrap();
+        app.runs.get(&old.root).unwrap().add_note("Old follow-up".into(), "Old words".into(), Vec::new());
+        old.clone().delete().unwrap();
+        let replacement = Workspace::create_at(directory.path(), "Current", "New project", TargetRef::None, None).unwrap();
+        app.open_workspace(replacement.clone());
+        let manifest = std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+        assert!(runs.finish(&old.root));
+        app.poll_run();
+        assert_eq!(runs.started(), [old.root], "a finished run's waiting notes must not start in the opened replacement");
+        assert!(same_project(app.workspace.as_ref().unwrap(), &replacement));
+        assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("deleted, replaced")));
+        assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn an_attachment_job_cannot_deliver_to_an_opened_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = Workspace::create_at(&directory.path().join("project"), "Old", "Old project", TargetRef::None, None).unwrap();
+        let picture = directory.path().join("picture.png");
+        std::fs::write(&picture, b"\x89PNG\r\n\x1a\n").unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(old.clone());
+        settle_conversation(&mut app);
+        app.state.project_input = "Old words and picture".into();
+        app.state.project_attachments = vec![picture];
+        let job = app.jobs.next_id();
+        app.send_message();
+        let copied = wait_for_job(&mut app, job);
+        assert!(matches!(&copied.result, Ok(Done::Attached { files: Ok(files), .. }) if files.len() == 1 && files[0].is_file()));
+        // The real copy succeeded; only its UI completion is delayed until the path is reused.
+        old.clone().delete().unwrap();
+        let replacement = Workspace::create_at(&old.root, "Current", "New project", TargetRef::None, None).unwrap();
+        app.open_workspace(replacement.clone());
+        app.state.project_input = "Current draft".into();
+        let manifest = std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+        app.handle_done(copied);
+        assert!(runs.started().is_empty(), "the old attachment completion must not start a replacement's build");
+        assert!(same_project(app.workspace.as_ref().unwrap(), &replacement));
+        assert_eq!(app.state.project_input, "Current draft");
+        assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("another project was opened")));
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
     }
 
@@ -2911,11 +3013,12 @@ mod tests {
         for fail_start in [false, true] {
             for pictures in [false, true] {
                 let d = tempfile::tempdir().unwrap();
-                let shown = ["Repeat these words".to_string(), prompt_box::attached_line(if pictures { 1 } else { 0 })]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let shown =
+                    ["Repeat these words".to_string(), prompt_box::attached_line(&if pictures { vec![PathBuf::from("reference.png")] } else { Vec::new() })]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 let a = Workspace::create(d.path(), "Alpha", &shown, TargetRef::None).unwrap();
                 let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
                 let runs = if fail_start { rebuild::StandIns::new().failing("Alpha") } else { rebuild::StandIns::new() };
@@ -2926,7 +3029,7 @@ mod tests {
                 let files = if pictures { vec![a.root.join("reference.png")] } else { Vec::new() };
                 if pictures {
                     std::fs::write(&files[0], b"test picture").unwrap();
-                    app.deliver(a.root.clone(), "Repeat these words".into(), Vec::new(), Ok(files.clone()));
+                    app.deliver(a.clone(), "Repeat these words".into(), Vec::new(), Ok(files.clone()));
                 } else {
                     app.follow_up(Some("Repeat these words".into()));
                 }
@@ -3411,6 +3514,47 @@ mod tests {
         assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty(), "the message went");
         assert!(app.jobs.running().any(|j| j.title == "Attach pictures"), "with its picture");
         assert!(app.pasting().is_none(), "a next paste can start");
+    }
+
+    /// A video goes in the project's prompt box under its own limit: one over 100 MB is refused
+    /// by name, one over a picture's 20 MB is attached, and the message goes with it.
+    #[test]
+    fn a_video_is_attached_up_to_100_mb_and_sent_with_the_message() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.open_workspace(ws);
+        app.state.screen = Screen::Project;
+        let wait = |app: &mut CraftApp, done: &dyn Fn(&CraftApp) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done(app) && std::time::Instant::now() < deadline {
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let long = d.path().join("long.mov");
+        std::fs::File::create(&long).unwrap().set_len(100 * 1024 * 1024 + 1).unwrap();
+        app.attach(vec![long]);
+        wait(&mut app, &|a| !a.state.toasts.is_empty());
+        assert!(app.state.toasts.iter().any(|(t, error)| *error && t.contains("long.mov") && t.contains("videos up to 100 MB")), "{:?}", app.state.toasts);
+        assert!(app.state.project_attachments.is_empty(), "a refused video isn't attached");
+
+        let clip = d.path().join("bug.mp4");
+        std::fs::File::create(&clip).unwrap().set_len(30 * 1024 * 1024).unwrap();
+        let shot = d.path().join("shot.png");
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+        app.attach(vec![clip.clone(), shot.clone()]);
+        wait(&mut app, &|a| a.state.project_attachments.len() == 2);
+        assert_eq!(app.state.project_attachments, vec![clip, shot], "a 30 MB video is within its limit");
+        app.state.project_input = "It crashes here".into();
+        app.send_message();
+        let sent =
+            |a: &CraftApp| a.state.feed.iter().any(|f| matches!(f, FeedItem::User(t) if t.text() == "It crashes here\n(1 picture and 1 video attached)"));
+        wait(&mut app, &sent);
+        assert!(sent(&app), "{:?}", app.state.feed);
+        assert!(root.join("attachments/video-1.mp4").is_file(), "the video is kept in the project like a picture");
+        assert!(root.join("attachments/picture-1.png").is_file());
     }
 
     /// Checking a Make picture finishes after the person opened a project: it still belongs to the

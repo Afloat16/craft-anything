@@ -57,6 +57,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("dsh", "dsh", "DeepSeek Harness"),
     ("devin", "devin", "Devin"),
     ("kimi-code", "kimi", "Kimi Code CLI"),
+    ("zcode", "zcode", "ZCode"),
 ];
 
 pub fn program_for(agent: &str) -> String {
@@ -165,16 +166,23 @@ fn desktop_app_error(app: &Path) -> ToolError {
 
 /// Where an agent's program is on this computer: the first match on the search path that is
 /// really it (skipping OpenCode 1.x when OpenCode 2 is available later on the search path or in
-/// the desktop app). Detection, the desktop app hint and starting a run all look through this, so
-/// what's offered is what runs.
+/// the desktop app). The desktop app hint and starting a run look through this, and detection
+/// through [`find_program_scan`], which picks by the same rule, so what's offered is what runs.
 pub fn find_program(program: &str) -> Option<PathBuf> {
     find_program_within(program, OPENCODE_PROBE_BUDGET)
 }
 
 /// [`find_program`] with a caller-supplied total budget for multi-candidate OpenCode version
-/// probes (used by [`crate::detect`] so multi-candidate probes fit inside the discovery budget).
+/// probes.
 pub(crate) fn find_program_within(program: &str, probe_budget: Duration) -> Option<PathBuf> {
     find_program_with_desktop(program, craft_anything_platform::which::search_path(), desktop_candidate(program), probe_budget)
+}
+
+/// [`find_program`] for a scan of several programs: `lookup` lists each folder of its search path
+/// once for all of them. `probe_budget` bounds the OpenCode version probes, so that detection can
+/// keep them inside its own wait.
+pub(crate) fn find_program_scan(program: &str, lookup: &mut craft_anything_platform::which::Lookup, probe_budget: Duration) -> Option<PathBuf> {
+    pick_program(program, desktop_candidate(program), probe_budget, |name| craft_anything_platform::which::which_in_scan(name, lookup))
 }
 
 /// Off-PATH desktop CLI locations stay here, not in backend tests or command selection.
@@ -212,8 +220,13 @@ fn macos_codex_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 }
 
 /// Agents whose Windows desktop app keeps the command-line program in its own folder, under
-/// another name and off the search path, relative to `%LOCALAPPDATA%` (#1060).
-const IN_DESKTOP_APP: &[(&str, &str)] = &[("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe")];
+/// another name and off the search path, relative to `%LOCALAPPDATA%` (#1060), with a file it
+/// needs beside it to run headless, if any. ZCode's program is the app itself, which runs its
+/// `resources\glm\zcode.cjs` as Node (#1781); an app without that script has no headless mode.
+const IN_DESKTOP_APP: &[(&str, &str, Option<&str>)] = &[
+    ("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe", None),
+    ("zcode", r"Programs\ZCode\ZCode.exe", Some(r"Programs\ZCode\resources\glm\zcode.cjs")),
+];
 
 fn local_app_data() -> Option<PathBuf> {
     cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten().map(PathBuf::from)
@@ -221,14 +234,15 @@ fn local_app_data() -> Option<PathBuf> {
 
 /// `program`'s command-line program inside its desktop app, if that's installed under `local_data`.
 fn desktop_cli(program: &str, local_data: Option<&Path>) -> Option<PathBuf> {
-    let (_, inside) = IN_DESKTOP_APP.iter().find(|(name, _)| *name == program)?;
-    Some(local_data?.join(inside)).filter(|cli| cli.is_file())
+    let (_, inside, needs) = IN_DESKTOP_APP.iter().find(|(name, _, _)| *name == program)?;
+    let local_data = local_data?;
+    Some(local_data.join(inside)).filter(|cli| cli.is_file() && needs.is_none_or(|n| local_data.join(n).is_file()))
 }
 
 /// Default per-candidate timeout for multi-candidate OpenCode version probes.
 const OPENCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default total budget across all candidates for multi-candidate OpenCode version probes.
-const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(4);
+pub(crate) const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(4);
 /// Upper bound on cached OpenCode candidate probe entries.
 const OPENCODE_PROBE_CACHE_CAP: usize = 64;
 
@@ -268,10 +282,10 @@ fn find_program_in(program: &str, path: Option<std::ffi::OsString>) -> Option<Pa
 /// Collect deduplicated OpenCode candidates across `path` (expanding `PATHEXT` via `"opencode"`
 /// even when the caller saved an extensioned bare name like `opencode.cmd`) plus any off-PATH
 /// desktop CLI.
-fn opencode_candidates(program: &str, path: Option<std::ffi::OsString>, desktop: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut matches = craft_anything_platform::which::which_in(program, path.clone());
+fn opencode_candidates(program: &str, matches_of: &mut impl FnMut(&str) -> Vec<PathBuf>, desktop: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut matches = matches_of(program);
     if Path::new(program).extension().is_some() {
-        matches.extend(craft_anything_platform::which::which_in("opencode", path));
+        matches.extend(matches_of("opencode"));
     }
     let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
@@ -283,16 +297,23 @@ fn opencode_candidates(program: &str, path: Option<std::ffi::OsString>, desktop:
     candidates
 }
 
-/// Search `path` and an optional off-PATH `desktop` CLI for `program`, filtering out the Claude
-/// desktop app and preferring an OpenCode 2 installation over OpenCode 1.x (#1111).
+/// Search `path` and an optional off-PATH `desktop` CLI for `program`: [`pick_program`] over
+/// what `which_in` finds there.
 fn find_program_with_desktop(program: &str, path: Option<std::ffi::OsString>, desktop: Option<PathBuf>, probe_budget: Duration) -> Option<PathBuf> {
+    pick_program(program, desktop, probe_budget, |name| craft_anything_platform::which::which_in(name, path.clone()))
+}
+
+/// Which of the files `matches_of` finds for a name, or the off-PATH `desktop` CLI, is
+/// `program`: the Claude desktop app is filtered out, and an OpenCode 2 installation is preferred
+/// over OpenCode 1.x (#1111). A single lookup and a scan both pick here, by one rule.
+fn pick_program(program: &str, desktop: Option<PathBuf>, probe_budget: Duration, mut matches_of: impl FnMut(&str) -> Vec<PathBuf>) -> Option<PathBuf> {
     let bare = Path::new(program).parent().is_none_or(|p| p.as_os_str().is_empty());
     let desktop = bare.then_some(desktop).flatten();
     if is_opencode_name(program) {
-        let candidates = opencode_candidates(program, path, desktop);
+        let candidates = opencode_candidates(program, &mut matches_of, desktop);
         return pick_opencode_candidate(candidates, probe_budget);
     }
-    let matches = craft_anything_platform::which::which_in(program, path);
+    let matches = matches_of(program);
     matches.into_iter().find(|p| program != "claude" || !leads_to_claude_desktop(p)).or(desktop)
 }
 
@@ -325,7 +346,7 @@ fn probe_opencode_v2(candidate: &Path, timeout: Duration) -> Option<bool> {
         }
     }
     let (help, needed) = adapters::OpenCode.required_flags();
-    let result = verify_flags_within(&candidate.to_string_lossy(), help, needed, timeout);
+    let result = verify_flags_within(Process::new(candidate), help, needed, timeout);
     if let (Some((mtime, len)), Some(is_v2)) = (stamp, result) {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.len() >= OPENCODE_PROBE_CACHE_CAP && !guard.contains_key(&key) {
@@ -638,18 +659,19 @@ fn access_for(builder: bool, deep: bool, question: bool) -> Access {
     }
 }
 
-/// Whether `program`'s help mentions every required flag (10 s limit, stdin closed); `None` when
-/// the help couldn't be read (the program is missing, or too slow).
-pub fn verify_flags(program: &str, help_args: &[&str], needed: &[&str]) -> Option<bool> {
-    verify_flags_within(program, help_args, needed, Duration::from_secs(10))
+/// Whether the help of the program `proc` starts (as the adapter starts it, so a desktop app runs
+/// headless here too) mentions every required flag (10 s limit, stdin closed); `None` when the
+/// help couldn't be read (the program is missing, or too slow).
+pub fn verify_flags(proc: Process, help_args: &[&str], needed: &[&str]) -> Option<bool> {
+    verify_flags_within(proc, help_args, needed, Duration::from_secs(10))
 }
 
 /// [`verify_flags`] with a caller-chosen timeout.
-fn verify_flags_within(program: &str, help_args: &[&str], needed: &[&str], timeout: Duration) -> Option<bool> {
+fn verify_flags_within(proc: Process, help_args: &[&str], needed: &[&str], timeout: Duration) -> Option<bool> {
     if needed.is_empty() {
         return Some(true);
     }
-    match Process::new(program).args(help_args).timeout(timeout).stdout_cap(256 * 1024).run() {
+    match proc.args(help_args).timeout(timeout).stdout_cap(256 * 1024).run() {
         Ok(out) => {
             let text = format!("{}{}", out.stdout_text(), out.stderr_text());
             if needed.iter().all(|f| text.contains(f)) {
@@ -809,6 +831,9 @@ pub struct StreamParser {
     pub did_work: bool,
     /// The stream (stdout or stderr) said something went wrong.
     pub said_error: bool,
+    /// The stream line that ended the turn ([`Self::saw_result`]), as printed: an empty turn's log
+    /// keeps it, and not the rest of the stream, which may echo the person's message (#2431).
+    pub result_line: Option<String>,
 }
 
 fn short_tool(name: &str) -> String {
@@ -859,6 +884,7 @@ impl StreamParser {
             usage_reported: false,
             did_work: false,
             said_error: false,
+            result_line: None,
         }
     }
 
@@ -1196,7 +1222,9 @@ fn agent_env(builder: bool, effort: Option<crate::model::Effort>) -> Vec<(&'stat
         ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0".into()),
         // A builder waits for every tool result (Ghidra above all) instead of carrying on without it.
         ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", if builder { "0" } else { "120000" }.into()),
-        ("BASH_DEFAULT_TIMEOUT_MS", ms(shell / 2)),
+        // A command that names no timeout stops at 20 minutes; a stuck `find /` or an app left on its
+        // title screen held a builder for hours (#2429). A long build still asks for up to `shell`.
+        ("BASH_DEFAULT_TIMEOUT_MS", ms((shell / 2).min(20 * 60))),
         ("BASH_MAX_TIMEOUT_MS", ms(shell)),
         // After its last turn `claude -p` waits for the background subagents it started, but stops
         // them after 10 quiet minutes by default (#2428); a builder's may work for hours.
@@ -1323,7 +1351,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 // a program updated in place is seen.
                 let mut v = verified.lock().unwrap_or_else(PoisonError::into_inner);
                 if *v != Some(true) {
-                    *v = verify_flags(&program, help, needed);
+                    *v = verify_flags(adapter.process(&program), help, needed);
                 }
                 *v
             }
@@ -1382,6 +1410,12 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         message_file.as_ref().map(|f| f.0.as_path()),
         run_dir.as_ref().map(|d| d.0.as_path()),
     );
+    // A message the command line can't hold is refused here, with a fix, rather than by the
+    // system with "The filename or extension is too long" (#402).
+    if let Err(e) = adapter.check_argv(&program, &args) {
+        let _ = tx.send(AgentEvent::Error { message: e.message, remediation: e.remediation, log: None });
+        return nothing_done(&name);
+    }
     let shown = FailureContext::new(&program, &args, text, remote.as_deref(), spec);
     // A builder turn may take hours and sit silent for long stretches: Ghidra's first look at a big
     // game, an engine build, or the person answering a question. Claude Code's own limits are
@@ -1478,6 +1512,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 }
             }
             if p.saw_result {
+                if p.result_line.is_none() {
+                    p.result_line = Some(l.to_string());
+                }
                 let mut seen = result_seen2.lock().unwrap_or_else(PoisonError::into_inner);
                 if seen.is_none() {
                     *seen = Some(std::time::Instant::now());
@@ -1568,13 +1605,31 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         }
         // It said why already, and there's nothing more in its output to keep.
         Ok(_) if p.session_missing => {}
-        Ok(out) if !out.success && !p.saw_result => {
+        // An agent that said nothing of why gets the exit code and the end of its output as the
+        // error. One that already sent an error (ZCode's "no model yet" with its fix) keeps it: a
+        // run takes the turn's last error, so a later generic one would hide the fix.
+        Ok(out) if !out.success && !p.saw_result && !p.said_error => {
             let _ = tx.send(shown.exit_event(&agent, &out));
         }
         Ok(out) if !out.success => {
             // The agent already said what went wrong; keep the rest for anyone looking into it.
             if let Some(path) = shown.save(&agent, Some(&out), None).0 {
                 let _ = tx.send(AgentEvent::Status { text: format!("The details are in {}", path.display()) });
+            }
+        }
+        // #2431: why an agent answers a turn with nothing isn't known, so the line that ended it
+        // (Claude Code's `result`: subtype, num_turns, result) is kept for the next report.
+        Ok(out) if did_nothing => {
+            let kept = craft_anything_platform::Output {
+                stdout: p.result_line.clone().unwrap_or_default().into_bytes(),
+                stdout_tail: Vec::new(),
+                stdout_truncated: false,
+                ..out
+            };
+            let why = "The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error.";
+            let (path, unsaved) = shown.save(&agent, Some(&kept), Some(why));
+            if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
+                let _ = tx.send(AgentEvent::Status { text });
             }
         }
         Ok(_) => {}
@@ -1997,6 +2052,8 @@ mod tests {
 
         // PATH has 1.x before 2.x: discovery and execution both pick 2.x.
         assert_eq!(find_program_in("opencode", path(&[&v1_dir, &v2_dir])), Some(v2.clone()), "detection skips v1 for v2");
+        let mut lookup = craft_anything_platform::which::Lookup::new(path(&[&v1_dir, &v2_dir]));
+        assert_eq!(find_program_scan("opencode", &mut lookup, OPENCODE_PROBE_BUDGET), Some(v2.clone()), "a scan skips v1 for v2 too");
         assert_eq!(
             program_in_with_desktop(&opencode, &none, path(&[&v1_dir, &v2_dir]), no_desktop).unwrap(),
             v2.display().to_string(),
@@ -2118,7 +2175,8 @@ mod tests {
                 bat_v2.display().to_string(),
                 "saved opencode.cmd expands PATHEXT to find v2 under another extension"
             );
-            let collected = opencode_candidates("opencode.cmd", path(&[&cmd_v1_dir, &exe_v2_dir]), None);
+            let ext_path = path(&[&cmd_v1_dir, &exe_v2_dir]);
+            let collected = opencode_candidates("opencode.cmd", &mut |name| craft_anything_platform::which::which_in(name, ext_path.clone()), None);
             assert_eq!(collected, vec![cmd_v1.clone(), exe_v2.clone()], "saved opencode.cmd collects later opencode.exe");
             let picked = pick_opencode_candidate_with(collected, OPENCODE_PROBE_BUDGET, std::time::Instant::now, |p, _| Some(p == exe_v2));
             assert_eq!(picked, Some(exe_v2), "saved opencode.cmd picks v2 opencode.exe");
@@ -2459,6 +2517,23 @@ mod tests {
         std::fs::write(&cli, b"").unwrap();
         assert_eq!(desktop_cli("opencode", Some(d.path())), Some(cli));
         assert_eq!(desktop_cli("codex", Some(d.path())), None, "only the agents listed");
+    }
+
+    /// #1781: ZCode's program is its desktop app, found only when its headless runtime is there.
+    #[test]
+    fn zcode_is_found_only_with_its_headless_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, exe, needs) = IN_DESKTOP_APP.iter().find(|(id, _, _)| *id == "zcode").copied().unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), None, "not installed");
+        let app = d.path().join(exe);
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, b"").unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), None, "an app without zcode.cjs has no headless mode");
+        let runtime = d.path().join(needs.unwrap());
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"").unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), Some(app));
+        assert_eq!(desktop_cli("zcode", None), None, "not Windows");
     }
 
     const UNFINISHED_CHILD_ENV: &str = "CRAFT_ANYTHING_TEST_UNFINISHED_CHILD";
@@ -3023,7 +3098,7 @@ mod tests {
     #[test]
     fn a_clean_room_acp_chat_refuses_the_agents_own_actions() {
         let approve = acp::clean_room_chat_approver();
-        for tool in ["Read", "Write", "Bash", "WebFetch"] {
+        for tool in ["Read", "Write", "Bash", "Cmd", "Shell", "WebFetch"] {
             assert!(!approve(tool, &serde_json::json!({"file_path": "/original/secret.txt"})), "{tool}");
         }
         assert!(approve("TodoWrite", &serde_json::Value::Null));
@@ -4176,7 +4251,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         reg.register(Arc::new(EchoAgent));
         assert_eq!(
             format!("{reg:?}"),
-            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "echo-agent"]"#
+            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
         );
     }
 
@@ -4383,5 +4458,30 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         }
         assert!(all.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("Clean room"))), "{all:?}");
         assert!(!dir.path().join("runs").exists(), "Aider must not start in a Clean room run");
+    }
+
+    /// The scan for several programs answers as one lookup does: the Claude desktop app is passed
+    /// over, and with only the app on the path there is no Claude Code. Other names asked on the same
+    /// `Lookup` don't disturb it.
+    #[test]
+    fn a_scan_passes_over_the_claude_desktop_app_as_a_single_lookup_does() {
+        use craft_anything_platform::which::Lookup;
+        let d = tempfile::tempdir().unwrap();
+        let file = if cfg!(windows) { "claude.exe" } else { "claude" };
+        let (app, cli) = (d.path().join("AnthropicClaude").join(file), d.path().join("bin").join(file));
+        for p in [&app, &cli] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let (app_dir, cli_dir) = (app.parent().unwrap(), cli.parent().unwrap());
+        for dirs in [vec![app_dir, cli_dir], vec![cli_dir, app_dir], vec![app_dir]] {
+            let path = std::env::join_paths(&dirs).ok();
+            let mut lookup = Lookup::new(path.clone());
+            assert_eq!(find_program_scan("claude", &mut lookup, OPENCODE_PROBE_BUDGET), find_program_in("claude", path), "{dirs:?}");
+        }
+        let mut lookup = Lookup::new(std::env::join_paths([app_dir, cli_dir]).ok());
+        assert_eq!(find_program_scan("claude", &mut lookup, OPENCODE_PROBE_BUDGET), Some(cli));
     }
 }

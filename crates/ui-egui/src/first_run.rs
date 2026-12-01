@@ -170,7 +170,7 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
             None => {
                 icons::show(ui, "triangle-alert", theme::icon::MD, t.warning);
                 ui.label(
-                    RichText::new(tr("Nothing can build yet: install Claude Code (and sign in to it once), or add an AI with an API key below."))
+                    RichText::new(tr("Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below."))
                         .color(t.text_dim),
                 );
             }
@@ -183,13 +183,14 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
         app.detected.clone().unwrap_or_default().into_iter().filter(|d| d.suggestion.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty())).collect();
     let tab = ui
         .horizontal_wrapped(|ui| {
-            let tab = crate::detect_tabs::buttons(ui, &mut app.state.detect_tab, &detected);
+            let tab = crate::detect_tabs::buttons(ui, &mut app.state.detect_tab, &detected, &app.detect_left_out);
             if widgets::secondary(ui, Some("refresh-cw"), "Look again").clicked() {
                 app.detect_backends();
             }
             tab
         })
         .inner;
+    crate::detect_tabs::blurb(ui, tab);
     if app.detecting {
         ui.horizontal_wrapped(|ui| {
             ui.add(crate::widgets::Spinner::new().color(t.accent));
@@ -198,6 +199,9 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
     }
     ui.add_space(theme::space::SM);
     if tab != crate::detect_tabs::DetectTab::Custom {
+        if !app.detecting {
+            crate::detect_tabs::left_out_line(ui, &app.detect_left_out, tab);
+        }
         let mut shown = 0;
         for d in detected.iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
             brain_card(app, ui, d);
@@ -215,7 +219,8 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(tr("We didn't find an AI on this computer yet")).font(theme::medium(theme::BODY)));
                         ui.label(
-                            RichText::new(tr("Any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key.")).color(t.text_dim),
+                            RichText::new(tr("Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key."))
+                                .color(t.text_dim),
                         );
                     });
                 });

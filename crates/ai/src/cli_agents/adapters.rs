@@ -15,6 +15,7 @@ mod hermes;
 mod kimi_code;
 mod maki;
 mod opencode;
+mod zcode;
 pub use aider::Aider;
 pub use antigravity::Antigravity;
 pub use copilot::Copilot;
@@ -25,6 +26,7 @@ pub use hermes::Hermes;
 pub use kimi_code::KimiCode;
 pub use maki::Maki;
 pub use opencode::OpenCode;
+pub use zcode::ZCode;
 
 /// What a run's arguments are built from.
 pub struct ArgsCx<'a> {
@@ -223,9 +225,19 @@ pub trait AgentAdapter: Send + Sync {
     fn stdin_text(&self, _preamble: &str, prompt: &str) -> String {
         prompt.to_string()
     }
-    /// The process for a local run of `program` (an adapter may clean its environment).
+    /// The process for a local run of `program` (an adapter may clean its environment). Its help
+    /// probe and connection test start the program this way too.
     fn process(&self, program: &str) -> Process {
         Process::new(program)
+    }
+    /// The arguments a connection test runs the program with, printing its first line.
+    fn version_args(&self) -> &'static [&'static str] {
+        &["--version"]
+    }
+    /// Refuse a run whose arguments (after `program`) the command line can't hold, for an agent
+    /// that only takes its message in argv, before anything starts (#402).
+    fn check_argv(&self, _program: &str, _args: &[String]) -> Result<(), ToolError> {
+        Ok(())
     }
     /// Whether it still names an account it was signed in to, so a sign-in that doesn't work any
     /// more has expired (or was signed out) rather than never happened.
@@ -236,6 +248,12 @@ pub trait AgentAdapter: Send + Sync {
     /// tell; leave version-only results unchanged and let the run report any sign-in problem.
     fn signed_in(&self, _program: &str) -> Option<bool> {
         None
+    }
+    /// What its sign-in check says: signed in or not, and, for an agent whose status says so,
+    /// whether it uses a plan or a key and which account (#170). The default knows only
+    /// [`signed_in`](AgentAdapter::signed_in).
+    fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
+        self.signed_in(program).map(crate::billing::SignIn::bare)
     }
     /// The plain-words fix when sign-in preflight or ACP startup fails. Login stays in the CLI.
     fn sign_in_fix(&self) -> Option<String> {
@@ -342,6 +360,7 @@ impl AgentAdapters {
                 Arc::new(DeepSeekHarness),
                 Arc::new(Devin),
                 Arc::new(KimiCode),
+                Arc::new(ZCode::new()),
             ],
         }
     }
@@ -709,6 +728,12 @@ impl AgentAdapter for ClaudeCode {
     }
 
     fn signed_in(&self, program: &str) -> Option<bool> {
+        self.sign_in(program).map(|s| s.signed_in)
+    }
+
+    /// `claude auth status --json`, read for sign-in, plan or key, and account (see
+    /// [`crate::billing::claude_sign_in`]).
+    fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
         let out = match self.process(program).args(["auth", "status", "--json"]).timeout(Duration::from_secs(15)).stdout_cap(64 * 1024).run() {
             Ok(out) => out,
             Err(e) => {
@@ -731,11 +756,12 @@ impl AgentAdapter for ClaudeCode {
                 return None;
             }
         };
-        let signed = v.get("loggedIn").and_then(Value::as_bool);
+        let status = crate::billing::claude_sign_in(&v);
+        let signed = status.as_ref().map(|s| s.signed_in);
         if signed != Some(true) {
             log::debug!("claude auth status --json: exit {:?}, {} bytes on stdout, loggedIn: {signed:?}", out.code, text.len());
         }
-        signed
+        status
     }
 
     /// The account its `.claude.json` names (`oauthAccount`), kept there while the sign-in itself
@@ -953,12 +979,20 @@ impl AgentAdapter for Codex {
 
     /// Ask the selected CLI, not its auth file or keychain; discard raw status output.
     fn signed_in(&self, program: &str) -> Option<bool> {
+        self.sign_in(program).map(|s| s.signed_in)
+    }
+
+    /// `codex login status` names a ChatGPT sign-in or an API key, never an account.
+    fn sign_in(&self, program: &str) -> Option<crate::billing::SignIn> {
         // `login status` knows only an OpenAI sign-in; another provider uses its own key (#2490).
         if codex_has_another_provider() {
             return None;
         }
         let out = Process::new(program).args(["login", "status"]).timeout(Duration::from_secs(10)).stdout_cap(16 * 1024).run().ok()?;
-        codex_login_status(out.success, &out.stdout_text(), &out.stderr_text())
+        let (stdout, stderr) = (out.stdout_text(), out.stderr_text());
+        let signed_in = codex_login_status(out.success, &stdout, &stderr)?;
+        let billing = signed_in.then(|| crate::billing::codex_billing(&format!("{stdout}\n{stderr}"))).flatten();
+        Some(crate::billing::SignIn { signed_in, billing, account: None })
     }
 
     fn sign_in_fix(&self) -> Option<String> {
