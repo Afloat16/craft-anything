@@ -19,14 +19,15 @@ pub const FEED_FILE: &str = "feed.json";
 /// may be an older project's app file and must never become one of our records.
 pub const FEED_LOCK: &str = "inbox/feed.lock";
 
-/// The format written today (6 binds saved replies to delivery receipts; 5 marks open plan steps
-/// stopped at a run's end; 4 saves a dismissed plan; 3 saved pictures); unversioned files are a bare
-/// list. An older Craft Anything won't rewrite a file it can't read (`save` refuses a newer version).
-pub const FEED_VERSION: u32 = 6;
+/// The format written today (7 binds note rows to retained delivery identities; 6 binds saved
+/// replies to delivery receipts; 5 stops open plan steps; 4 saves a dismissed plan; 3 saved pictures).
+/// Unversioned files are a bare list. Older writers refuse a newer version instead of stripping
+/// the identities that prevent a delivered note from appearing again.
+pub const FEED_VERSION: u32 = 7;
 
 /// What the person sent: as the feed shows it, and the pictures attached to it (their copies in
 /// the project's `attachments/`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum UserItem {
     /// No pictures: saved as a plain string, as every earlier feed was.
@@ -34,17 +35,36 @@ pub enum UserItem {
     WithPictures {
         text: String,
         pictures: Vec<PathBuf>,
+        /// Present only on a delivered note. An empty picture list is valid for this object form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<String>,
     },
+}
+
+/// Display comparisons concern the person's words and pictures. Delivery identity is checked
+/// separately through UserItem::delivery_id, never inferred from equal visible content.
+impl PartialEq for UserItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text() && self.pictures() == other.pictures()
+    }
 }
 
 impl UserItem {
     pub fn new(text: String, pictures: Vec<PathBuf>) -> Self {
-        if pictures.is_empty() { UserItem::Text(text) } else { UserItem::WithPictures { text, pictures } }
+        if pictures.is_empty() { UserItem::Text(text) } else { UserItem::WithPictures { text, pictures, delivery: None } }
     }
 
     pub fn text(&self) -> &str {
         match self {
             UserItem::Text(text) | UserItem::WithPictures { text, .. } => text,
+        }
+    }
+
+    /// A stable note identity, independent of its visible words and picture paths.
+    pub fn delivery_id(&self) -> Option<&str> {
+        match self {
+            UserItem::Text(_) => None,
+            UserItem::WithPictures { delivery, .. } => delivery.as_deref(),
         }
     }
 
@@ -180,11 +200,24 @@ pub fn submitted(feed: &mut [FeedItem], id: &str, shown: &str, submission: &str)
     }
 }
 
-/// The saved file: `{version, items}`. Earlier files were the bare list.
+/// A receipt remains after its visible row is cleared, so recovery cannot bring that row back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct NoteDelivery {
+    id: String,
+    user: UserItem,
+    /// This note was included in an initial request's row rather than having its own row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered_by: Option<String>,
+}
+
+/// The saved file keeps note receipts and their identified rows in the same atomic replacement.
+/// Earlier files had only version and items, or were the bare list.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     version: u32,
     items: Vec<FeedItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    note_deliveries: Vec<NoteDelivery>,
 }
 
 /// A writer retains the result of its original read, so a fallback cannot overwrite a file
@@ -192,6 +225,7 @@ struct Saved {
 #[derive(Debug, Clone)]
 pub struct LoadedFeed {
     items: Vec<FeedItem>,
+    note_deliveries: Vec<NoteDelivery>,
     not_loaded: Option<ToolError>,
     damaged: Option<Vec<u8>>,
     identity: Option<crate::workspace::ProjectIdentity>,
@@ -200,6 +234,63 @@ pub struct LoadedFeed {
 impl LoadedFeed {
     pub fn identity(&self) -> Result<&crate::workspace::ProjectIdentity, ToolError> {
         self.identity.as_ref().ok_or_else(crate::workspace::lifecycle::changed)
+    }
+
+    /// Check this snapshot's display identity, including covered notes and cleared rows.
+    /// A matching receipt does not establish adapter acceptance or change the saved note state.
+    pub fn has_note(&self, id: &str, user: &UserItem) -> Result<bool, ToolError> {
+        if let Some(error) = &self.not_loaded {
+            return Err(error.clone());
+        }
+        validate_note_deliveries(&self.items, &self.note_deliveries)?;
+        if id.is_empty() || user.delivery_id().is_some_and(|delivery| delivery != id) {
+            return Err(note_delivery_error());
+        }
+        match self.note_deliveries.iter().find(|saved| saved.id == id) {
+            Some(saved) if &saved.user == user => Ok(true),
+            Some(_) => Err(note_delivery_error()),
+            None => Ok(false),
+        }
+    }
+
+    /// Record one note's display identity. Equal words with different ids are separate requests;
+    /// retrying the same id is harmless, including after its row was cleared. Callers must still
+    /// save and check the result. This receipt does not prove that the adapter accepted a prompt.
+    pub fn record_note(&mut self, id: &str, user: UserItem) -> Result<bool, ToolError> {
+        if self.has_note(id, &user)? {
+            return Ok(false);
+        }
+        let user = UserItem::new(user.text().to_owned(), user.pictures().to_vec());
+        self.items.push(FeedItem::User(UserItem::WithPictures {
+            text: user.text().to_owned(),
+            pictures: user.pictures().to_vec(),
+            delivery: Some(id.to_owned()),
+        }));
+        self.note_deliveries.push(NoteDelivery { id: id.to_owned(), user, covered_by: None });
+        Ok(true)
+    }
+
+    /// Record that a note is displayed within an already recorded initial request. The row
+    /// and covering receipts can be saved together before submission; they do not establish
+    /// adapter acceptance. No extra row is appended, and a retry keeps its first saved association.
+    pub fn cover_note(&mut self, id: &str, user: UserItem, request: &str) -> Result<bool, ToolError> {
+        if let Some(error) = &self.not_loaded {
+            return Err(error.clone());
+        }
+        validate_note_deliveries(&self.items, &self.note_deliveries)?;
+        if id.is_empty()
+            || id == request
+            || user.delivery_id().is_some_and(|delivery| delivery != id)
+            || !self.note_deliveries.iter().any(|saved| saved.id == request && saved.covered_by.is_none())
+        {
+            return Err(note_delivery_error());
+        }
+        let user = UserItem::new(user.text().to_owned(), user.pictures().to_vec());
+        if let Some(saved) = self.note_deliveries.iter().find(|saved| saved.id == id) {
+            return if saved.user == user { Ok(false) } else { Err(note_delivery_error()) };
+        }
+        self.note_deliveries.push(NoteDelivery { id: id.to_owned(), user, covered_by: Some(request.to_owned()) });
+        Ok(true)
     }
 }
 
@@ -240,17 +331,125 @@ fn read_previous(path: &Path) -> Result<Option<Vec<u8>>, ToolError> {
 
 /// Parse the bytes once. Inspect the version before converting the already parsed value into
 /// items, including when a future version's items are no longer readable by this build.
-fn decode(bytes: &[u8]) -> Result<Option<Vec<FeedItem>>, ToolError> {
+fn decode(bytes: &[u8]) -> Result<Option<Saved>, ToolError> {
     let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else { return Ok(None) };
     if value.is_array() {
-        return Ok(serde_json::from_value(value).ok());
+        let Ok(items) = serde_json::from_value::<Vec<FeedItem>>(value) else { return Ok(None) };
+        validate_note_deliveries(&items, &[])?;
+        return Ok(Some(Saved { version: 0, items, note_deliveries: Vec::new() }));
     }
     let Some(version) = value.get("version").and_then(Value::as_u64) else { return Ok(None) };
     if version > u64::from(FEED_VERSION) {
         return Err(ToolError::unsupported("This project's conversation was saved by a newer Craft Anything, so it isn't changed.")
             .with_remediation("Update Craft Anything and reopen the project to keep its conversation up to date."));
     }
-    Ok(serde_json::from_value(value["items"].take()).ok())
+    let Ok(items) = serde_json::from_value::<Vec<FeedItem>>(value["items"].take()) else { return Ok(None) };
+    let note_deliveries = match value.get("note_deliveries") {
+        Some(value) => serde_json::from_value::<Vec<NoteDelivery>>(value.clone()).map_err(|_| note_delivery_error())?,
+        None => Vec::new(),
+    };
+    validate_note_deliveries(&items, &note_deliveries)?;
+    Ok(Some(Saved { version: version as u32, items, note_deliveries }))
+}
+
+fn note_delivery_error() -> ToolError {
+    ToolError::new(ErrorCode::FileChanged, "The conversation's note delivery identity conflicts with its saved words, rows or covering request.")
+        .with_remediation("Reopen the project and keep the original conversation before repairing the conflicting delivery record.")
+}
+
+fn note_row_id(item: &FeedItem) -> Option<&str> {
+    match item {
+        FeedItem::User(user) => user.delivery_id(),
+        _ => None,
+    }
+}
+
+/// An absent row is a deliberate tombstone; a row with no matching receipt is never proof of
+/// delivery. Reusing an id for different words or attaching it to two rows is refused.
+fn validate_note_deliveries(items: &[FeedItem], deliveries: &[NoteDelivery]) -> Result<(), ToolError> {
+    let mut known = std::collections::HashMap::new();
+    for delivery in deliveries {
+        if delivery.id.is_empty() || delivery.user.delivery_id().is_some() || known.insert(delivery.id.as_str(), delivery).is_some() {
+            return Err(note_delivery_error());
+        }
+    }
+    for delivery in deliveries {
+        if let Some(request) = &delivery.covered_by
+            && (request == &delivery.id || known.get(request.as_str()).is_none_or(|saved| saved.covered_by.is_some()))
+        {
+            return Err(note_delivery_error());
+        }
+    }
+    let mut rows = HashSet::new();
+    for item in items {
+        let FeedItem::User(user) = item else { continue };
+        let Some(id) = user.delivery_id() else { continue };
+        if !rows.insert(id) || known.get(id).is_none_or(|saved| saved.covered_by.is_some() || &saved.user != user) {
+            return Err(note_delivery_error());
+        }
+    }
+    Ok(())
+}
+
+/// Merge under the feed lock. Either writer may have cleared rows it already knew, so their
+/// receipts survive without reviving those rows. New rows follow persisted delivery order,
+/// followed by this writer's new notes; ordinary equal-content User rows are never deduplicated.
+fn merge_note_deliveries(
+    items: &mut Vec<FeedItem>,
+    deliveries: &mut Vec<NoteDelivery>,
+    saved_items: &[FeedItem],
+    saved_deliveries: &[NoteDelivery],
+) -> Result<(), ToolError> {
+    validate_note_deliveries(items, deliveries)?;
+    validate_note_deliveries(saved_items, saved_deliveries)?;
+    let saved_ids: HashSet<_> = saved_deliveries.iter().map(|delivery| delivery.id.clone()).collect();
+    let local_payloads: std::collections::HashMap<_, _> = deliveries.iter().map(|delivery| (delivery.id.as_str(), &delivery.user)).collect();
+    for saved in saved_deliveries {
+        if local_payloads.get(saved.id.as_str()).is_some_and(|local| *local != &saved.user) {
+            return Err(note_delivery_error());
+        }
+    }
+    let local_rows: HashSet<_> = items.iter().filter_map(note_row_id).map(str::to_owned).collect();
+    let saved_rows: HashSet<_> = saved_items.iter().filter_map(note_row_id).map(str::to_owned).collect();
+    // A local covered note is not a request to clear an independently persisted standalone
+    // row. Conversely, an already saved covering association suppresses a stale standalone
+    // retry just as a saved clear does. The first persisted association wins.
+    let cleared: HashSet<_> = deliveries
+        .iter()
+        .filter(|delivery| delivery.covered_by.is_none() && !local_rows.contains(&delivery.id))
+        .chain(saved_deliveries.iter().filter(|delivery| delivery.covered_by.is_some() || !saved_rows.contains(&delivery.id)))
+        .map(|delivery| delivery.id.clone())
+        .collect();
+    let ordered = saved_items
+        .iter()
+        .filter(|item| note_row_id(item).is_some_and(|id| !cleared.contains(id)))
+        .chain(items.iter().filter(|item| note_row_id(item).is_some_and(|id| !saved_ids.contains(id) && !cleared.contains(id))))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut ordered = ordered.into_iter();
+    let mut merged = Vec::with_capacity(items.len());
+    let mut last_note = None;
+    for item in std::mem::take(items) {
+        if let Some(id) = note_row_id(&item) {
+            if !cleared.contains(id)
+                && let Some(note) = ordered.next()
+            {
+                merged.push(note);
+                last_note = Some(merged.len());
+            }
+        } else {
+            merged.push(item);
+        }
+    }
+    // Keep this writer's non-note events in order. Additional notes go at its last note slot,
+    // or at the end when it had not seen any delivered notes yet.
+    let after = last_note.unwrap_or(merged.len());
+    merged.splice(after..after, ordered);
+    *items = merged;
+    let mut receipts = saved_deliveries.to_vec();
+    receipts.extend(deliveries.iter().filter(|delivery| !saved_ids.contains(&delivery.id)).cloned());
+    *deliveries = receipts;
+    validate_note_deliveries(items, deliveries)
 }
 
 /// The feed for a project: what was saved, else rebuilt from its manifest. Questions still
@@ -370,6 +569,7 @@ fn blocked_read(ws: &Workspace, error: ToolError) -> LoadedFeed {
             FeedItem::User(UserItem::new(ws.manifest.request.clone(), Vec::new())),
             FeedItem::Error { message: error.message.clone(), remediation: error.remediation.clone(), log: None },
         ],
+        note_deliveries: Vec::new(),
         not_loaded: Some(error),
         damaged: None,
         identity: ws.identity().ok().cloned(),
@@ -387,9 +587,9 @@ pub fn load_for_write_reserved(ws: &Workspace, guard: &crate::workspace::Project
 fn read_feed(ws: &Workspace) -> LoadedFeed {
     let identity = ws.identity().ok().cloned();
     let loaded = read_previous(&ws.root.join(FEED_FILE)).and_then(|previous| match previous {
-        None => Ok((history(ws), None)),
+        None => Ok((history(ws), Vec::new(), None)),
         Some(bytes) => match decode(&bytes)? {
-            Some(items) => Ok((items, None)),
+            Some(saved) => Ok((saved.items, saved.note_deliveries, None)),
             None => {
                 let mut items = history(ws);
                 items.insert(
@@ -400,11 +600,11 @@ fn read_feed(ws: &Workspace) -> LoadedFeed {
                         log: None,
                     },
                 );
-                Ok((items, Some(bytes)))
+                Ok((items, Vec::new(), Some(bytes)))
             }
         },
     });
-    let (mut feed, damaged) = match loaded {
+    let (mut feed, note_deliveries, damaged) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
             let mut items = history(ws);
@@ -421,7 +621,7 @@ fn read_feed(ws: &Workspace) -> LoadedFeed {
                     log: None,
                 },
             );
-            return LoadedFeed { items, not_loaded: Some(error), damaged: None, identity };
+            return LoadedFeed { items, note_deliveries: Vec::new(), not_loaded: Some(error), damaged: None, identity };
         }
     };
     // Nothing is streaming any more after a restart.
@@ -436,7 +636,7 @@ fn read_feed(ws: &Workspace) -> LoadedFeed {
         answer: None,
         submission: None,
     }));
-    LoadedFeed { items: feed, not_loaded: None, damaged, identity }
+    LoadedFeed { items: feed, note_deliveries, not_loaded: None, damaged, identity }
 }
 
 /// A feed rebuilt from what a project saved: the request, the checks, the agent's last words,
@@ -493,10 +693,13 @@ fn save_reserved_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64, 
             .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
     }
     let mut items = feed.items.clone();
+    let mut note_deliveries = feed.note_deliveries.clone();
+    validate_note_deliveries(&items, &note_deliveries)?;
     let damaged = match previous {
         Some(bytes) => match decode(&bytes)? {
             Some(saved) => {
-                merge_submissions(root, &mut items, saved)?;
+                merge_note_deliveries(&mut items, &mut note_deliveries, &saved.items, &saved.note_deliveries)?;
+                merge_submissions(root, &mut items, saved.items)?;
                 None
             }
             None => Some(bytes),
@@ -513,7 +716,7 @@ fn save_reserved_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64, 
             items.insert(0, notice);
         }
     }
-    let saved = Saved { version: FEED_VERSION, items };
+    let saved = Saved { version: FEED_VERSION, items, note_deliveries };
     let json = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     if json.len() as u64 > max_bytes {
         return Err(ToolError::new(ErrorCode::OverLimit, "The conversation is too large to save safely. Its saved file is unchanged."));
@@ -522,10 +725,13 @@ fn save_reserved_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64, 
         keep_damaged(root, backup, bytes)?;
     }
     crate::project::write_atomic(&path, &json)?;
-    feed.items = saved.items;
-    feed.damaged = None;
     #[cfg(unix)]
     std::fs::File::open(root).and_then(|file| file.sync_all()).map_err(|error| ToolError::io(root.display(), error))?;
+    // A failed directory sync leaves the caller's receipt snapshot unchanged. It must retry
+    // persistence rather than treating an in-memory id as a successful durable write.
+    feed.items = saved.items;
+    feed.note_deliveries = saved.note_deliveries;
+    feed.damaged = None;
     Ok(())
 }
 
@@ -681,8 +887,214 @@ mod tests {
     fn save(root: &Path, items: &[FeedItem]) -> Result<(), ToolError> {
         super::save(
             root,
-            &mut LoadedFeed { items: items.to_vec(), not_loaded: None, damaged: None, identity: Some(Workspace::open(root)?.identity()?.clone()) },
+            &mut LoadedFeed {
+                items: items.to_vec(),
+                note_deliveries: Vec::new(),
+                not_loaded: None,
+                damaged: None,
+                identity: Some(Workspace::open(root)?.identity()?.clone()),
+            },
         )
+    }
+
+
+    fn note_ids(items: &[FeedItem]) -> Vec<&str> {
+        items.iter().filter_map(note_row_id).collect()
+    }
+
+    #[test]
+    fn note_deliveries_bind_equal_words_to_distinct_rows_and_retry_once() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "History", TargetRef::None).unwrap();
+        let words = UserItem::new("The same words".into(), Vec::new());
+        let mut feed = load_for_write(&ws);
+        feed.push(FeedItem::User(words.clone()));
+        assert!(!feed.has_note("z-first", &words).unwrap(), "same words alone are not a note receipt");
+        assert!(feed.has_note("", &words).is_err());
+        assert!(feed.record_note("z-first", words.clone()).unwrap());
+        assert!(feed.record_note("a-second", words.clone()).unwrap());
+        super::save(&ws.root, &mut feed).unwrap();
+
+        let mut restored = load_for_write(&ws);
+        assert_eq!(note_ids(&restored), ["z-first", "a-second"], "delivery order is not id sort order");
+        assert_eq!(restored.iter().filter(|item| matches!(item, FeedItem::User(user) if user == &words)).count(), 3);
+        assert!(restored.has_note("z-first", &words).unwrap());
+        assert!(restored.has_note("z-first", &UserItem::new("Changed".into(), Vec::new())).is_err());
+        assert!(!restored.record_note("z-first", words.clone()).unwrap());
+        assert_eq!(restored.record_note("z-first", UserItem::new("Changed".into(), Vec::new())).unwrap_err().code, ErrorCode::FileChanged);
+        assert!(restored.record_note("z-first", UserItem::new(words.text().into(), vec![PathBuf::from("picture.png")])).is_err());
+        super::save(&ws.root, &mut restored).unwrap();
+        assert_eq!(note_ids(&load(&ws)), ["z-first", "a-second"]);
+
+        let raw: Value = serde_json::from_slice(&std::fs::read(ws.root.join(FEED_FILE)).unwrap()).unwrap();
+        assert_eq!(raw["version"], 7);
+        assert_eq!(raw["note_deliveries"][0]["id"], "z-first");
+        let row = raw["items"].as_array().unwrap().iter().find(|row| row["User"]["delivery"] == "z-first").unwrap();
+        let decoded: UserItem = serde_json::from_value(row["User"].clone()).unwrap();
+        assert_eq!(decoded.delivery_id(), Some("z-first"), "untagged decoding must not strip the identity");
+        assert_eq!(decoded, words, "display equality ignores delivery bookkeeping");
+        assert!(decoded.pictures().is_empty(), "a delivered text note needs no pictures");
+    }
+
+    #[test]
+    fn stale_note_writers_merge_identified_rows_in_persisted_order() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "History", TargetRef::None).unwrap();
+        let words = UserItem::new("Same request".into(), vec![PathBuf::from("attachments/request.png")]);
+        let mut seed = load_for_write(&ws);
+        seed.push(FeedItem::User(words.clone()));
+        super::save(&ws.root, &mut seed).unwrap();
+        let mut earlier = load_for_write(&ws);
+        let mut later = load_for_write(&ws);
+        let mut unaware = load_for_write(&ws);
+        // Both writers start from the same snapshot; preparation order differs from commit order.
+        later.record_note("a-later", words.clone()).unwrap();
+        earlier.record_note("z-earlier", words.clone()).unwrap();
+        super::save(&ws.root, &mut earlier).unwrap();
+        super::save(&ws.root, &mut later).unwrap();
+        assert_eq!(note_ids(&later), ["z-earlier", "a-later"]);
+        assert_eq!(later.iter().filter(|item| matches!(item, FeedItem::User(user) if user == &words)).count(), 3,
+            "an unrelated identical User row and both note identities survive");
+
+        let event = FeedItem::Agent { text: "An older writer's later update".into(), streaming: false };
+        unaware.push(event.clone());
+        super::save(&ws.root, &mut unaware).unwrap();
+        earlier.push(FeedItem::Step { step: Step::Build, text: "Still working".into() });
+        super::save(&ws.root, &mut earlier).unwrap();
+        assert_eq!(note_ids(&load(&ws)), ["z-earlier", "a-later"]);
+        assert_eq!(note_ids(&earlier), ["z-earlier", "a-later"]);
+        assert!(unaware.contains(&event));
+        assert_eq!(earlier.iter().filter(|item| matches!(item, FeedItem::User(user) if user == &words)).count(), 3);
+    }
+
+    #[test]
+    fn cleared_note_rows_keep_tombstones_against_stale_writers_and_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "History", TargetRef::None).unwrap();
+        let words = UserItem::new("Keep the decision".into(), Vec::new());
+        let mut unaware = load_for_write(&ws);
+        let mut writer = load_for_write(&ws);
+        writer.record_note("old-note", words.clone()).unwrap();
+        super::save(&ws.root, &mut writer).unwrap();
+        let mut stale_row = load_for_write(&ws);
+        let mut cleared = load_for_write(&ws);
+        cleared.clear();
+        super::save(&ws.root, &mut cleared).unwrap();
+        assert!(load(&ws).is_empty());
+
+        for stale in [&mut stale_row, &mut unaware] {
+            stale.push(FeedItem::Agent { text: "A later non-note update".into(), streaming: false });
+            super::save(&ws.root, stale).unwrap();
+            assert!(note_ids(&load(&ws)).is_empty(), "neither a known row nor an unseen tombstone can revive a cleared delivery");
+        }
+        let mut recovered = load_for_write(&ws);
+        assert!(recovered.has_note("old-note", &words).unwrap(), "a cleared row retains its display identity");
+        assert!(!recovered.record_note("old-note", words.clone()).unwrap(), "recovery recognizes the cleared delivery");
+        assert!(recovered.record_note("new-note", words.clone()).unwrap(), "equal new words remain a new request");
+        super::save(&ws.root, &mut recovered).unwrap();
+        assert_eq!(note_ids(&load(&ws)), ["new-note"]);
+        assert_eq!(load(&ws).iter().filter(|item| matches!(item, FeedItem::User(user) if user == &words)).count(), 1);
+        assert_eq!(recovered.note_deliveries.iter().map(|delivery| delivery.id.as_str()).collect::<Vec<_>>(), ["old-note", "new-note"]);
+    }
+
+    #[test]
+    fn conflicting_or_failed_note_saves_do_not_publish_a_receipt() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "History", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        let mut conflict = load_for_write(&ws);
+        let mut first = load_for_write(&ws);
+        first.record_note("one-id", UserItem::new("First words".into(), Vec::new())).unwrap();
+        super::save(&ws.root, &mut first).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        conflict.record_note("one-id", UserItem::new("Different words".into(), Vec::new())).unwrap();
+        assert_eq!(super::save(&ws.root, &mut conflict).unwrap_err().code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let user = UserItem::new("Not saved yet".into(), Vec::new());
+        let mut blocked = load_for_write(&ws);
+        blocked.record_note("unpublished", user.clone()).unwrap();
+        assert_eq!(save_with_limit(&ws.root, &mut blocked, 1).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut retry = load_for_write(&ws);
+        assert!(retry.record_note("unpublished", user.clone()).unwrap(), "a failed save is not a receipt");
+        super::save(&ws.root, &mut retry).unwrap();
+        assert!(!load_for_write(&ws).record_note("unpublished", user).unwrap());
+
+        let future = br#"{"version":999,"items":{"future":"shape"}}"#;
+        std::fs::write(&path, future).unwrap();
+        assert_eq!(super::save(&ws.root, &mut first).unwrap_err().code, ErrorCode::NotSupported);
+        assert_eq!(std::fs::read(&path).unwrap(), future, "a stale note writer never strips future metadata");
+    }
+
+
+    #[test]
+    fn covered_notes_keep_their_request_relation_without_reviving_cleared_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "History", TargetRef::None).unwrap();
+        let note = UserItem::new("First part".into(), Vec::new());
+        let mut initial = load_for_write(&ws);
+        initial.record_note("request", UserItem::new("First part and second part".into(), Vec::new())).unwrap();
+        super::save(&ws.root, &mut initial).unwrap();
+        let mut before_coverage = load_for_write(&ws);
+
+        assert!(initial.cover_note("note", note.clone(), "request").unwrap());
+        assert!(!initial.cover_note("note", note.clone(), "request").unwrap());
+        assert!(initial.cover_note("missing-parent", note.clone(), "unknown-request").is_err());
+        assert!(initial.cover_note("request", note.clone(), "request").is_err());
+        super::save(&ws.root, &mut initial).unwrap();
+        let mut restored = load_for_write(&ws);
+        assert_eq!(note_ids(&restored), ["request"], "covering a note never adds a second User row");
+        assert!(restored.has_note("note", &note).unwrap(), "coverage is a display identity without a separate row");
+        assert!(!restored.record_note("note", note.clone()).unwrap(), "a returned note retains its initial request's display identity");
+        assert_eq!(restored.note_deliveries.iter().find(|saved| saved.id == "note").unwrap().covered_by.as_deref(), Some("request"));
+        restored.record_note("another-request", UserItem::new("A later request".into(), Vec::new())).unwrap();
+        assert!(!restored.cover_note("note", note.clone(), "another-request").unwrap());
+        assert_eq!(restored.note_deliveries.iter().find(|saved| saved.id == "note").unwrap().covered_by.as_deref(), Some("request"),
+            "an idempotent retry keeps its original association");
+        assert!(restored.cover_note("note", UserItem::new("Changed words".into(), Vec::new()), "request").is_err());
+        super::save(&ws.root, &mut restored).unwrap();
+
+        restored.clear();
+        super::save(&ws.root, &mut restored).unwrap();
+        assert!(before_coverage.record_note("note", note.clone()).unwrap(), "this writer has not seen the covering receipt");
+        super::save(&ws.root, &mut before_coverage).unwrap();
+        assert!(note_ids(&load(&ws)).is_empty(), "neither the cleared request nor a stale standalone note is resurrected");
+        assert!(!load_for_write(&ws).record_note("note", note.clone()).unwrap());
+
+        // The reverse race keeps an existing standalone row instead of treating a new
+        // covering association's missing row as an explicit clear.
+        let mut cover_first = load_for_write(&ws);
+        let mut standalone = load_for_write(&ws);
+        standalone.record_note("standalone", note.clone()).unwrap();
+        super::save(&ws.root, &mut standalone).unwrap();
+        cover_first.cover_note("standalone", note.clone(), "request").unwrap();
+        super::save(&ws.root, &mut cover_first).unwrap();
+        assert_eq!(note_ids(&load(&ws)), ["standalone"]);
+        assert!(cover_first.note_deliveries.iter().find(|saved| saved.id == "standalone").unwrap().covered_by.is_none());
+    }
+
+    #[test]
+    fn older_user_formats_still_read_without_inventing_delivery_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "History", TargetRef::None).unwrap();
+        let path = ws.root.join(FEED_FILE);
+        for original in [
+            r#"[{"User":"Plain"},{"User":{"text":"Picture","pictures":["attachments/a.png"]}}]"#,
+            r#"{"version":6,"items":[{"User":"Plain"},{"User":{"text":"Picture","pictures":["attachments/a.png"]}}]}"#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let mut feed = load_for_write(&ws);
+            assert_eq!(feed.len(), 2);
+            assert!(feed.note_deliveries.is_empty());
+            assert!(note_ids(&feed).is_empty());
+            assert!(matches!(&feed[0], FeedItem::User(UserItem::Text(text)) if text == "Plain"));
+            assert!(matches!(&feed[1], FeedItem::User(user) if user.pictures() == [PathBuf::from("attachments/a.png")].as_slice()));
+            super::save(&ws.root, &mut feed).unwrap();
+            let round_trip = load_for_write(&ws);
+            assert!(round_trip.note_deliveries.is_empty());
+            assert_eq!(round_trip.items, feed.items);
+        }
     }
 
     #[test]
@@ -866,7 +1278,7 @@ mod tests {
         let original = b"broken conversation";
         std::fs::write(&path, original).unwrap();
         let before = loaded.items.clone();
-        let without_path = serde_json::to_vec(&Saved { version: FEED_VERSION, items: before.clone() }).unwrap().len() as u64;
+        let without_path = serde_json::to_vec(&Saved { version: FEED_VERSION, items: before.clone(), note_deliveries: Vec::new() }).unwrap().len() as u64;
         let dir = ws.root.join(BACKUP_DIR);
 
         // The original items fit; adding the complete recovery path is what exceeds the limit.

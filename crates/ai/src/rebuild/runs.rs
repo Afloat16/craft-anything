@@ -4,6 +4,7 @@
 //! which project is on screen.
 
 use super::*;
+use craft_anything_engine::workspace::ProjectIdentity;
 use std::collections::{HashMap, VecDeque};
 
 /// How a prepared run is started; the built-in worker unless a fork or a test swaps it.
@@ -34,7 +35,9 @@ pub enum Stopped {
 /// The captured owner distinguishes projects that have occupied the same folder.
 pub struct ProjectEvent {
     pub root: PathBuf,
-    pub project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    pub project: Option<ProjectIdentity>,
+    /// The run that emitted this event; a refused queued start has no running instance.
+    pub run: Option<std::time::Instant>,
     pub event: RunEvent,
 }
 
@@ -77,8 +80,25 @@ impl RunSet {
 
     /// Start a run on `ws`, or queue it when `limit` are already working. A project that is
     /// working or queued is refused.
-    pub fn start(&mut self, hub: &AiHub, mut ws: Workspace, mut opts: RunOptions) -> Result<Started, ToolError> {
-        if self.is_running(&ws.root) || self.position(&ws.root).is_some() {
+    pub fn start(&mut self, hub: &AiHub, ws: Workspace, opts: RunOptions) -> Result<Started, ToolError> {
+        self.start_with(hub, ws, opts, |_| {})
+    }
+
+    /// Extend the restored request before it is accepted or saved in the queue. Cleanup still
+    /// refers to the same saved request that was restored, so a later replacement stays intact.
+    pub fn start_with(
+        &mut self,
+        hub: &AiHub,
+        mut ws: Workspace,
+        mut opts: RunOptions,
+        prepare: impl FnOnce(&mut RunOptions),
+    ) -> Result<Started, ToolError> {
+        let project = ws.identity()?.clone();
+        let previous = self.project_run_root(&project).map(Path::to_path_buf);
+        if self.is_running(&ws.root)
+            || self.position(&ws.root).is_some()
+            || self.is_project_busy(&project)
+        {
             return Err(
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
@@ -87,10 +107,14 @@ impl RunSet {
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
+        prepare(&mut opts);
         if self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();
             let run = (self.starter)(hub, ws.clone(), opts)?;
             queued_request::finished(&ws, saved.as_ref());
+            if let Some(previous) = previous {
+                self.runs.remove(&previous);
+            }
             self.runs.insert(root, run);
             return Ok(Started::Running);
         }
@@ -115,11 +139,13 @@ impl RunSet {
         let mut out = Vec::new();
         for (root, run) in &mut self.runs {
             let project = run.project_identity().ok().cloned();
-            out.extend(run.poll().into_iter().map(|event| ProjectEvent { root: root.clone(), project: project.clone(), event }));
+            let started = Some(run.started());
+            out.extend(run.poll().into_iter().map(|event| ProjectEvent { root: root.clone(), project: project.clone(), run: started, event }));
         }
         while self.active() < self.limit {
             let Some((mut ws, opts)) = self.queue.pop_front() else { break };
             let project = ws.identity().ok().cloned();
+            let previous = project.as_ref().and_then(|project| self.project_run_root(project)).map(Path::to_path_buf);
             // The project as it is now (its Builder may have been changed while it waited), the copy
             // `RebuildRun::start` reads too.
             let refreshed = ws.reload();
@@ -130,16 +156,35 @@ impl RunSet {
             match started {
                 Ok(run) => {
                     queued_request::finished(&keep, saved.as_ref());
+                    if let Some(previous) = previous {
+                        self.runs.remove(&previous);
+                    }
                     self.runs.insert(root, run);
                 }
                 Err(e) => {
                     let message = e.for_people();
                     let _ = keep.set_status(Status::NeedsYou, message.clone());
-                    out.push(ProjectEvent { root, project, event: RunEvent::Finished { ok: false, message, paused: false } });
+                    out.push(ProjectEvent { root, project, run: None, event: RunEvent::Finished { ok: false, message, paused: false } });
                 }
             }
         }
         out
+    }
+
+    /// The registered run key for this captured owner, regardless of the path used to open it.
+    /// A replacement at the same canonical path is a different owner.
+    pub fn project_run_root(&self, project: &ProjectIdentity) -> Option<&Path> {
+        self.runs.iter().find_map(|(root, run)| run.project_identity().is_ok_and(|owner| owner == project).then_some(root.as_path()))
+    }
+
+    /// The registered queue key for this captured owner, which may differ from its run's key.
+    pub fn project_queue_root(&self, project: &ProjectIdentity) -> Option<&Path> {
+        self.queue.iter().find_map(|(ws, _)| ws.identity().is_ok_and(|owner| owner == project).then_some(ws.root.as_path()))
+    }
+
+    /// A live or queued run for this owner, including one started through another path alias.
+    pub fn is_project_busy(&self, project: &ProjectIdentity) -> bool {
+        self.project_run_root(project).is_some_and(|root| self.is_running(root)) || self.project_queue_root(project).is_some()
     }
 
     /// The project's run, working or finished.
@@ -164,6 +209,11 @@ impl RunSet {
     /// The queued project's captured workspace, without reopening its path.
     pub fn queued_workspace(&self, root: &Path) -> Option<&Workspace> {
         self.queue.iter().find(|(ws, _)| ws.root == root).map(|(ws, _)| ws)
+    }
+
+    /// The accepted options for a waiting request, for worker-side display projection.
+    pub fn queued_options(&self, root: &Path) -> Option<&RunOptions> {
+        self.queue.iter().find(|(ws, _)| ws.root == root).map(|(_, opts)| opts)
     }
 
     /// The waiting request has not reached its run's feed yet. Display its exact words and

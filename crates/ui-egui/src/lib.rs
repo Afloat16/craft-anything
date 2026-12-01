@@ -326,6 +326,11 @@ pub enum Done {
         root: PathBuf,
         items: Vec<state::FeedItem>,
     },
+    /// A queued request's visible parts were projected on a worker without claiming notes.
+    QueuedUser {
+        project: craft_anything_engine::workspace::ProjectIdentity,
+        result: Result<Option<state::UserItem>, ToolError>,
+    },
     /// A question's answer was saved and published on a worker.
     ProjectAnswer {
         root: PathBuf,
@@ -2160,6 +2165,7 @@ impl CraftApp {
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
+            Done::QueuedUser { project, result } => self.queued_user_read(job, project, result),
             Done::ProjectAnswer { root, id, shown, result } => self.answer_written(job, root, id, shown, result),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
