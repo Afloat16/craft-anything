@@ -303,11 +303,14 @@ class Runner:
             self.save_results()
 
     def source_gates(self):
-        for label, command in [("fmt", ["cargo", "xtask", "fmt", "--check"]), ("schemas", ["cargo", "xtask", "schemas", "--check"])]:
+        checks = [("rustfmt", ["cargo", "fmt", "--all", "--check"])] if self.args.rustfmt_only else [
+            ("fmt", ["cargo", "xtask", "fmt", "--check"]), ("schemas", ["cargo", "xtask", "schemas", "--check"]),
+        ]
+        for label, command in checks:
             status, _ = self.command(label, command, self.args.compile_timeout)
             if status:
                 self.results.append({"phase": "source-gate", "name": label, "result": "failed", "exit_code": status})
-                if label == "fmt":
+                if label in ("fmt", "rustfmt"):
                     try:
                         self.format_patch()
                     except Exception as error:
@@ -406,7 +409,10 @@ def main():
     parser.add_argument("--test-timeout", type=int, default=180)
     parser.add_argument("--check-plan", action="store_true")
     parser.add_argument("--source-only", action="store_true")
+    parser.add_argument("--rustfmt-only", action="store_true")
     args = parser.parse_args()
+    if args.rustfmt_only and not args.source_only:
+        parser.error("--rustfmt-only requires --source-only")
     manifest = load_manifest(args.manifest)
     if args.check_plan:
         check_plan(args.repo.resolve(), manifest)

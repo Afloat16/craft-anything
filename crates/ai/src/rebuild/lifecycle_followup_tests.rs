@@ -595,10 +595,14 @@ fn hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage() {
             assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
             continue;
         }
+        assert!(worker.added(&mut ws, true, true).unwrap().is_none(), "a busy acknowledgement cannot turn a hook-claimed note into a prompt");
+        assert_eq!(worker.pending_read.len(), 1, "a busy acknowledgement preserves its pending note");
+        assert!(notes::was_read(&notes_dir, id), "a busy acknowledgement must preserve the hook's claim marker");
         drop(copy);
         drop(kind.held.lock().unwrap().take());
         assert!(worker.added(&mut ws, true, true).unwrap().is_none(), "a hook-claimed note must never re-enter the next prompt after a busy relay");
-        assert!(notes::was_read(&notes_dir, id), "preparing a prompt must preserve the hook's claim marker");
+        assert!(worker.pending_read.is_empty(), "the final no-prompt check acknowledges the delivered note after the reservation is released");
+        assert!(!notes::was_read(&notes_dir, id), "a completed acknowledgement clears the hook's claim marker");
         assert_eq!(rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1, "delivery is published before acknowledgement succeeds");
         worker.relay_read_notes(&mut ws).unwrap();
         assert!(run.waiting().is_empty());
