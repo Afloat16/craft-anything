@@ -56,6 +56,40 @@ fn a_copy_lock_timeout_keeps_the_question_waiter_active() {
 }
 
 #[test]
+fn a_published_reply_wins_interruption_while_a_copy_holds_the_project() {
+    for cancelled in [true, false] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep this reply?");
+        let submission = inbox.answer_recorded(&ws, &id, &reply("Keep these words"), "Keep these words").unwrap();
+        let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+        let (observed, waiting) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (inbox, id) = (&inbox, &id);
+            let waiter = scope.spawn(move || {
+                let announced = std::cell::Cell::new(false);
+                inbox.try_wait(id, Duration::ZERO, &|| {
+                    if !announced.replace(true) {
+                        observed.send(()).unwrap();
+                        resumed.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    cancelled
+                })
+            });
+            let observation = waiting.recv_timeout(Duration::from_secs(10));
+            drop(copy);
+            resume.send(()).unwrap();
+            observation.expect("interruption must be observed while the project reservation is held");
+            assert_eq!(waiter.join().unwrap().unwrap(), Some(reply("Keep these words")), "a published reply wins both cancellation and expiry");
+        });
+        assert!(inbox.request_withdrawn(&id).unwrap());
+        assert!(inbox.submission_delivered(&id, &submission).unwrap());
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| true).unwrap().is_none(), "the reply is returned only once");
+        assert_eq!(saved_answer(&feed::for_display(&ws), &id), Some(("Keep these words".into(), Some(submission))));
+    }
+}
+
+#[test]
 fn persistence_failure_leaves_the_request_waiting_without_publishing() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Which colour?");

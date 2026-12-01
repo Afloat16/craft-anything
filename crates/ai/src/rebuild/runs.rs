@@ -30,6 +30,14 @@ pub enum Stopped {
     Nothing,
 }
 
+/// An event with the project that produced it, including a queue entry that failed to start.
+/// The captured owner distinguishes projects that have occupied the same folder.
+pub struct ProjectEvent {
+    pub root: PathBuf,
+    pub project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    pub event: RunEvent,
+}
+
 pub struct RunSet {
     limit: usize,
     /// Running and finished runs (a finished one keeps its preview and unsent notes).
@@ -98,12 +106,20 @@ impl RunSet {
     /// Every run's new events, by project folder, then start queued runs in the places that came
     /// free. A queued run that can't start gives a `Finished { ok: false }` with the reason.
     pub fn poll(&mut self, hub: &AiHub) -> Vec<(PathBuf, RunEvent)> {
-        let mut out: Vec<(PathBuf, RunEvent)> = Vec::new();
+        self.poll_with_identity(hub).into_iter().map(|update| (update.root, update.event)).collect()
+    }
+
+    /// Like [`Self::poll`], retaining the original owner even when a failed queued start has
+    /// already left the queue and another project now occupies its folder.
+    pub fn poll_with_identity(&mut self, hub: &AiHub) -> Vec<ProjectEvent> {
+        let mut out = Vec::new();
         for (root, run) in &mut self.runs {
-            out.extend(run.poll().into_iter().map(|e| (root.clone(), e)));
+            let project = run.project_identity().ok().cloned();
+            out.extend(run.poll().into_iter().map(|event| ProjectEvent { root: root.clone(), project: project.clone(), event }));
         }
         while self.active() < self.limit {
             let Some((mut ws, opts)) = self.queue.pop_front() else { break };
+            let project = ws.identity().ok().cloned();
             // The project as it is now (its Builder may have been changed while it waited), the copy
             // `RebuildRun::start` reads too.
             let refreshed = ws.reload();
@@ -119,7 +135,7 @@ impl RunSet {
                 Err(e) => {
                     let message = e.for_people();
                     let _ = keep.set_status(Status::NeedsYou, message.clone());
-                    out.push((root, RunEvent::Finished { ok: false, message, paused: false }));
+                    out.push(ProjectEvent { root, project, event: RunEvent::Finished { ok: false, message, paused: false } });
                 }
             }
         }
@@ -143,6 +159,11 @@ impl RunSet {
     /// Its place in the queue (1 starts next).
     pub fn position(&self, root: &Path) -> Option<usize> {
         self.queue.iter().position(|(ws, _)| ws.root == root).map(|i| i + 1)
+    }
+
+    /// The queued project's captured workspace, without reopening its path.
+    pub fn queued_workspace(&self, root: &Path) -> Option<&Workspace> {
+        self.queue.iter().find(|(ws, _)| ws.root == root).map(|(ws, _)| ws)
     }
 
     /// The waiting request has not reached its run's feed yet. Display its exact words and
