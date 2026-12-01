@@ -1,0 +1,63 @@
+name: Validate project lifecycle split
+'on':
+  push:
+    branches: [validation/20261201-project-lifecycle]
+permissions:
+  contents: read
+jobs:
+  linux:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin 20727ccf964beeb54e3b318bf5f8775611e4f99d
+        git checkout --detach 20727ccf964beeb54e3b318bf5f8775611e4f99d
+        test "$(git rev-parse HEAD)" = "20727ccf964beeb54e3b318bf5f8775611e4f99d"
+        git rev-parse HEAD HEAD^{tree}
+        cargo xtask fmt --check
+        cargo build --locked -p craft-anything-cli
+        cargo test --locked --no-fail-fast -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -- --test-threads=2
+        cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
+        cargo xtask layers
+        cargo xtask locks
+        cargo xtask secrets
+        git diff --exit-code
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin 20727ccf964beeb54e3b318bf5f8775611e4f99d
+        git checkout --detach 20727ccf964beeb54e3b318bf5f8775611e4f99d
+        test "$(git rev-parse HEAD)" = "20727ccf964beeb54e3b318bf5f8775611e4f99d"
+        git rev-parse HEAD HEAD^{tree}
+        cargo test --locked --no-fail-fast -p craft-anything-engine -- --test-threads=2
+        cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
+        git diff --exit-code
