@@ -1,0 +1,51 @@
+name: Validate final lifecycle review Clippy on Windows
+
+'on':
+  push:
+    branches: [validation/20261201-project-lifecycle-review-lint]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-final-review-lint:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      timeout-minutes: 60
+      gate-timeout-minutes: 55
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=beb7d6cb6c7bb47830ef6e7664ea305f5319c402
+        export LIFECYCLE_SOURCE_TREE=36a7141188c62534256fb55ead319f8bb27a59fe
+        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
+        export CARGO_TERM_COLOR=never
+        printf 'Validation commit: %s\nSource commit: %s\nSource tree: %s\n' "$LIFECYCLE_VALIDATION_SHA" "$LIFECYCLE_SOURCE_SHA" "$LIFECYCLE_SOURCE_TREE"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$LIFECYCLE_SOURCE_TREE"
+        test "$(git write-tree)" = "$LIFECYCLE_SOURCE_TREE"
+        git diff --exit-code HEAD
+        export LIFECYCLE_LOCK_BYTES="$(git hash-object --no-filters Cargo.lock)"
+        printf 'Cargo.lock source blob: %s\nCargo.lock checkout bytes: %s\n' "$(git rev-parse HEAD:Cargo.lock)" "$LIFECYCLE_LOCK_BYTES"
+        rustc --version --verbose
+        cargo --version
+        cargo clippy --locked -p craft-anything-engine -p craft-anything-ai -p craft-anything-mcp -p craft-anything-ui-egui -p craft-anything-cli --all-targets -- -D warnings
+        git diff --exit-code HEAD
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$LIFECYCLE_SOURCE_TREE"
+        test "$(git write-tree)" = "$LIFECYCLE_SOURCE_TREE"
+        test "$(git hash-object --no-filters Cargo.lock)" = "$LIFECYCLE_LOCK_BYTES"
+        git rev-parse HEAD 'HEAD^{tree}' HEAD:Cargo.lock
