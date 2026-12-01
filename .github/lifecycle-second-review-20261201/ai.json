@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "positives": [
+    {
+      "id": "notes-cleanup-and-send",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::unsent_notes_survive_a_busy_cleanup_and_are_consumed_only_after_send",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-progress-and-preflight",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::prepared_notes_survive_progress_failure_and_next_turn_cancellation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-claimed-relay-handoff",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-finished-lost-identity",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-original-directory-owner",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::extraction_directory_creation_keeps_the_original_project_identity",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "notes-existing-lost-conversation",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::note_progress::a_note_taken_by_a_lost_conversation_goes_to_the_new_one",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    }
+  ],
+  "controls": [
+    {
+      "id": "notes-drop-prepared-before-send",
+      "positive_id": "notes-progress-and-preflight",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "pre-send failures must restore the prepared request"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).splice(0..0, notes);",
+          "after": "        let _waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);\n        drop(notes);"
+        }
+      ]
+    },
+    {
+      "id": "notes-claimed-as-unsent",
+      "positive_id": "notes-claimed-relay-handoff",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "finished-run handoff cannot resend a hook-claimed note"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        self.pending_read.extend(read);",
+          "after": "        self.notes.lock().unwrap_or_else(PoisonError::into_inner).extend(read);"
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        notes.into_iter().filter(|note| !read.contains(&note.id)).collect()",
+          "after": "        let _ = read;\n        notes"
+        }
+      ]
+    },
+    {
+      "id": "notes-extraction-without-owner",
+      "positive_id": "notes-original-directory-owner",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "extraction must not recreate a deleted project"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {\n    let _project = ws.reserve()?;",
+          "after": "fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {"
+        }
+      ]
+    }
+  ],
+  "source_sha": "9c4d1821b79da0659907a2c033e58a0eb7ab0ad1",
+  "source_tree": "216cca34cd46aaa395f9ff389d29874b52421ba3"
+}

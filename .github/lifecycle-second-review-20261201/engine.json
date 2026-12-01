@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "positives": [
+    {
+      "id": "engine-parent-child-coordination",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::nested_picture_writes_and_parent_deletion_reserve_each_other",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "engine-retained-copy-check",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::reference_copies_recheck_a_nested_projects_retained_reservation",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "cfg(unix) external namespace removal with retained handles"
+    },
+    {
+      "id": "session-unrelated-broken-inbox",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::a_failed_inbox_identity_blocks_only_its_own_investigation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-retained-unknown-annotations",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::retained_unknowns_and_annotations_cannot_reach_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "session-failed-owner-canonical-root",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "session::tests::a_failed_inbox_keeps_its_captured_owner_when_an_alias_disappears",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "cfg(unix) symlink alias removal fixture"
+    }
+  ],
+  "controls": [
+    {
+      "id": "engine-parent-child-coordination",
+      "positive_id": "engine-parent-child-coordination",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a parent deletion must wait for the nested picture write"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/lifecycle.rs",
+          "before": "        guard.ancestors = ancestors;\n",
+          "after": "        guard.ancestors = ancestors;\n        guard.ancestors.clear();\n"
+        },
+        {
+          "file": "crates/engine/src/workspace.rs",
+          "before": "        let _descendants = ProjectGuard::descendants(&paths)?;\n",
+          "after": "        let _descendants = ProjectGuard::descendants(&[])?;\n"
+        }
+      ]
+    },
+    {
+      "id": "session-inbox-error-before-owner-filter",
+      "positive_id": "session-unrelated-broken-inbox",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "an unrelated failed inbox must not block standalone evidence"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/session.rs",
+          "before": "        let Some(bound) = self.ext.get::<crate::inbox::InboxDir>() else { return Ok(None) };\n        let Some(root) = bound.inbox.project_root() else { return Ok(None) };\n        if !project_belongs_to(project, root) {\n            return Ok(None);\n        }\n        Ok(bound.inbox.project_identity()?.cloned())",
+          "after": "        let Some(bound) = self.ext.get::<crate::inbox::InboxDir>() else { return Ok(None) };\n        let identity = bound.inbox.project_identity()?;\n        let Some(root) = bound.inbox.project_root() else { return Ok(None) };\n        if !project_belongs_to(project, root) {\n            return Ok(None);\n        }\n        Ok(identity.cloned())"
+        }
+      ]
+    },
+    {
+      "id": "session-unknown-without-reservation",
+      "positive_id": "session-retained-unknown-annotations",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a retained unknown must not reach the replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/session.rs",
+          "before": "    pub fn put_unknown(&mut self, u: Unknown) -> Result<(), ToolError> {\n        if let Some(project) = &self.project {\n            let _project = self.reserve_project(project)?;\n            project.store_unknown(&u)?;",
+          "after": "    pub fn put_unknown(&mut self, u: Unknown) -> Result<(), ToolError> {\n        if let Some(project) = &self.project {\n            project.store_unknown(&u)?;"
+        }
+      ]
+    },
+    {
+      "id": "session-annotations-without-reservation",
+      "positive_id": "session-retained-unknown-annotations",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "retained annotations must not reach the replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/session.rs",
+          "before": "    pub fn save_annotations(&self) -> Result<(), ToolError> {\n        if let (Some(project), Ok(t)) = (&self.project, self.active()) {\n            let _project = self.reserve_project(project)?;\n            project.save_annotations(&t.target.sha256, &t.annotations)?;",
+          "after": "    pub fn save_annotations(&self) -> Result<(), ToolError> {\n        if let (Some(project), Ok(t)) = (&self.project, self.active()) {\n            project.save_annotations(&t.target.sha256, &t.annotations)?;"
+        }
+      ]
+    },
+    {
+      "id": "session-failed-owner-path-only",
+      "positive_id": "session-failed-owner-canonical-root",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a failed inbox must retain its original owner after its alias disappears"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/inbox.rs",
+          "before": "|_| crate::workspace::real_path(root).unwrap_or_else(|| crate::workspace::normalized(root)),",
+          "after": "|_| crate::workspace::normalized(root),"
+        }
+      ]
+    }
+  ],
+  "source_sha": "9c4d1821b79da0659907a2c033e58a0eb7ab0ad1",
+  "source_tree": "216cca34cd46aaa395f9ff389d29874b52421ba3"
+}

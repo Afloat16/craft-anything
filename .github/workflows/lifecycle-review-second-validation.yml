@@ -1,0 +1,188 @@
+name: Validate second lifecycle review followups
+
+'on':
+  push:
+    branches: [validation/20261201-project-lifecycle-second-review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-gates:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: source-gates
+      artifact-path: lifecycle-review-logs
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
+        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
+        export CARGO_TERM_COLOR=never
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/all.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
+          --mode linux --source-only \
+          --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
+          --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
+
+  linux-engine-controls:
+    needs: source-gates
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: linux-engine-controls
+      artifact-path: lifecycle-review-logs
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
+        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
+        export CARGO_TERM_COLOR=never
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/engine.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
+          --mode linux \
+          --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
+          --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
+
+  linux-ai-controls:
+    needs: source-gates
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: linux-ai-controls
+      artifact-path: lifecycle-review-logs
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
+        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
+        export CARGO_TERM_COLOR=never
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/ai.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
+          --mode linux \
+          --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
+          --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
+
+  linux-ui-controls:
+    needs: source-gates
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: linux-ui-controls
+      artifact-path: lifecycle-review-logs
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
+        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
+        export CARGO_TERM_COLOR=never
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/ui.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
+          --mode linux \
+          --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
+          --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"
+
+  windows-focused-regressions:
+    needs: source-gates
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      toolchain: 1.100.1
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      artifact-name: windows-focused-regressions
+      artifact-path: lifecycle-review-logs
+      timeout-minutes: 100
+      gate-timeout-minutes: 95
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=9c4d1821b79da0659907a2c033e58a0eb7ab0ad1
+        export LIFECYCLE_SOURCE_TREE=216cca34cd46aaa395f9ff389d29874b52421ba3
+        export LIFECYCLE_VALIDATION_SHA="$(git rev-parse HEAD)"
+        export CARGO_TERM_COLOR=never
+        mkdir -p "$GITHUB_WORKSPACE/lifecycle-review-runtime" "$GITHUB_WORKSPACE/lifecycle-review-logs"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/runner.py" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py"
+        git show "$LIFECYCLE_VALIDATION_SHA:.github/lifecycle-second-review-20261201/all.json" > "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$GITHUB_WORKSPACE/lifecycle-review-runtime/runner.py" \
+          --mode windows \
+          --manifest "$GITHUB_WORKSPACE/lifecycle-review-runtime/controls.json" \
+          --logs "$GITHUB_WORKSPACE/lifecycle-review-logs"

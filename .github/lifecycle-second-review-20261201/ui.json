@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "positives": [
+    {
+      "id": "ui-persisted-draft-generation",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::a_persisted_draft_returns_to_its_original_project_but_not_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-unverified-draft-retention",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::unverified_drafts_remain_saved_without_adopting_the_project_after_restart",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    }
+  ],
+  "controls": [
+    {
+      "id": "ui-persisted-draft-path-only",
+      "positive_id": "ui-persisted-draft-generation",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a replacement must not inherit a persisted draft"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "identity.matches(project)",
+          "after": "identity.root.as_path() == project.root()"
+        }
+      ]
+    }
+  ],
+  "source_sha": "9c4d1821b79da0659907a2c033e58a0eb7ab0ad1",
+  "source_tree": "216cca34cd46aaa395f9ff389d29874b52421ba3"
+}
