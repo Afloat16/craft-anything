@@ -966,6 +966,7 @@ fn the_sidebar_lists_projects_and_moves_between_them() {
 
 #[test]
 fn the_prompt_box_sends_on_enter_with_its_pictures() {
+    use craft_anything_ai::rebuild::StandIns;
     use craft_anything_engine::workspace::{TargetRef, Workspace};
     use craft_anything_ui_egui::state::FeedItem;
     let d = tempfile::tempdir().unwrap();
@@ -973,10 +974,11 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
     std::fs::write(&pic, "x").unwrap();
     let ws = Workspace::create(&d.path().join("projects"), "Game", "Recreate this game", TargetRef::None).unwrap();
     let root = ws.root.clone();
+    let runs = StandIns::new();
+    let (projects, r) = (d.path().join("projects"), runs.clone());
     let mut h = harness(move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
-        a.workspace = Some(ws);
-        a.state.screen = Screen::Project;
+        let mut a = stand_in_app(projects, &r);
+        a.open_workspace(ws);
         a
     });
     h.run_steps(3);
@@ -997,6 +999,7 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
     h.run_steps(1);
     // The pictures are copied on a worker; the message goes once they're in.
     assert!(wait(&mut h, |a| a.state.feed.len() > 1));
+    assert_eq!(runs.started(), std::slice::from_ref(&root), "Enter starts the configured builder after its picture is copied");
     assert!(root.join("attachments/picture-1.png").is_file(), "the picture is copied into the project");
     assert!(h.state().state.project_input.is_empty() && h.state().state.project_attachments.is_empty());
     assert!(
@@ -1008,6 +1011,7 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
         "{:?}",
         h.state().state.feed
     );
+    h.state_mut().runs.stop_all();
 }
 
 #[test]

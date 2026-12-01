@@ -71,7 +71,7 @@ pub use locate::game_folder;
 use locate::*;
 use output::*;
 pub use output::{built_program, launch, site_dir};
-pub use runs::{RunSet, Started, Stopped, keep_queue_moving};
+pub use runs::{ProjectEvent, RunSet, Started, Stopped, keep_queue_moving};
 pub use stand_in::StandIns;
 
 pub use craft_anything_engine::workspace::Step;
@@ -337,6 +337,11 @@ impl AnswerSender {
 }
 
 impl RebuildRun {
+    /// The run's captured owner, without reading a manifest or reopening its path.
+    pub fn project_identity(&self) -> Result<&craft_anything_engine::workspace::ProjectIdentity, ToolError> {
+        self.inbox.project_identity()?.ok_or_else(|| ToolError::invalid("This run has no project identity."))
+    }
+
     /// The current manifest of this run's original project, never a replacement at its path.
     pub fn workspace(&self) -> Result<Workspace, ToolError> {
         self.inbox.workspace()?.ok_or_else(|| ToolError::invalid("This run has no project identity."))
@@ -571,23 +576,25 @@ impl RebuildRun {
     /// Notes the agent never got to (the run ended first), to send as the next message. Their
     /// raw text leaves the Just-ask answers to the next run's own mode and message.
     pub fn take_notes(&self) -> Vec<Note> {
+        self.try_take_notes().unwrap_or_else(|error| {
+            log::warn!("Couldn't determine which notes the builder read; they stay with the finished run: {}", error.message);
+            Vec::new()
+        })
+    }
+
+    /// Report a failed handoff to a caller that can show it, retaining the entire queue.
+    pub fn try_take_notes(&self) -> Result<Vec<Note>, ToolError> {
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         if notes.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
-        let read = match read_note_ids(&self.inbox, &notes, &returned) {
-            Ok(read) => read,
-            Err(error) => {
-                log::warn!("Couldn't determine which notes the builder read; they stay with the finished run: {}", error.message);
-                return Vec::new();
-            }
-        };
+        let read = read_note_ids(&self.inbox, &notes, &returned)?;
         let notes = std::mem::take(&mut *notes);
         for note in &notes {
             returned.remove(&note.id);
         }
-        notes.into_iter().filter(|note| !read.contains(&note.id)).collect()
+        Ok(notes.into_iter().filter(|note| !read.contains(&note.id)).collect())
     }
 
     pub fn poll(&mut self) -> Vec<RunEvent> {
@@ -721,7 +728,7 @@ struct Worker {
     /// Notes the builder's hook took during the turn under way. If that turn ends with its
     /// conversation lost or too long, they go to the new one (review of #2043).
     taken_in_turn: Vec<Note>,
-    /// Any submission accepted during this invocation, including its provider retries.
+    /// Whether the latest submission was accepted, including a fresh conversation after loss.
     accepted_in_turn: bool,
     /// Notes prepared for the next prompt, consumed only after the conversation accepts it.
     sending_notes: Option<Arc<Mutex<Vec<Note>>>>,
@@ -1036,6 +1043,16 @@ impl Worker {
         })?;
         notes.retain(|note| !read.iter().any(|claimed| claimed.id == note.id));
         self.remember_read_notes(read);
+        if !notes.is_empty() && !self.pending_read.is_empty() {
+            // Earlier hook requests must finish their settings update before a newer prompt
+            // applies its choices. A deferred acknowledgement may otherwise replay the old
+            // setting after the new one. The prepared batch is restored on this error.
+            self.acknowledge_read_notes(ws)?;
+            if !self.pending_read.is_empty() {
+                return Err(ToolError::new(ErrorCode::TimedOut, "The builder's earlier request is still being saved.")
+                    .with_remediation("Let the project operation finish, then retry the waiting request."));
+            }
+        }
         if let Some((kind, _)) = &self.self_check {
             let requests: Vec<&str> = notes.iter().filter(|n| !n.text.trim().is_empty()).map(|n| n.shown.as_str()).collect();
             if !requests.is_empty() {
@@ -1651,12 +1668,30 @@ impl Worker {
         fresh: Option<String>,
         fingerprints: &mut AppFingerprintCache,
     ) -> Result<String, ToolError> {
+        self.builder_turn_scanning(ws, agent, prompt, deep, fresh, |ws, stop| fingerprints.scan(ws, stop))
+    }
+
+    fn builder_turn_scanning(
+        &mut self,
+        ws: &mut Workspace,
+        agent: &mut dyn Conversation,
+        prompt: &str,
+        deep: bool,
+        fresh: Option<String>,
+        mut scan: impl FnMut(&Workspace, &CancelToken) -> Result<String, ToolError>,
+    ) -> Result<String, ToolError> {
         for attempt in 0..EMPTY_TURN_TRIES {
             if let Err(error) = self.stop.check() {
                 return Err(if attempt == 0 { error } else { self.give_back_taken(ws, error) });
             }
             self.accepted_in_turn = false;
-            let before = fingerprints.scan(ws, &self.stop).ok();
+            let before = match scan(ws, &self.stop) {
+                Ok(fingerprint) => Some(fingerprint),
+                Err(error) if error.code == ErrorCode::Cancelled => {
+                    return Err(if attempt == 0 { error } else { self.give_back_taken(ws, error) });
+                }
+                Err(_) => None,
+            };
             // The empty turn never reached the agent, so the retry carries the same fresh context.
             let reply = if attempt == 0 {
                 self.turn(ws, agent, prompt, deep, fresh.clone())
@@ -1669,7 +1704,7 @@ impl Worker {
                 Err(error) if attempt > 0 && !self.accepted_in_turn => return Err(self.give_back_taken(ws, error)),
                 result => result?,
             };
-            if !agent.last_turn_empty() || before.is_none() || fingerprints.scan(ws, &self.stop).ok() != before {
+            if !agent.last_turn_empty() || before.is_none() || scan(ws, &self.stop).ok() != before {
                 return Ok(reply);
             }
             if attempt + 1 < EMPTY_TURN_TRIES {
@@ -1714,10 +1749,15 @@ impl Worker {
         let mut prompt = prompt.to_string();
         let (mut tries, mut limited) = (0u64, 0u64);
         let mut retry = false;
+        let mut restarting_lost = false;
         // Kept across retries and the fresh start: this invocation accepted these notes in
         // its prompt or hook, even if their bookkeeping is still waiting.
         loop {
             let result = self.converse_turn(ws, agent, &prompt, retry, tries >= TRANSIENT_RETRIES);
+            if restarting_lost && !self.accepted_in_turn {
+                return result.map_err(|error| self.give_back_taken(ws, error));
+            }
+            restarting_lost = false;
             let lost = result.is_err() && agent.session_lost();
             if lost {
                 // The id is for a session this computer doesn't have: never ask for it again.
@@ -1736,6 +1776,7 @@ impl Worker {
                     .map_err(|e| self.give_back_taken(ws, e))?;
                     prompt = f + &taken_prompt(&self.taken_in_turn);
                     retry = false;
+                    restarting_lost = true;
                 }
                 // Nothing to start a new conversation from: the run ends, and the next one sends them.
                 Err(e) if lost => return Err(self.give_back_taken(ws, e)),
@@ -1806,6 +1847,8 @@ impl Worker {
         retry: bool,
         transient_retries_exhausted: bool,
     ) -> Result<String, ToolError> {
+        self.accepted_in_turn = false;
+        self.stop.check()?;
         if retry {
             agent.try_retry(text)?;
         } else {

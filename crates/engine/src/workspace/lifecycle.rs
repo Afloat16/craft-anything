@@ -260,7 +260,42 @@ pub struct ProjectGuard {
 
 pub(super) struct DescendantGuards {
     _projects: Vec<ProjectGuard>,
-    _legacy: Vec<std::fs::File>,
+    legacy: Vec<LegacyDescendant>,
+}
+
+struct LegacyDescendant {
+    root: PathBuf,
+    identity: ProjectIdentity,
+    lock: std::fs::File,
+}
+
+impl DescendantGuards {
+    pub(super) fn remove_legacy_manifests(&mut self, path: &Path) -> Result<(), ToolError> {
+        let mut index = 0;
+        while index < self.legacy.len() {
+            let child = &self.legacy[index];
+            if !child.root.starts_with(path) {
+                index += 1;
+                continue;
+            }
+            child.identity.check_directory(&child.root)?;
+            let manifest = child.root.join(MANIFEST);
+            {
+                let held = Handle::from_file(child.lock.try_clone().map_err(|error| ToolError::io(manifest.display(), error))?)
+                    .map_err(|error| ToolError::io(manifest.display(), error))?;
+                if held != Handle::from_path(&manifest).map_err(|_| changed())? {
+                    return Err(changed());
+                }
+                // A first initializer may already be waiting on this manifest. Retire its
+                // path under the lock, so it cannot establish new coordination after release.
+                std::fs::remove_file(&manifest).map_err(|error| ToolError::io(manifest.display(), error))?;
+            }
+            // Close our handles before removing the containing directory: Windows keeps a
+            // deleted, open manifest pending until its last handle is closed.
+            drop(self.legacy.remove(index));
+        }
+        Ok(())
+    }
 }
 
 impl ProjectGuard {
@@ -371,7 +406,7 @@ impl ProjectGuard {
         let mut pending = paths.to_vec();
         pending.sort();
         pending.reverse();
-        let mut guards = DescendantGuards { _projects: Vec::new(), _legacy: Vec::new() };
+        let mut guards = DescendantGuards { _projects: Vec::new(), legacy: Vec::new() };
         while let Some(root) = pending.pop() {
             let metadata = match std::fs::symlink_metadata(&root) {
                 Ok(metadata) => metadata,
@@ -413,7 +448,7 @@ impl ProjectGuard {
                     }
                     guards._projects.push(guard);
                 } else {
-                    guards._legacy.push(legacy);
+                    guards.legacy.push(LegacyDescendant { root: root.clone(), identity, lock: legacy });
                 }
             }
             let mut children = Vec::new();
@@ -793,6 +828,34 @@ mod tests {
             })
             .unwrap();
         assert!(!root.join("app").exists());
+    }
+
+    #[test]
+    fn retiring_a_legacy_descendant_prevents_its_first_initializer_from_resuming() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("parent");
+        let child_root = root.join("app/child");
+        std::fs::create_dir_all(&child_root).unwrap();
+        let mut manifest = Manifest::new("Legacy child", "Do not revive this subtree", TargetRef::None).unwrap();
+        manifest.version = 7;
+        manifest.generation = None;
+        std::fs::write(child_root.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let child = Workspace::open(&child_root).unwrap();
+        let parent_manifest = Manifest::new("Parent", "Delete its owned app", TargetRef::None).unwrap();
+        let preparing = ProjectGuard::prepare(&root, &parent_manifest).unwrap();
+        let parent = Workspace::publish(root.clone(), parent_manifest, preparing).unwrap();
+        let app = root.join("app");
+        let mut deleting = parent.identity().unwrap().reserve_delete().unwrap();
+        let mut descendants = ProjectGuard::descendants(std::slice::from_ref(&app)).unwrap();
+        deleting.terminate().unwrap();
+        descendants.remove_legacy_manifests(&app).unwrap();
+
+        // This entry point models a writer whose ancestor scan preceded parent publication.
+        // Once its legacy lock is released, the retired manifest still prevents initialization.
+        assert!(child.identity().unwrap().reserve_self(false, None, false).is_err());
+        assert!(!child.inbox_dir().exists(), "retirement must not let the old writer create a coordination namespace");
+        std::fs::remove_dir_all(&app).expect("retired manifest handles must not keep the deleted subtree non-empty");
+        assert!(!app.exists());
     }
 
     #[test]

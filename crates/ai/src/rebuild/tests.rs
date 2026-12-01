@@ -4272,11 +4272,16 @@ fn a_stopped_build_answers_the_check_it_took() {
 fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
     struct Wrote {
         investigation: PathBuf,
+        stop: CancelToken,
+        sent: bool,
         polls: usize,
     }
     impl Conversation for Wrote {
-        fn send(&mut self, _: &str) {}
+        fn send(&mut self, _: &str) {
+            self.sent = true;
+        }
         fn poll(&mut self) -> Vec<AgentEvent> {
+            assert!(self.sent, "the tool belongs to an accepted turn");
             self.polls += 1;
             if self.polls > 1 {
                 return Vec::new();
@@ -4285,6 +4290,9 @@ fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
             project
                 .store_unknown(&craft_anything_evidence::Unknown::new("What does the save file hold?", "storage", craft_anything_evidence::Severity::default()))
                 .unwrap();
+            // Stop after the accepted turn's tool writes, while the other tool still holds
+            // the session. A stop before submission correctly prevents a new turn entirely.
+            self.stop.cancel();
             vec![AgentEvent::ToolFinished { call_id: "1".into(), tool: "core_unknown_record".into(), ok: true, summary: String::new(), evidence_id: None }]
         }
         fn answer_consent(&mut self, _: &str, _: bool) {}
@@ -4312,10 +4320,10 @@ fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
         Inbox::new(&asks).wait(&id, Duration::from_secs(60), &|| false).expect("the stopped check is answered");
     });
     holding.recv().unwrap();
-    w.stop.cancel();
-    let mut agent = Wrote { investigation: ws.investigation_dir(), polls: 0 };
+    let mut agent = Wrote { investigation: ws.investigation_dir(), stop: w.stop.clone(), sent: false, polls: 0 };
     let err = w.turn_with_wait(&mut ws, &mut agent, "Carry on", true, None, |_, _| panic!("no retry")).unwrap_err();
     holder.join().unwrap();
+    assert!(agent.sent, "the stop happened after the builder accepted the turn");
     assert_eq!(err.code, ErrorCode::Cancelled, "the run still stops");
     assert_eq!(w.engine.session().unknowns().count(), 1, "the view has what the finished tool wrote");
 }
@@ -4324,10 +4332,17 @@ fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
 /// waiting on Ghidra can; the view's refresh is given up.
 #[test]
 fn a_stopped_check_does_not_wait_for_a_busy_session() {
-    struct Finished;
+    struct Finished {
+        stop: CancelToken,
+        sent: bool,
+    }
     impl Conversation for Finished {
-        fn send(&mut self, _: &str) {}
+        fn send(&mut self, _: &str) {
+            self.sent = true;
+        }
         fn poll(&mut self) -> Vec<AgentEvent> {
+            assert!(self.sent, "the tool belongs to an accepted turn");
+            self.stop.cancel();
             vec![AgentEvent::ToolFinished { call_id: "1".into(), tool: "core_unknown_record".into(), ok: true, summary: String::new(), evidence_id: None }]
         }
         fn answer_consent(&mut self, _: &str, _: bool) {}
@@ -4353,12 +4368,13 @@ fn a_stopped_check_does_not_wait_for_a_busy_session() {
     Inbox::new(self_check::asks_dir(&ws.root))
         .post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None)
         .unwrap();
-    w.stop.cancel();
+    let mut agent = Finished { stop: w.stop.clone(), sent: false };
     let started = Instant::now();
-    let err = w.turn_with_wait(&mut ws, &mut Finished, "Carry on", true, None, |_, _| panic!("no retry")).unwrap_err();
+    let err = w.turn_with_wait(&mut ws, &mut agent, "Carry on", true, None, |_, _| panic!("no retry")).unwrap_err();
     let took = started.elapsed();
     release.send(()).unwrap();
     holder.join().unwrap();
+    assert!(agent.sent, "the stop happened after the builder accepted the turn");
     assert_eq!(err.code, ErrorCode::Cancelled, "the run still stops");
     assert!(took < Duration::from_secs(20), "the stop waited {took:?} for the session");
 }

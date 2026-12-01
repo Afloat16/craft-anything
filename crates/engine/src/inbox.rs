@@ -754,6 +754,7 @@ impl Inbox {
         let start = Instant::now();
         let mut read_error_since = None;
         let mut finalization_error_since = None;
+        let published_reply = std::cell::Cell::new(false);
         loop {
             let interrupted = || {
                 let code = if cancelled() {
@@ -764,8 +765,24 @@ impl Inbox {
                     None
                 };
                 match code {
-                    Some(code) => Err(ToolError::new(code, "Waiting ended while another operation held this project.")
-                        .with_remediation(format!("No answer was returned and request {id} could not be withdrawn. After the project operation finishes, inspect that pending request and keep any saved reply before asking another question."))),
+                    Some(code) => {
+                        let identity = self.project_identity()?;
+                        if let Some(identity) = identity {
+                            identity.check_read(identity.root())?;
+                        }
+                        let published = !self.request_withdrawn(id)? && (published_reply.get() || read_answer(&ans)?.is_some());
+                        if let Some(identity) = identity {
+                            identity.check_read(identity.root())?;
+                        }
+                        published_reply.set(published);
+                        if published {
+                            // This read only defers interruption. Consume the reply below,
+                            // after reserving its original project and checking its receipt.
+                            return Ok(());
+                        }
+                        Err(ToolError::new(code, "Waiting ended while another operation held this project.")
+                            .with_remediation(format!("No answer was returned and request {id} could not be withdrawn. After the project operation finishes, inspect that pending request and keep any saved reply before asking another question.")))
+                    }
                     None => Ok(()),
                 }
             };

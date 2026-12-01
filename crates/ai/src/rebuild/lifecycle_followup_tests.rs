@@ -294,6 +294,212 @@ fn the_last_claimed_notes_are_acknowledged_when_no_prompt_remains() {
 }
 
 #[test]
+fn older_hook_settings_finish_before_a_newer_prompt_including_busy_acknowledgement() {
+    use craft_anything_engine::workspace::WebsiteLanguage;
+
+    struct LanguageWithBusyAck {
+        website: Arc<dyn TargetKind>,
+        busy_once: AtomicBool,
+        held: Mutex<Option<craft_anything_engine::workspace::ProjectGuard>>,
+    }
+    impl TargetKind for LanguageWithBusyAck {
+        fn id(&self) -> &'static str {
+            "fixture"
+        }
+        fn words(&self) -> KindWords {
+            self.website.words()
+        }
+        fn detect(&self, _: &DetectCx) -> Option<u32> {
+            None
+        }
+        fn default_stack(&self, _: &DetectCx) -> &'static str {
+            "fixture"
+        }
+        fn goal(&self) -> &'static str {
+            "fixture"
+        }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
+            Vec::new()
+        }
+        fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+            self.website.record_requests(ws, requests)?;
+            if requests.contains(&"Translate the site into German") && self.busy_once.swap(false, Ordering::SeqCst) {
+                *self.held.lock().unwrap() = Some(ws.identity()?.reserve_exclusive()?);
+            }
+            Ok(())
+        }
+    }
+    for busy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        run.add_note("Translate the site into German".into(), "Translate the site into German".into(), Vec::new());
+        assert_eq!(notes::claim(&notes::notes_dir(&ws.inbox_dir())).len(), 1);
+        let newer = run.add_note("Translate the site into Spanish".into(), "Translate the site into Spanish".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let language = Arc::new(LanguageWithBusyAck { website: kind("website"), busy_once: AtomicBool::new(busy), held: Mutex::new(None) });
+        worker.self_check = Some((language.clone(), 90.0));
+        let first = worker.added(&mut ws, false, true);
+        let added = if busy {
+            assert!(matches!(first, Err(ref error) if error.code == ErrorCode::TimedOut), "a newer request waits for the old acknowledgement");
+            assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [newer]);
+            assert_eq!(worker.pending_read.len(), 1);
+            drop(language.held.lock().unwrap().take());
+            worker.added(&mut ws, false, true).unwrap().unwrap()
+        } else {
+            first.unwrap().unwrap()
+        };
+        assert!(worker.pending_read.is_empty());
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, Some(WebsiteLanguage::Requested { tag: "es".into() }));
+        worker.relay_read_notes(&mut ws).unwrap();
+        assert_eq!(
+            Workspace::open(&ws.root).unwrap().manifest.website_language,
+            Some(WebsiteLanguage::Requested { tag: "es".into() }),
+            "late cleanup cannot overwrite the newer setting"
+        );
+        deliver_added(&mut worker, &mut ws, &added);
+        drop(added);
+        assert!(run.take_notes().is_empty());
+    }
+}
+
+#[test]
+fn a_refused_fresh_session_returns_the_lost_sessions_notes_once() {
+    struct LostThenRefused {
+        attempts: usize,
+        empty_first: bool,
+        lost: bool,
+    }
+    impl Conversation for LostThenRefused {
+        fn send(&mut self, text: &str) {
+            let _ = self.try_send(text);
+        }
+        fn try_send(&mut self, _: &str) -> Result<(), ToolError> {
+            self.attempts += 1;
+            self.lost = false;
+            if self.attempts == 2 + usize::from(self.empty_first) {
+                return Err(ToolError::invalid("The fresh worker could not start."));
+            }
+            Ok(())
+        }
+        fn session_lost(&self) -> bool {
+            self.lost
+        }
+        fn last_turn_empty(&self) -> bool {
+            self.empty_first && self.attempts == 1
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            self.lost = !self.last_turn_empty();
+            let mut events = Vec::new();
+            if self.lost {
+                events.push(AgentEvent::Error { message: "The saved session is gone.".into(), remediation: None, log: None });
+            }
+            events.push(AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
+            events
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+    for empty_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Fresh session", "Build it", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Keep this unreceived request".into(), "Keep the request".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        let mut agent = LostThenRefused { attempts: 0, empty_first, lost: false };
+        let error = worker
+            .builder_turn(&mut ws, &mut agent, &added.prompt, false, Some("Fresh project context".into()), &mut AppFingerprintCache::default())
+            .unwrap_err();
+        assert_eq!(error.message, "The fresh worker could not start.");
+        assert_eq!(agent.attempts, 2 + usize::from(empty_first));
+        drop(added);
+        assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
+        let again = worker.added(&mut ws, false, true).unwrap().unwrap();
+        deliver_added(&mut worker, &mut ws, &again);
+        drop(again);
+        assert!(run.take_notes().is_empty());
+        assert_eq!(
+            events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(),
+            1,
+            "a refused fresh submission does not duplicate delivery on resend"
+        );
+    }
+}
+
+#[test]
+fn cancellation_during_a_pre_submit_scan_preserves_the_unreceived_notes() {
+    struct Empty {
+        sends: usize,
+    }
+    impl Conversation for Empty {
+        fn send(&mut self, _: &str) {
+            self.sends += 1;
+        }
+        fn last_turn_empty(&self) -> bool {
+            true
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            vec![AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+    for retry in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Cancelled scan", "Build it", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Keep this request".into(), "Keep this request".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        let mut agent = Empty { sends: 0 };
+        let mut fingerprints = AppFingerprintCache::default();
+        let mut scans = 0;
+        let error = worker
+            .builder_turn_scanning(&mut ws, &mut agent, &added.prompt, false, None, |ws, stop| {
+                scans += 1;
+                if scans == if retry { 3 } else { 1 } {
+                    stop.cancel();
+                }
+                fingerprints.scan(ws, stop)
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(agent.sends, usize::from(retry), "the cancelled scan cannot start another turn");
+        drop(added);
+        assert_eq!(
+            run.take_notes().iter().map(|note| note.id).collect::<Vec<_>>(),
+            [id],
+            "notes remain available before the first send and after an empty attempt"
+        );
+    }
+}
+
+#[test]
 fn two_empty_builder_attempts_return_prepared_notes_but_a_successful_retry_consumes_once() {
     #[derive(Clone, Copy)]
     enum Second {
