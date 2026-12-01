@@ -250,14 +250,53 @@ impl CraftApp {
     }
 
     /// Start a run, or queue it when as many as Settings allows are already building.
-    fn launch(&mut self, ws: Workspace, opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
+    /// Return a replacement user row when retained notes were added to the caller's request.
+    fn launch(&mut self, ws: Workspace, mut opts: RunOptions) -> Result<(Started, Option<UserItem>), craft_anything_engine::evidence::ToolError> {
         self.runs.set_limit(self.settings.build.parallel);
         // Cleared even when the start fails, so an error card never shows an earlier run's use,
         // but not for a second start of a project already building, which is turned down.
         if !self.runs.is_running(&ws.root) && self.runs.position(&ws.root).is_none() {
             self.last_run.remove(&ws.root);
         }
-        self.runs.start(&self.hub, ws, opts)
+        // A rejected automatic handoff leaves its notes with the finished run. A later
+        // Continue or new message must carry those memory-only notes too, before replacing it.
+        let mut adopted = None;
+        let handoff = if let Some(run) = self.runs.get(&ws.root).filter(|run| !run.is_running() && run_belongs_to(run, &ws)) {
+            let mut ids: Vec<_> = run.waiting().iter().map(|note| note.id).collect();
+            let left = run.try_pending_notes()?;
+            for note in &left {
+                if !ids.contains(&note.id) {
+                    ids.push(note.id);
+                }
+            }
+            let pending: Vec<_> = left.into_iter().filter(|note| !opts.carried_notes.contains(&rebuild::notes::Carried::from(note))).collect();
+            if !pending.is_empty() {
+                let join = |part: fn(&Note) -> &str, last: Option<String>| {
+                    pending.iter().map(|note| part(note).to_owned()).chain(last).collect::<Vec<_>>().join("\n\n")
+                };
+                opts.message = Some(join(|note| &note.text, opts.message.take()));
+                opts.shown = Some(join(|note| &note.shown, opts.shown.take()));
+                opts.shown_pictures = pending.iter().flat_map(|note| note.pictures.clone()).chain(opts.shown_pictures).collect();
+                opts.carried_notes.extend(pending.iter().map(rebuild::notes::Carried::from));
+                adopted = opts.shown.as_ref().map(|shown| UserItem::new(shown.clone(), opts.shown_pictures.clone()));
+            }
+            Some((run.started(), ids))
+        } else {
+            None
+        };
+        let root = ws.root.clone();
+        let started = self.runs.start(&self.hub, ws, opts)?;
+        if let Some((before, ids)) = handoff {
+            // A running successor already replaced the old run; a queued successor leaves it
+            // retained. Only that exact instance may acknowledge the accepted batch.
+            if matches!(started, Started::Queued { .. })
+                && let Some(run) = self.runs.get(&root).filter(|run| run.started() == before)
+            {
+                run.acknowledge_notes(&ids);
+            }
+            self.drafts.retain(|_, draft| draft.root != root);
+        }
+        Ok((started, adopted))
     }
 
     /// `shown`: the person's message as the feed shows it (already in the app's feed), and the
@@ -289,13 +328,26 @@ impl CraftApp {
     fn start_run_with(&mut self, ws: Workspace, opts: RunOptions) -> bool {
         self.preview = None;
         self.state.screen = Screen::Project;
+        let optimistic = opts.shown.as_ref().and_then(|shown| {
+            let item = FeedItem::User(UserItem::new(shown.clone(), opts.shown_pictures.clone()));
+            self.state.feed.len().checked_sub(1).filter(|row| self.state.feed.get(*row) == Some(&item)).map(|row| (row, item))
+        });
         let started = self.launch(ws.clone(), opts);
-        let began = matches!(started, Ok(Started::Running | Started::Queued { .. }));
+        let began = started.is_ok();
+        if let Ok((_, Some(user))) = &started {
+            // A manual retry can adopt retained notes that weren't in its optimistic row.
+            // Reconcile only that attempt, keeping earlier messages and local error details.
+            let item = FeedItem::User(user.clone());
+            match optimistic.and_then(|(row, previous)| self.state.feed.get_mut(row).filter(|item| **item == previous)) {
+                Some(row) => *row = item,
+                None => self.state.feed.push(item),
+            }
+        }
         match started {
-            Ok(Started::Running) => {
+            Ok((Started::Running, _)) => {
                 self.conversation_jobs.queued.remove(&ws.root);
             }
-            Ok(Started::Queued { .. }) => {
+            Ok((Started::Queued { .. }, _)) => {
                 self.remember_queued_user(&ws);
                 self.toast(tr("Another build is working, so this one waits its turn."), false);
             }
@@ -725,16 +777,23 @@ impl CraftApp {
             if !self.runs.get(&root).is_some_and(|run| matches!((run.project_identity(), project.as_ref()), (Ok(owner), Some(project)) if owner == project)) {
                 continue;
             }
-            // Every note of a finished run was read or goes next: none can be taken back now.
-            self.drafts.retain(|_, d| d.root != root);
             // Notes the builder didn't get to (it finished, or "Send now" stopped it) go next.
-            let left = match self.runs.get(&root).map(RebuildRun::try_take_notes).transpose() {
+            // Inspect without draining: choosing a builder or accepting the next run can fail.
+            let checked: Vec<_> = self.runs.get(&root).into_iter().flat_map(RebuildRun::waiting).map(|note| note.id).collect();
+            let left = match self.runs.get(&root).map(RebuildRun::try_pending_notes).transpose() {
                 Ok(notes) => notes.unwrap_or_default(),
                 Err(error) => {
                     self.toast(error.message, true);
                     continue;
                 }
             };
+            if left.is_empty() {
+                // These snapshot notes were already read; later additions are not in `checked`.
+                if let Some(run) = self.runs.get(&root) {
+                    run.acknowledge_notes(&checked);
+                }
+                self.drafts.retain(|_, draft| draft.root != root);
+            }
             let join = |part: fn(&Note) -> &str| left.iter().map(part).collect::<Vec<_>>().join("\n\n");
             let (message, shown) = (join(|n| &n.text), join(|n| &n.shown));
             let pictures: Vec<PathBuf> = left.iter().flat_map(|n| n.pictures.clone()).collect();
@@ -766,8 +825,12 @@ impl CraftApp {
                             read.retained_items = read.retained_items.min(self.state.feed.len());
                         }
                     }
-                    self.state.feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
-                    self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes);
+                    let item = FeedItem::User(UserItem::new(shown.clone(), pictures.clone()));
+                    let handoff_row = self.state.feed.len();
+                    self.state.feed.push(item.clone());
+                    if !self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes) && self.state.feed.get(handoff_row) == Some(&item) {
+                        self.state.feed.remove(handoff_row);
+                    }
                 }
             } else if let Some(ws) = pending_workspace {
                 // Another project's notes start its next run in the background.
@@ -2906,9 +2969,16 @@ impl CraftApp {
                 self.drafts.insert(id, Draft { root: ws.root.clone(), text, attachments });
             }
             _ => {
-                self.state.feed.push(FeedItem::User(UserItem::new(shown.clone(), files.clone())));
+                let item = FeedItem::User(UserItem::new(shown.clone(), files.clone()));
+                let row = self.state.feed.len();
+                self.state.feed.push(item.clone());
                 before_resume(self);
                 if !self.resume(Some(message), Some(shown), files) {
+                    // Only this attempt's optimistic row is withdrawn. Equal historical
+                    // messages, the start error and anything typed meanwhile remain intact.
+                    if self.state.feed.get(row) == Some(&item) {
+                        self.state.feed.remove(row);
+                    }
                     self.keep_failed_message(&ws, text, attachments);
                 }
             }
@@ -3236,6 +3306,73 @@ mod tests {
                 assert!(app.failed_messages.is_empty(), "a failed request is restored once; a successful request is never retained");
                 app.runs.stop_all();
             }
+        }
+    }
+
+    #[test]
+    fn retrying_a_refused_message_replaces_only_its_optimistic_feed_row() {
+        for with_picture_and_newer_draft in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let text = "Repeat these words";
+            let picture = directory.path().join("original.png");
+            std::fs::write(&picture, b"\x89PNG\r\n\x1a\n").unwrap();
+            let attachments = if with_picture_and_newer_draft { vec![picture.clone()] } else { Vec::new() };
+            let shown = [text.to_string(), prompt_box::attached_line(&attachments)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+            let ws = Workspace::create(directory.path(), "Notes", &shown, TargetRef::None).unwrap();
+            let files = ws.add_attachments(&attachments).unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            let mut starter = runs.starter();
+            let mut first = true;
+            app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                if first {
+                    first = false;
+                    return Err(craft_anything_engine::evidence::ToolError::invalid("Start refused.").with_remediation("Retry after setup."));
+                }
+                starter(hub, ws, opts)
+            }));
+            app.open_workspace(ws.clone());
+            settle_conversation(&mut app);
+            assert!(app.conversation_jobs.reading.is_none(), "a later read cannot hide a duplicate row in this regression");
+            app.deliver_observing(ws.clone(), text.into(), attachments.clone(), Ok(files), |app| {
+                if with_picture_and_newer_draft {
+                    app.state.project_input = "Newer draft".into();
+                    app.state.project_attachments = vec![directory.path().join("newer.png")];
+                }
+            });
+            let count = |app: &CraftApp| app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == shown)).count();
+            assert_eq!(count(&app), 1, "the rejected optimistic row is withdrawn, but the equal historical request stays");
+            assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, remediation, .. }
+                if message == "Start refused." && remediation.as_deref() == Some("Retry after setup."))));
+            assert!(runs.started().is_empty());
+            if with_picture_and_newer_draft {
+                assert_eq!(app.state.project_input, "Newer draft");
+                assert_eq!(app.state.project_attachments, [directory.path().join("newer.png")]);
+                assert_eq!(app.failed_messages.len(), 1, "the original request waits without replacing later typing");
+                // The person clears the newer draft before retrying the saved failed request.
+                app.state.project_input.clear();
+                app.state.project_attachments.clear();
+                app.restore_failed_message();
+            }
+            assert_eq!(app.state.project_input, text);
+            assert_eq!(app.state.project_attachments, attachments);
+            let job = app.jobs.next_id();
+            app.send_message();
+            if with_picture_and_newer_draft {
+                let copied = wait_for_job(&mut app, job);
+                app.handle_done(copied);
+            }
+            assert_eq!(runs.started(), std::slice::from_ref(&ws.root));
+            assert_eq!(count(&app), 2, "the historical request and the accepted retry each appear once");
+            assert!(
+                app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, remediation, .. }
+                if message == "Start refused." && remediation.as_deref() == Some("Retry after setup."))),
+                "retry keeps the earlier error detail"
+            );
+            assert!(app.failed_messages.is_empty());
+            assert!(app.state.project_input.is_empty());
+            assert!(app.state.project_attachments.is_empty());
+            app.runs.stop_all();
         }
     }
 
@@ -4115,6 +4252,134 @@ mod tests {
             assert_eq!(seen.len(), 2, "the waiting note starts a follow-up");
             assert_eq!(seen[1].0.as_deref(), Some(left.text.as_str()));
             assert_eq!(seen[1].1, [rebuild::notes::Carried { id, note: left }]);
+        }
+    }
+
+    #[test]
+    fn a_rejected_note_handoff_keeps_memory_only_notes_for_retry() {
+        use craft_anything_platform::sync::Mutex;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (opened, queued) in [(true, false), (false, false), (false, true)] {
+            for missing_builder in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let ws = Workspace::create(directory.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+                let runs = rebuild::StandIns::new();
+                let mut app = app_with_runs(&runs);
+                let mut starter = runs.starter();
+                let rejected = Arc::new(AtomicBool::new(true));
+                let reject = rejected.clone();
+                let seen = Arc::new(Mutex::new(Vec::<RunOptions>::new()));
+                let requests = seen.clone();
+                let root = ws.root.clone();
+                app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                    if ws.root == root && opts.message.is_some() && reject.load(Ordering::SeqCst) {
+                        return Err(craft_anything_engine::evidence::ToolError::invalid("Follow-up refused."));
+                    }
+                    if ws.root == root {
+                        requests.lock().unwrap().push(opts.clone());
+                    }
+                    starter(hub, ws, opts)
+                }));
+                if opened {
+                    app.open_workspace(ws.clone());
+                    settle_conversation(&mut app);
+                    app.state.project_input = "A newer unsent draft".into();
+                }
+                app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+                let notes_dir = rebuild::notes::notes_dir(&ws.inbox_dir());
+                std::fs::write(&notes_dir, b"cannot create a handover directory here").unwrap();
+                let run = app.runs.get(&ws.root).unwrap();
+                let before = run.started();
+                for (text, shown, picture) in [("First exact request", "First words", "first.png"), ("Second exact request", "Second words", "second.png")] {
+                    let pictures = vec![ws.root.join(picture)];
+                    let id = run.add_note(text.into(), shown.into(), pictures.clone());
+                    app.drafts.insert(id, Draft { root: ws.root.clone(), text: shown.into(), attachments: pictures });
+                }
+                let expected: Vec<_> = run.waiting().iter().map(rebuild::notes::Carried::from).collect();
+                std::fs::remove_file(&notes_dir).unwrap();
+                std::fs::create_dir(&notes_dir).unwrap();
+                assert!(std::fs::read_dir(&notes_dir).unwrap().next().is_none(), "both failed handover writes left only the in-memory notes");
+                run.add_note("Already delivered by the hook".into(), "Already delivered".into(), Vec::new());
+                assert_eq!(rebuild::notes::claim(&notes_dir), ["Already delivered by the hook"]);
+                let backend_state = missing_builder.then(|| (std::mem::take(&mut app.backends), app.detected.take()));
+                if missing_builder {
+                    assert!(!app.can_build());
+                }
+                assert!(runs.finish(&ws.root));
+                app.poll_run();
+                let retained = app.runs.get(&ws.root).unwrap();
+                assert_eq!(retained.started(), before, "a rejected handoff keeps its original run");
+                assert_eq!(
+                    retained.try_pending_notes().unwrap().iter().map(rebuild::notes::Carried::from).collect::<Vec<_>>(),
+                    expected,
+                    "the exact ids, order, timestamps and pictures survive; a hook-delivered note is excluded"
+                );
+                assert!(expected.iter().all(|note| app.drafts.contains_key(&note.id)), "failed handoff leaves the original drafts recoverable");
+                assert_eq!(seen.lock().unwrap().len(), 1, "only the initial run was accepted");
+                if opened {
+                    assert_eq!(app.state.project_input, "A newer unsent draft");
+                }
+                if let Some((backends, detected)) = backend_state {
+                    app.backends = backends;
+                    app.detected = detected;
+                }
+                if !opened {
+                    app.open_workspace(ws.clone());
+                    settle_conversation(&mut app);
+                }
+                let blocker = if queued {
+                    let blocker = Workspace::create(directory.path(), "Blocker", "Another project", TargetRef::None).unwrap();
+                    app.runs.start(&app.hub, blocker.clone(), RunOptions::default()).unwrap();
+                    Some(blocker)
+                } else {
+                    rejected.store(false, Ordering::SeqCst);
+                    None
+                };
+                let later = missing_builder.then_some("Also add search");
+                if let Some(later) = later {
+                    app.follow_up(Some(later.into()));
+                } else {
+                    app.continue_build();
+                }
+                if let Some(blocker) = blocker {
+                    assert_eq!(app.queue_position(), Some(1));
+                    assert!(app.runs.get(&ws.root).unwrap().waiting().is_empty(), "the accepted queue now owns the exact handoff");
+                    assert!(expected.iter().all(|note| !app.drafts.contains_key(&note.id)));
+                    runs.finish(&blocker.root);
+                    app.poll_run();
+                    assert_eq!(app.queue_position(), None);
+                    assert!(ws.inbox_dir().join("queued-request.json").is_file(), "a refused queued start retains the accepted handoff on disk");
+                    rejected.store(false, Ordering::SeqCst);
+                    app.continue_build();
+                }
+                let accepted = seen.lock().unwrap().last().unwrap().clone();
+                let message = expected.iter().map(|note| note.note.text.as_str()).chain(later).collect::<Vec<_>>().join("\n\n");
+                let shown = expected.iter().map(|note| note.note.shown.as_str()).chain(later).collect::<Vec<_>>().join("\n\n");
+                assert_eq!(accepted.message.as_deref(), Some(message.as_str()));
+                assert_eq!(accepted.shown.as_deref(), Some(shown.as_str()));
+                assert_eq!(accepted.shown_pictures, expected.iter().flat_map(|note| note.note.pictures.clone()).collect::<Vec<_>>());
+                assert_eq!(accepted.carried_notes, expected, "Continue and queued recovery carry each original note once");
+                assert_eq!(
+                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == shown)).count(),
+                    1,
+                    "the successfully adopted request is shown without reopening the project"
+                );
+                assert_eq!(
+                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(_))).count(),
+                    2,
+                    "only the initial request and this handoff remain"
+                );
+                if opened {
+                    assert_eq!(app.state.project_input, "A newer unsent draft");
+                    if !missing_builder {
+                        assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message == "Follow-up refused.")));
+                    }
+                }
+                assert!(app.open_run().unwrap().is_running());
+                assert!(app.drafts.is_empty());
+                app.runs.stop_all();
+            }
         }
     }
 

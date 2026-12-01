@@ -294,6 +294,155 @@ fn the_last_claimed_notes_are_acknowledged_when_no_prompt_remains() {
 }
 
 #[test]
+fn a_ready_run_finishes_the_last_busy_hook_acknowledgement_and_can_still_stop() {
+    use crate::agent::tests::Scripted;
+    use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+    use craft_anything_engine::questions::{self, AskedQuestion};
+    use craft_anything_engine::workspace::WebsiteLanguage;
+
+    struct LastNoteCheck {
+        notes: Arc<Mutex<Vec<Note>>>,
+        note: Note,
+    }
+    impl Check for LastNoteCheck {
+        fn id(&self) -> &'static str {
+            "last-note"
+        }
+        fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+            let dir = notes::notes_dir(&cx.ws.inbox_dir());
+            let left = notes::Carried::from(&self.note);
+            notes::hand_over(&dir, self.note.id, &self.note.text, Some(&left.note))?;
+            self.notes.lock().unwrap().push(self.note.clone());
+            assert_eq!(notes::claim(&dir), [self.note.text.clone()]);
+            Ok(CheckResult::new(self.id(), cx.round, true, "The build works."))
+        }
+    }
+    struct LastNoteKind {
+        notes: Arc<Mutex<Vec<Note>>>,
+        note: Note,
+        busy_once: AtomicBool,
+        held: Mutex<Option<craft_anything_engine::workspace::ProjectGuard>>,
+        finishing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl TargetKind for LastNoteKind {
+        fn id(&self) -> &'static str {
+            "last-note-kind"
+        }
+        fn words(&self) -> KindWords {
+            kind("website").words()
+        }
+        fn detect(&self, _: &DetectCx) -> Option<u32> {
+            Some(u32::MAX)
+        }
+        fn default_stack(&self, _: &DetectCx) -> &'static str {
+            "Rust (console)"
+        }
+        fn goal(&self) -> &'static str {
+            "a website"
+        }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
+            if self.held.lock().unwrap().is_some()
+                && let Some(tx) = self.finishing.lock().unwrap().take()
+            {
+                tx.send(()).unwrap();
+            }
+            vec![Box::new(LastNoteCheck { notes: self.notes.clone(), note: self.note.clone() })]
+        }
+        fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+            if requests.contains(&self.note.shown.as_str()) && self.busy_once.swap(false, Ordering::SeqCst) {
+                *self.held.lock().unwrap() = Some(ws.identity()?.reserve_exclusive()?);
+            }
+            kind("website").record_requests(ws, requests)
+        }
+    }
+
+    for stopped in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.capture_dir()).unwrap();
+        ws.manifest.stack = "Rust (console)".into();
+        ws.manifest.capture_deep = Some(false);
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
+        let asked = AskedQuestion { deep: false, ..AskedQuestion::new("What should stay?".into(), "The layout.".into(), true, "Fixture".into(), None, 0) };
+        questions::add(&ws, asked.clone()).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let stop = worker.stop.clone();
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let (tx, ready) = std::sync::mpsc::channel();
+        let last = Arc::new(LastNoteKind {
+            notes: worker.notes.clone(),
+            note: Note {
+                id: 901,
+                text: "Translate the site into German".into(),
+                shown: "Translate the site into German".into(),
+                pictures: Vec::new(),
+                questions: vec![asked],
+                added: std::time::SystemTime::now(),
+            },
+            busy_once: AtomicBool::new(true),
+            held: Mutex::new(None),
+            finishing: Mutex::new(Some(tx)),
+        });
+        let seen = Arc::default();
+        let slot = ModelSlot {
+            name: "Scripted".into(),
+            model: Box::new(Scripted { turns: Default::default(), seen: Arc::clone(&seen) }),
+            local: true,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+        let entry = crate::BackendEntry {
+            config: crate::BackendConfig {
+                name: "Scripted".into(),
+                kind: BackendKind::OpenaiCompatible,
+                model: "scripted".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: Default::default(),
+        };
+        let mut opts = RunOptions::default();
+        opts.kinds.register(last.clone());
+        let (result, worker, ws) = std::thread::scope(|scope| {
+            let running = scope.spawn(move || {
+                let result = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory { in_mode: true, elsewhere: false }, &opts);
+                (result, worker, ws)
+            });
+            let finishing = ready.recv_timeout(Duration::from_secs(15));
+            if stopped || finishing.is_err() {
+                stop.cancel();
+            }
+            drop(last.held.lock().unwrap().take());
+            let result = running.join().unwrap();
+            finishing.expect("the final no-prompt acknowledgement must meet the copy reservation");
+            result
+        });
+        assert!(seen.lock().unwrap().is_empty(), "a hook-delivered note never starts another prompt");
+        assert!(worker.notes.lock().unwrap().is_empty());
+        assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+        if stopped {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+            assert_ne!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+            assert_eq!(questions::untold(&ws, false).is_empty(), worker.pending_read.is_empty(), "an acknowledgement may finish while cancellation waits");
+        } else {
+            result.unwrap();
+            assert!(worker.pending_read.is_empty(), "success cannot drop the last deferred acknowledgement");
+            assert!(questions::untold(&ws, false).is_empty());
+            assert!(!notes::was_read(&notes::notes_dir(&ws.inbox_dir()), 901));
+            let saved = Workspace::open(&ws.root).unwrap();
+            assert_eq!(saved.manifest.status, Status::Ready);
+            assert_eq!(saved.manifest.website_language, Some(WebsiteLanguage::Requested { tag: "de".into() }));
+        }
+    }
+}
+
+#[test]
 fn older_hook_settings_finish_before_a_newer_prompt_including_busy_acknowledgement() {
     use craft_anything_engine::workspace::WebsiteLanguage;
 
@@ -361,6 +510,30 @@ fn older_hook_settings_finish_before_a_newer_prompt_including_busy_acknowledgeme
         drop(added);
         assert!(run.take_notes().is_empty());
     }
+}
+
+#[test]
+fn a_newer_prepared_note_survives_a_restart_after_an_older_hook_ack_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Pending notes", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    run.add_note("The earlier hook request".into(), "Earlier".into(), Vec::new());
+    let note_dir = notes::notes_dir(&ws.inbox_dir());
+    assert_eq!(notes::claim(&note_dir).len(), 1);
+    let newer = run.add_note("Keep the newer request".into(), "Newer".into(), vec![PathBuf::from("pictures/newer.png")]);
+    let expected = notes::Carried::from(run.waiting().iter().find(|note| note.id == newer).unwrap()).note;
+    let mut worker = notes_worker(&ws, &run);
+    let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request: true, held: Mutex::new(None) });
+    worker.self_check = Some((kind.clone(), 90.0));
+    let result = worker.added(&mut ws, false, true);
+    assert!(matches!(result, Err(error) if error.code == ErrorCode::TimedOut));
+    assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [newer]);
+    assert_eq!(worker.pending_read.len(), 1);
+    assert!(notes::claim(&note_dir).is_empty(), "the hook cannot steal a locally prepared request");
+    drop(kind.held.lock().unwrap().take());
+    drop(worker);
+    drop(run);
+    assert_eq!(notes::take_left(&note_dir, true), [expected], "closing the app must not lose an originally durable unaccepted request");
 }
 
 #[test]
@@ -500,6 +673,71 @@ fn cancellation_during_a_pre_submit_scan_preserves_the_unreceived_notes() {
 }
 
 #[test]
+fn cancellation_during_a_post_turn_scan_returns_the_accepted_notes_and_their_answers() {
+    use craft_anything_engine::questions::{self, AskedQuestion};
+
+    struct Empty {
+        sends: usize,
+    }
+    impl Conversation for Empty {
+        fn send(&mut self, _: &str) {
+            self.sends += 1;
+        }
+        fn last_turn_empty(&self) -> bool {
+            true
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            vec![AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Cancelled scan", "Build it", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    let asked = AskedQuestion { deep: false, ..AskedQuestion::new("What should stay?".into(), "The layout.".into(), true, "Fixture".into(), None, 0) };
+    questions::add(&ws, asked).unwrap();
+    let run = bare_run(&ws);
+    let id = run.add_note("Keep this request".into(), "Keep this request".into(), Vec::new());
+    let mut worker = notes_worker(&ws, &run);
+    let (tx, events) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+    let mut agent = Empty { sends: 0 };
+    let mut fingerprints = AppFingerprintCache::default();
+    let mut scans = 0;
+    let result = worker.builder_turn_scanning(&mut ws, &mut agent, &added.prompt, false, None, |ws, stop| {
+        scans += 1;
+        if scans == 2 {
+            stop.cancel();
+        }
+        fingerprints.scan(ws, stop)
+    });
+    if result.is_ok() {
+        questions::mark_told(&ws, &added.questions).unwrap();
+    }
+    assert_eq!(result.expect_err("a cancelled scan cannot masquerade as changed files").code, ErrorCode::Cancelled);
+    assert_eq!((scans, agent.sends), (2, 1), "the accepted empty turn is not retried after cancellation");
+    drop(added);
+    let returned = run.try_take_notes().unwrap();
+    assert_eq!(returned.iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
+    assert_eq!(returned[0].questions.len(), 1);
+    assert_eq!(questions::untold(&ws, false).len(), 1, "the caller cannot acknowledge answers after a cancelled turn");
+    assert!(run.waiting().is_empty());
+    assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+}
+
+#[test]
 fn two_empty_builder_attempts_return_prepared_notes_but_a_successful_retry_consumes_once() {
     #[derive(Clone, Copy)]
     enum Second {
@@ -625,6 +863,7 @@ fn refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted() {
         assert_eq!(closed.poll().iter().filter(|event| matches!(event, AgentEvent::Error { .. })).count(), 1);
         drop(added);
         assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [id], "a locally refused submission must keep its prepared notes");
+        assert!(notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.prompt.json")).is_file(), "the refused request also remains durable");
         assert!(!events.try_iter().any(|event| matches!(event, RunEvent::Note { .. })));
 
         let added = worker.added(&mut ws, false, true).unwrap().unwrap();
@@ -643,7 +882,79 @@ fn refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted() {
         assert_eq!(requests.try_recv().unwrap(), (!retry).then(|| added.prompt.clone()));
         drop(added);
         assert!(run.take_notes().is_empty(), "an accepted send or retry consumes its prepared batch");
+        assert!(notes::take_left(&notes::notes_dir(&ws.inbox_dir()), true).is_empty(), "an accepted send or retry cannot replay after restarting");
         assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+    }
+}
+
+#[test]
+fn local_acceptance_and_durable_receipts_share_the_copy_reservation() {
+    struct Accepted {
+        identity: craft_anything_engine::workspace::ProjectIdentity,
+        dir: PathBuf,
+        broken_receipt: Option<u64>,
+        sends: usize,
+    }
+    impl Conversation for Accepted {
+        fn send(&mut self, text: &str) {
+            self.try_send(text).unwrap();
+        }
+        fn try_send(&mut self, _: &str) -> Result<(), ToolError> {
+            self.sends += 1;
+            assert_eq!(self.sends, 1, "receipt failures cannot start a fresh conversation for an accepted prompt");
+            assert_eq!(self.identity.reserve_exclusive().err().expect("acceptance must still own the project reservation").code, ErrorCode::TimedOut);
+            if let Some(id) = self.broken_receipt {
+                std::fs::create_dir(self.dir.join(format!("{id}.read.json"))).unwrap();
+            }
+            Ok(())
+        }
+        fn session_lost(&self) -> bool {
+            self.broken_receipt.is_some()
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            let _copy = self.identity.reserve_exclusive().unwrap();
+            assert!(notes::take_left(&self.dir, true).is_empty(), "the first copy after acceptance cannot recover an accepted prompt");
+            vec![AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Acceptance", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        let first = run.add_note("The first request".into(), "First".into(), Vec::new());
+        run.add_note("The second request".into(), "Second".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        let note_dir = notes::notes_dir(&ws.inbox_dir());
+        let mut agent = Accepted { identity: ws.identity().unwrap().clone(), dir: note_dir.clone(), broken_receipt: damaged.then_some(first), sends: 0 };
+        let result = worker.turn_with_wait(&mut ws, &mut agent, &added.prompt, false, Some("Fresh context".into()), |_, _| panic!("no retry is due"));
+        if damaged {
+            assert!(result.is_err(), "the actual receipt error remains visible");
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(agent.sends, 1);
+        assert!(worker.accepted_in_turn, "acceptance survives a later receipt error");
+        drop(added);
+        assert!(run.try_take_notes().unwrap().is_empty(), "accepted notes cannot return to the unaccepted queue");
+        assert!(run.waiting().is_empty());
+        assert!(notes::take_left(&note_dir, true).is_empty(), "one failed receipt must not leave this or later accepted notes recoverable");
+        assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 2);
     }
 }
 
@@ -657,17 +968,20 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
     struct NoteDuringTurn {
         script: Scripted,
         notes: Arc<Mutex<Vec<Note>>>,
+        inbox: Inbox,
     }
     impl ChatModel for NoteDuringTurn {
         fn turn(&mut self, request: &TurnRequest<'_>, delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-            self.notes.lock().unwrap().push(Note {
+            let note = Note {
                 id: 901,
                 text: "The pending follow-up".into(),
                 shown: "The pending follow-up".into(),
                 pictures: Vec::new(),
                 questions: Vec::new(),
                 added: std::time::SystemTime::now(),
-            });
+            };
+            self.inbox.with_reservation(|inbox| notes::hand_over(&notes::notes_dir(inbox), note.id, &note.text, Some(&notes::Carried::from(&note).note)))?;
+            self.notes.lock().unwrap().push(note);
             self.script.turn(request, delta, stop)
         }
         fn model(&self) -> String {
@@ -727,6 +1041,7 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
                 seen: Arc::clone(&seen),
             },
             notes: worker.notes.clone(),
+            inbox: worker.inbox.clone(),
         };
         let slot = ModelSlot {
             name: "Scripted".into(),
@@ -764,6 +1079,8 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
             "pre-send failures must restore the prepared request"
         );
         assert!(!rx.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "a pre-send failure cannot publish a delivered-note event");
+        let expected = notes::Carried::from(&worker.notes.lock().unwrap()[0]).note;
+        assert_eq!(notes::take_left(&notes::notes_dir(&ws.inbox_dir()), true), [expected], "the originally durable request also survives closing the app");
     }
 }
 

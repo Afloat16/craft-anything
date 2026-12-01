@@ -7,6 +7,8 @@
 //! Notes nobody claimed still go in after the turn, as before. A note's file also keeps the
 //! person's own words ([`Left`]), so a note still waiting when the app closes isn't lost: the
 //! next run takes it as its own waiting note ([`take_left`]).
+//! A local prompt claims a durable note as `<id>.prompt.json` until its adapter accepts it;
+//! hooks cannot claim that name, while a later run can still recover an unaccepted prompt.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -22,6 +24,10 @@ fn pending(dir: &Path, id: u64) -> PathBuf {
 
 fn read(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id}.read.json"))
+}
+
+fn prompt(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.prompt.json"))
 }
 
 /// A note as the person sent it: what a later run sends if this one ends before handing it over.
@@ -71,16 +77,22 @@ fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         r => r?,
     };
-    let mut ids = Vec::new();
+    let mut files = Vec::new();
     for entry in entries {
-        if let Some(id) = entry?.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) {
-            ids.push(id);
+        let entry = entry?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".prompt.json").or_else(|| name.strip_suffix(".json")))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            files.push((id, entry.path()));
         }
     }
-    ids.sort_unstable();
+    files.sort_unstable();
     let mut notes = Vec::new();
-    for id in ids {
-        let bytes = std::fs::read(pending(dir, id))?;
+    for (id, path) in files {
+        let bytes = std::fs::read(path)?;
         let note = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok());
         notes.extend(note.filter(|l| !l.text.trim().is_empty() && !carried.iter().any(|c| c.id == id && c.note == *l)));
     }
@@ -120,17 +132,47 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
 
 /// Take a note back before the builder read it: true when it was still waiting.
 pub fn take_back(dir: &Path, id: u64) -> bool {
-    std::fs::remove_file(pending(dir, id)).is_ok()
+    std::fs::remove_file(pending(dir, id)).is_ok() || std::fs::remove_file(prompt(dir, id)).is_ok()
 }
 
-/// Claim a waiting note for the next prompt against the hook's atomic rename. A note with
-/// neither file is memory-only (its hand-over write failed); a read marker belongs to the hook.
+/// Claim a waiting note for the next prompt against the hook's atomic rename, retaining its
+/// durable contents until acceptance. A note without any file is memory-only (its hand-over
+/// write failed); a read marker belongs to the hook.
 /// An I/O error must not be mistaken for ownership while a pending file can still be claimed.
 pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
-    match std::fs::remove_file(pending(dir, id)) {
+    match std::fs::symlink_metadata(pending(dir, id)) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(craft_anything_evidence::ToolError::invalid("The waiting note isn't a regular file.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+    }
+    match std::fs::rename(pending(dir, id), prompt(dir, id)) {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => was_read_checked(dir, id).map(|claimed| !claimed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(prompt(dir, id)) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(craft_anything_evidence::ToolError::invalid("The prepared note isn't a regular file.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => was_read_checked(dir, id).map(|claimed| !claimed),
+            Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+        },
         Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+    }
+}
+
+/// Record local acceptance while the same project reservation still covers the send. A
+/// receipt left behind by failed cleanup cannot be recovered as another waiting request.
+pub(super) fn accept_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+    match std::fs::rename(prompt(dir, id), read(dir, id)) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(read(dir, id));
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            // The adapter already accepted this note. If a damaged receipt blocks its rename,
+            // remove the recoverable prompt rather than replaying the accepted request.
+            let _ = std::fs::remove_file(prompt(dir, id));
+            Err(craft_anything_evidence::ToolError::io(dir.display(), error))
+        }
     }
 }
 
@@ -153,6 +195,7 @@ pub(super) fn was_read_checked(dir: &Path, id: u64) -> Result<bool, craft_anythi
 pub fn forget(dir: &Path, id: u64) {
     let _ = std::fs::remove_file(pending(dir, id));
     let _ = std::fs::remove_file(read(dir, id));
+    let _ = std::fs::remove_file(prompt(dir, id));
 }
 
 /// Start a run with no notes left over from an earlier one (ids restart with the process).
@@ -280,6 +323,43 @@ mod tests {
         let changed = Left { pictures: vec![PathBuf::from("another-blue.png")], ..note };
         hand_over(&dir, 7, &changed.text, Some(&changed)).unwrap();
         assert_eq!(take_uncarried(&dir, &[carried]), [changed], "reusing an id must not discard different content");
+    }
+
+    #[test]
+    fn a_prepared_prompt_is_recoverable_until_accepted_or_taken_back() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        let note = Left {
+            text: "make it blue".into(),
+            shown: "Blue".into(),
+            pictures: vec![PathBuf::from("pictures/blue.png")],
+            added: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(7)),
+        };
+        for accepted in [false, true] {
+            hand_over(&dir, 7, "make it blue, including its answers", Some(&note)).unwrap();
+            assert!(take_for_prompt(&dir, 7).unwrap());
+            assert!(!pending(&dir, 7).exists());
+            assert!(prompt(&dir, 7).is_file());
+            assert!(claim(&dir).is_empty(), "a prepared prompt cannot also be read by the hook");
+            assert!(take_for_prompt(&dir, 7).unwrap(), "a refused prompt can be prepared again");
+            if accepted {
+                accept_prompt(&dir, 7).unwrap();
+                assert!(take_left(&dir, true).is_empty(), "accepted prompts never replay after a restart");
+            } else {
+                assert_eq!(take_left(&dir, true), [note.clone()], "a restart retains the exact unaccepted request");
+            }
+        }
+        hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
+        assert!(take_for_prompt(&dir, 7).unwrap());
+        assert!(take_back(&dir, 7));
+        assert!(take_left(&dir, true).is_empty(), "taking back a refused prompt removes its durable copy too");
+        hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
+        assert!(take_for_prompt(&dir, 7).unwrap());
+        forget(&dir, 7);
+        assert!(take_left(&dir, true).is_empty());
+        assert!(take_for_prompt(&dir, 8).unwrap(), "an initially memory-only note remains usable");
+        accept_prompt(&dir, 8).unwrap();
+        assert!(!dir.exists(), "acceptance does not invent a durable record for a memory-only note");
     }
 
     #[test]
