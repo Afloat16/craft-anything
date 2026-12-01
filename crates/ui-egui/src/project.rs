@@ -4802,7 +4802,7 @@ mod tests {
                 assert!(runs.finish(&ws.root));
                 app.poll_run();
                 assert_eq!(app.runs.active(), 0);
-                assert_eq!(app.runs.get(&ws.root).unwrap().try_pending_notes().unwrap(), [note.clone()]);
+                assert_eq!(app.runs.get(&ws.root).unwrap().try_pending_notes().unwrap(), std::slice::from_ref(&note));
                 app.backends = backends;
                 app.detected = detected;
                 app.read_conversation(&ws);
@@ -4832,13 +4832,13 @@ mod tests {
                 let expected = if new_message { "Exact retained request\n\nSame words" } else { "Exact retained request" };
                 assert_eq!(accepted.message.as_deref(), Some(expected), "display filtering cannot remove prompt content");
                 assert_eq!(accepted.carried_notes, [carried]);
-                assert_eq!(accepted.shown_pictures, [picture.clone()]);
+                assert_eq!(accepted.shown_pictures, std::slice::from_ref(&picture));
                 assert_eq!(accepted.carried_display.as_ref().unwrap().request, new_message.then(|| UserItem::Text("Same words".into())));
                 assert_eq!(app.open_run().unwrap().initial_user(), new_message.then(|| UserItem::Text("Same words".into())));
                 assert_eq!(seen.lock().unwrap().len(), 2, "one retry starts after the original run");
                 assert_eq!(users(&app.state.feed), 2 + usize::from(new_message), "only the genuinely new request adds a row");
                 assert_eq!(
-                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.pictures() == [picture.clone()])).count(),
+                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.pictures() == std::slice::from_ref(&picture))).count(),
                     1,
                     "the already displayed attachment is not replayed"
                 );
