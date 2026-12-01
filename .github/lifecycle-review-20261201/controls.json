@@ -1,0 +1,590 @@
+{
+  "schema_version": 1,
+  "source_parent": "9350fa047c49b8bf8cc1ec58e71d0cc261b344c8",
+  "description": "Exact reviewed production mutations. Positive-only cases remain in positives. No local Rust run is claimed.",
+  "positives": [
+    {
+      "id": "engine-nested-reference-copy",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::reference_copies_recheck_a_nested_projects_retained_reservation",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "cfg(unix) fixture deletes an ancestor while the child handle is held"
+    },
+    {
+      "id": "engine-progress-fifo",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::progress::tests::a_named_pipe_progress_record_does_not_hold_the_project_reservation",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "Unix named pipe fixture"
+    },
+    {
+      "id": "engine-terminal-name-reuse",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::automatic_creation_reuses_only_empty_terminal_shells",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "engine-unknown-lock-permissions",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "workspace::tests::inspecting_an_unknown_inbox_does_not_change_its_lock_permissions",
+      "platforms": [
+        "linux"
+      ],
+      "windows_skip_reason": "Unix permission bits and PermissionsExt"
+    },
+    {
+      "id": "other-clean_room",
+      "crate": "craft-anything-engine",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "tools::interaction_tools::tests::clean_room_refuses_a_stale_bound_inbox_but_keeps_standalone_web_access",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-app_owner",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::attached_app_evidence_keeps_its_owner_when_the_question_inbox_belongs_elsewhere",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-notes_poll",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::a_busy_note_poll_keeps_waiting_notes_and_a_deleted_owner_still_fails",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-notes_requests",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::note_relay_defers_a_copy_started_after_polling_without_consuming_or_replaying_notes",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-run_attach",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::startup_rejects_replacement_before_attach_and_before_app_creation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-usage_busy",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::usage_retains_a_busy_turn_once_and_never_replays_it_into_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-usage_stop",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tests::lifecycle_followup::stopping_a_busy_usage_flush_ends_its_wait_without_acknowledging_the_sample",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-explicit_project_check",
+      "crate": "craft-anything-ai",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "rebuild::tools::tests::a_stale_default_does_not_block_a_check_for_an_explicit_different_project",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-mcp_evidence",
+      "crate": "craft-anything-mcp",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "tests::a_bound_investigation_refuses_stale_evidence_but_standalone_records",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "other-mcp_startup",
+      "crate": "craft-anything-cli",
+      "target_args": [
+        "--bin",
+        "craft-anything-cli"
+      ],
+      "selector": "lifecycle_tests::mcp_startup_rechecks_the_captured_owner_before_opening_an_investigation",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-deferred_picture_identity",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::a_deferred_picture_check_cannot_send_or_finish_a_replacements_check",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-failed_delivery_draft",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::a_failed_delivery_keeps_its_request_without_overwriting_a_newer_draft",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-noncanonical_deferred_picture",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::a_waiting_send_stays_with_its_project_when_another_opens",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    },
+    {
+      "id": "ui-reference_picture_identity",
+      "crate": "craft-anything-ui-egui",
+      "target_args": [
+        "--lib"
+      ],
+      "selector": "project::tests::checked_reference_pictures_and_pastes_cannot_reach_a_replacement",
+      "platforms": [
+        "linux",
+        "windows"
+      ]
+    }
+  ],
+  "controls": [
+    {
+      "id": "engine-terminal-name-reuse",
+      "positive_id": "engine-terminal-name-reuse",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "deleting an empty project frees its automatic name"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace.rs",
+          "before": "        if std::fs::symlink_metadata(&root).is_ok_and(|metadata| lifecycle::ordinary_directory(&metadata))\n            && lifecycle::entry_exists(&root.join(MANIFEST)).is_ok_and(|exists| !exists)\n            && let Ok(mut guard) = ProjectGuard::terminal_shell(&root)\n            && matches!(folder_state_except_reservation(&root, true), Ok(FolderState::Empty))\n        {\n            // Claim the next incarnation while still holding the surviving coordination lock.\n            guard.begin(manifest)?;\n            return Ok((root, guard));\n        }\n",
+          "after": ""
+        }
+      ]
+    },
+    {
+      "id": "engine-unknown-lock-permissions",
+      "positive_id": "engine-unknown-lock-permissions",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "assertion `left == right` failed",
+        "left: 384",
+        "right: 420"
+      ],
+      "edits": [
+        {
+          "file": "crates/platform/src/fs.rs",
+          "before": "    if !metadata.is_file() || metadata.file_type().is_symlink() {\n        return Err(invalid());\n    }\n    Ok(file)",
+          "after": "    if !metadata.is_file() || metadata.file_type().is_symlink() {\n        return Err(invalid());\n    }\n    #[cfg(unix)]\n    {\n        use std::os::unix::fs::PermissionsExt as _;\n        file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|error| ToolError::io(path.display(), error))?;\n    }\n    Ok(file)"
+        }
+      ]
+    },
+    {
+      "id": "engine-progress-fifo",
+      "positive_id": "engine-progress-fifo",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a progress FIFO must be refused without blocking saves or deletion"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace/progress.rs",
+          "before": "        let bytes = match craft_anything_platform::fs::read_file_capped(&path, MAX_RECORD_BYTES) {\n            Ok(bytes) => bytes,\n            Err(error) if error.code == ErrorCode::NotFound => return Ok(Self::default()),\n            Err(error) => return Err(error),\n        };\n",
+          "after": "        let file = match std::fs::File::open(&path) {\n            Ok(f) => f,\n            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),\n            Err(e) => return Err(ToolError::io(path.display(), e)),\n        };\n        let mut bytes = Vec::new();\n        file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes).map_err(|e| ToolError::io(path.display(), e))?;\n        if bytes.len() as u64 > MAX_RECORD_BYTES {\n            return Err(ToolError::new(ErrorCode::OverLimit, format!(\"{BUILD_PROGRESS_FILE} is too large to read.\")));\n        }\n"
+        }
+      ]
+    },
+    {
+      "id": "engine-nested-reference-copy",
+      "positive_id": "engine-nested-reference-copy",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "called `Result::unwrap_err()` on an `Ok` value"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/workspace.rs",
+          "before": "fn copy_pictures(dir: &Path, files: &[PathBuf], check: &dyn Fn() -> Result<(), ToolError>) -> Result<Vec<PathBuf>, ToolError> {\n    // Check the whole list first: a mixed add must not leave the valid pictures half-copied when\n    // one is too large.\n    if let Some(f) = files.iter().find(|f| picture_too_large(f)) {\n        return Err(attachment_refusal(f));\n    }\n    check()?;\n    std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;\n    let mut next = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);\n    let mut added = Vec::new();\n    for f in files {\n        if !attachable_picture(f) {\n            continue;\n        }\n        next += 1;\n        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or(\"png\").to_ascii_lowercase();\n        let to = dir.join(format!(\"picture-{next}.{ext}\"));\n        check()?;\n        std::fs::copy(f, &to).map_err(|e| ToolError::io(to.display(), e))?;\n        added.push(to);\n    }\n    Ok(added)\n}\n",
+          "after": "fn copy_pictures(dir: &Path, files: &[PathBuf], _check: &dyn Fn() -> Result<(), ToolError>) -> Result<Vec<PathBuf>, ToolError> {\n    // Check the whole list first: a mixed add must not leave the valid pictures half-copied when\n    // one is too large.\n    if let Some(f) = files.iter().find(|f| picture_too_large(f)) {\n        return Err(attachment_refusal(f));\n    }\n    std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;\n    let mut next = pictures_in(dir).iter().map(|p| picture_number(p)).max().unwrap_or(0);\n    let mut added = Vec::new();\n    for f in files {\n        if !attachable_picture(f) {\n            continue;\n        }\n        next += 1;\n        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or(\"png\").to_ascii_lowercase();\n        let to = dir.join(format!(\"picture-{next}.{ext}\"));\n        std::fs::copy(f, &to).map_err(|e| ToolError::io(to.display(), e))?;\n        added.push(to);\n    }\n    Ok(added)\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "ui-deferred_picture_identity",
+      "positive_id": "ui-deferred_picture_identity",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the old completion must not consume the replacement's pending Send"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "    pub(crate) fn pictures_checked(&mut self, files: Vec<PathBuf>, refused: Option<String>, target: PictureTarget) {\n",
+          "after": "    pub(crate) fn pictures_checked(&mut self, files: Vec<PathBuf>, refused: Option<String>, target: PictureTarget) {\n        let target = match target {\n            PictureTarget::Attach(Some(project)) => {\n                let current = self.workspace.as_ref().filter(|ws| ws.identity().is_ok_and(|current| current.root() == project.root())).and_then(|ws| ws.identity().ok().cloned());\n                PictureTarget::Attach(Some(current.unwrap_or(project)))\n            }\n            other => other,\n        };\n"
+        }
+      ]
+    },
+    {
+      "id": "ui-reference_picture_identity",
+      "positive_id": "ui-reference_picture_identity",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the old completion must not schedule a copy into the replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "                let ws = self.workspace.clone().filter(|ws| ws.identity().is_ok_and(|current| current == identity));",
+          "after": "                let ws = self.workspace.clone().filter(|ws| ws.identity().is_ok_and(|current| current.root() == identity.root()));"
+        }
+      ]
+    },
+    {
+      "id": "ui-pasted_picture_identity",
+      "positive_id": "ui-reference_picture_identity",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "assertion failed: app.state.project_attachments.is_empty()"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "        let showing = |project: &ProjectIdentity| {\n            self.state.screen == Screen::Project\n                && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|identity| identity == project))\n                && project.check_read(project.root()).is_ok()\n        };",
+          "after": "        let showing = |project: &ProjectIdentity| {\n            self.state.screen == Screen::Project && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|identity| identity.root() == project.root()))\n        };"
+        }
+      ]
+    },
+    {
+      "id": "ui-failed_delivery_draft",
+      "positive_id": "ui-failed_delivery_draft",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the failed request remains available to retry"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "        if let Err(error) = ws.reload() {\n            self.keep_failed_message(&ws, text, attachments);\n            return self.toast(error.message, true);\n        }",
+          "after": "        if let Err(error) = ws.reload() {\n            return self.toast(error.message, true);\n        }"
+        }
+      ]
+    },
+    {
+      "id": "ui-explicit_project_check",
+      "positive_id": "ui-explicit_project_check",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the explicit destination receives its check despite the stale default"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/tools.rs",
+          "before": "    let bound = ctx.session.ext.get::<InboxDir>();\n    let ws = if let Some(project) = p.project {\n        let ws = open(&project)?;\n        // An explicitly different project does not depend on the default project's current\n        // manifest. Compare the retained identity before trying to read that default again.\n        match bound.map(|dir| dir.inbox.project_identity()).transpose()?.flatten() {\n            Some(identity) if identity.root() == ws.identity()?.root() => identity.workspace()?,\n            _ => ws,\n        }\n    } else {\n        bound\n            .map(|dir| dir.inbox.workspace())\n            .transpose()?\n            .flatten()\n            .ok_or_else(|| ToolError::invalid(\"No project given.\").with_remediation(\"Pass project: the project's folder (it holds craft.json).\"))?\n    };",
+          "after": "    let bound = ctx.session.ext.get::<InboxDir>().map(|dir| dir.inbox.workspace()).transpose()?.flatten();\n    let ws = if let Some(project) = p.project {\n        let ws = open(&project)?;\n        match bound {\n            Some(bound) if bound.identity()?.root() == ws.identity()?.root() => bound,\n            _ => ws,\n        }\n    } else {\n        bound.ok_or_else(|| ToolError::invalid(\"No project given.\").with_remediation(\"Pass project: the project's folder (it holds craft.json).\"))?\n    };"
+        }
+      ]
+    },
+    {
+      "id": "ui-noncanonical_deferred_picture",
+      "positive_id": "ui-noncanonical_deferred_picture",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the message waits for its noncanonical project's picture check"
+      ],
+      "edits": [
+        {
+          "file": "crates/ui-egui/src/project.rs",
+          "before": "        if let Some((project, left)) = self.pending_attach_checks.get(identity.root())",
+          "after": "        if let Some((project, left)) = self.pending_attach_checks.get(&ws.root)"
+        }
+      ]
+    },
+    {
+      "id": "other-mcp_startup",
+      "positive_id": "other-mcp_startup",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "MCP startup must reject the captured owner's replacement"
+      ],
+      "edits": [
+        {
+          "file": "apps/craft-anything-cli/src/main.rs",
+          "before": "fn with_mcp_inbox<T>(inbox: Option<&craft_anything_engine::inbox::InboxDir>, start: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {\n    match inbox {\n        Some(bound) => bound.inbox.with_reservation(|_| start()),\n        None => start(),\n    }\n",
+          "after": "fn with_mcp_inbox<T>(inbox: Option<&craft_anything_engine::inbox::InboxDir>, start: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {\n    match inbox {\n        Some(_bound) => start(),\n        None => start(),\n    }\n"
+        }
+      ]
+    },
+    {
+      "id": "other-mcp_evidence",
+      "positive_id": "other-mcp_evidence",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "stale MCP evidence must not reach the replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/session.rs",
+          "before": "    pub fn record(&mut self, ev: Evidence) -> Result<(), ToolError> {\n        if let Some(project) = &self.project {\n            let owner = self.owner_of(project)?;\n            let _project = owner.as_ref().map(crate::workspace::ProjectIdentity::reserve).transpose()?;\n            project.store_evidence(&ev)?;\n        }\n",
+          "after": "    pub fn record(&mut self, ev: Evidence) -> Result<(), ToolError> {\n        if let Some(project) = &self.project {\n            project.store_evidence(&ev)?;\n        }\n"
+        }
+      ]
+    },
+    {
+      "id": "other-run_attach",
+      "positive_id": "other-run_attach",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "startup attach must reject a replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "    /// working in the app's session beside it would post its questions to this project (#943).\n    fn attach(&self, ws: &Workspace) -> Result<(), ToolError> {\n        let _project = ws.reserve()?;\n        let dir = ws.investigation_dir();\n        let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;\n",
+          "after": "    /// working in the app's session beside it would post its questions to this project (#943).\n    fn attach(&self, ws: &Workspace) -> Result<(), ToolError> {\n        // Control: the old startup did not reserve its captured workspace.\n        let dir = ws.investigation_dir();\n        let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;\n"
+        }
+      ]
+    },
+    {
+      "id": "other-run_app_creation",
+      "positive_id": "other-run_attach",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "app directory creation must reject a replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "\nfn create_app_dir(ws: &Workspace) -> Result<(), ToolError> {\n    let _project = ws.reserve()?;\n    std::fs::create_dir_all(ws.app_dir()).map_err(|e| ToolError::io(ws.app_dir().display(), e))\n}\n",
+          "after": "\nfn create_app_dir(ws: &Workspace) -> Result<(), ToolError> {\n    // Control: the old app-directory creation did not reserve its workspace.\n    std::fs::create_dir_all(ws.app_dir()).map_err(|e| ToolError::io(ws.app_dir().display(), e))\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "other-app_owner",
+      "positive_id": "other-app_owner",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the app's captured investigation must reject a replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "            let mut session = app.session();\n            session.open_project(project.clone())?;\n            session.bind_project_owner(ws.identity()?);\n        }\n        let mut s = self.engine.session();\n",
+          "after": "            let mut session = app.session();\n            session.open_project(project.clone())?;\n        }\n        let mut s = self.engine.session();\n"
+        }
+      ]
+    },
+    {
+      "id": "other-app_refresh",
+      "positive_id": "other-app_owner",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the app's captured investigation must reject a replacement"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "fn refresh_investigation(session: &mut craft_anything_engine::Session, ws: &Workspace) {\n    let project = session.project.clone().filter(|project| project.root == ws.investigation_dir());\n    if project.is_some()\n        && let Err(error) = session.refresh_project()\n    {\n        log::warn!(\"Couldn't refresh the investigation: {}\", error.message);\n",
+          "after": "fn refresh_investigation(session: &mut craft_anything_engine::Session, ws: &Workspace) {\n    let project = session.project.clone().filter(|project| project.root == ws.investigation_dir());\n    if let Some(project) = project\n        && let Err(error) = session.open_project(project)\n    {\n        log::warn!(\"Couldn't refresh the investigation: {}\", error.message);\n"
+        }
+      ]
+    },
+    {
+      "id": "other-clean_room",
+      "positive_id": "other-clean_room",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "Clean room must reject a deleted project identity"
+      ],
+      "edits": [
+        {
+          "file": "crates/engine/src/tools/interaction_tools.rs",
+          "before": "fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool, waiting: &mut dyn FnMut()) -> Result<Result<(), String>, ToolError> {\n    let ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from } = approval;\n    let mut ws = match inbox.as_ref().map(Inbox::workspace).transpose() {\n        Ok(workspace) => workspace.flatten(),\n        Err(error) if clean_room => return Ok(Err(format!(\"Clean room: the project's rules could not be read. {}\", error.message))),\n        Err(_) => None,\n    };\n    if clean_room && let Some(why) = off_limits(ws.as_ref(), tool, input) {\n        return Ok(Err(why));\n",
+          "after": "fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool, waiting: &mut dyn FnMut()) -> Result<Result<(), String>, ToolError> {\n    let ApprovalRequest { inbox, auto_mode, clean_room, tool, input, from } = approval;\n    let mut ws = inbox.as_ref().and_then(workspace_of);\n    if clean_room && let Some(why) = off_limits(ws.as_ref(), tool, input) {\n        return Ok(Err(why));\n"
+        }
+      ]
+    },
+    {
+      "id": "other-usage_busy",
+      "positive_id": "other-usage_busy",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "the reported sample waits for the source reservation"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "\n    fn flush(&mut self) -> Result<(), ToolError> {\n        ProjectUsage::update_project(&self.identity, |usage| {\n            usage.work_ms = usage.work_ms.saturating_add(self.pending.work_ms);\n            usage.input_tokens = usage.input_tokens.saturating_add(self.pending.input_tokens);\n",
+          "after": "\n    fn flush(&mut self) -> Result<(), ToolError> {\n        let saved = ProjectUsage::update_project(&self.identity, |usage| {\n            usage.work_ms = usage.work_ms.saturating_add(self.pending.work_ms);\n            usage.input_tokens = usage.input_tokens.saturating_add(self.pending.input_tokens);\n"
+        },
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "            usage.api_billed_usd += self.pending.api_billed_usd;\n            usage.priced |= self.pending.priced;\n        })?;\n        self.pending = ProjectUsage::default();\n        Ok(())\n    }\n}\n",
+          "after": "            usage.api_billed_usd += self.pending.api_billed_usd;\n            usage.priced |= self.pending.priced;\n        });\n        self.pending = ProjectUsage::default();\n        saved\n    }\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "other-notes_poll",
+      "positive_id": "other-notes_poll",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "busy initial note polling must defer without stopping the build"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "        let mut read: Vec<Note> = {\n            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);\n            let _project = match ws.reserve() {\n                Ok(project) => project,\n                Err(error) if error.code == ErrorCode::TimedOut => return Ok(()),\n                Err(error) => return Err(error),\n            };\n            let (read, waiting) = std::mem::take(&mut *notes).into_iter().partition(|n| notes::was_read(&dir, n.id));\n            *notes = waiting;\n",
+          "after": "        let mut read: Vec<Note> = {\n            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);\n            let _project = ws.reserve()?;\n            let (read, waiting) = std::mem::take(&mut *notes).into_iter().partition(|n| notes::was_read(&dir, n.id));\n            *notes = waiting;\n"
+        }
+      ]
+    },
+    {
+      "id": "other-notes_requests",
+      "positive_id": "other-notes_requests",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a copy begun after note polling must defer without stopping the build"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "                read.append(&mut *waiting);\n                *waiting = read;\n                return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };\n            }\n        }\n",
+          "after": "                read.append(&mut *waiting);\n                *waiting = read;\n                return Err(error);\n            }\n        }\n"
+        }
+      ]
+    },
+    {
+      "id": "other-notes_forget",
+      "positive_id": "other-notes_requests",
+      "platforms": [
+        "linux"
+      ],
+      "expected_failure_all": [
+        "a copy begun after note polling must defer without stopping the build"
+      ],
+      "edits": [
+        {
+          "file": "crates/ai/src/rebuild/mod.rs",
+          "before": "            }) {\n                self.notes.lock().unwrap_or_else(PoisonError::into_inner).splice(0..0, std::iter::once(n).chain(read));\n                return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };\n            }\n            self.taken_in_turn.push(n.clone());\n",
+          "after": "            }) {\n                self.notes.lock().unwrap_or_else(PoisonError::into_inner).splice(0..0, std::iter::once(n).chain(read));\n                return Err(error);\n            }\n            self.taken_in_turn.push(n.clone());\n"
+        }
+      ]
+    }
+  ]
+}
