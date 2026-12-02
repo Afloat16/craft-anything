@@ -364,7 +364,11 @@ pub(super) fn save_continued(ws: &Workspace, opts: &RunOptions, expected: Option
     })
 }
 
-fn save_checked(ws: &Workspace, saved: Option<QueuedRequest>, check_current: impl FnOnce(Option<&QueuedRequest>) -> Result<(), ToolError>) -> Result<(), ToolError> {
+fn save_checked(
+    ws: &Workspace,
+    saved: Option<QueuedRequest>,
+    check_current: impl FnOnce(Option<&QueuedRequest>) -> Result<(), ToolError>,
+) -> Result<(), ToolError> {
     if let Some(saved) = &saved {
         check_parts(saved)?;
     }

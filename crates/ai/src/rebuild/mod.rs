@@ -548,9 +548,8 @@ impl RebuildRun {
 
     fn restore_waiting(&self, left: Vec<notes::Waiting>) -> Result<(), ToolError> {
         for saved in left {
-            let origin = saved.original.or(saved.returned).or_else(|| {
-                saved.note.added.is_none().then(|| notes::Carried { id: saved.id, note: saved.note.clone() })
-            });
+            let origin =
+                saved.original.or(saved.returned).or_else(|| saved.note.added.is_none().then(|| notes::Carried { id: saved.id, note: saved.note.clone() }));
             let n = saved.note;
             let note = Note {
                 id: saved.id,

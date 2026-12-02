@@ -939,11 +939,8 @@ mod tests {
         let expected = queued_request::restore(&ws, &mut continued).unwrap();
         let retained = retained_note(41, 20, "Keep this retained note");
         include_pending_notes(&mut continued, std::slice::from_ref(&retained), false, &[]);
-        let later = RunOptions {
-            message: Some("Another window's request B".into()),
-            asked: std::time::UNIX_EPOCH + Duration::from_secs(30),
-            ..Default::default()
-        };
+        let later =
+            RunOptions { message: Some("Another window's request B".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(30), ..Default::default() };
         queued_request::save(&ws, &later).unwrap();
         let record = ws.inbox_dir().join("queued-request.json");
         let before = std::fs::read(&record).unwrap();

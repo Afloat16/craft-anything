@@ -349,7 +349,8 @@ pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result
             // a typed request or any record that has already changed hands.
             for path in [pending(dir, id), prompt(dir, id), read(dir, id), sending(dir, id)] {
                 if let Some(saved) = recorded_file(dir, &path, id)?
-                    && (path != pending(dir, id) || !saved.get("left").is_none_or(serde_json::Value::is_null)
+                    && (path != pending(dir, id)
+                        || !saved.get("left").is_none_or(serde_json::Value::is_null)
                         || saved.get("text").and_then(serde_json::Value::as_str) != Some(text))
                 {
                     return Err(ToolError::new(ErrorCode::FileChanged, "This note number already belongs to a different saved request."));
@@ -392,7 +393,7 @@ fn save_note_with_original(
     let bytes =
         serde_json::to_vec(&serde_json::json!({"version": NOTE_VERSION, "id": id, "text": text, "left": left, "questions": questions, "delivered": delivered,
             "returned": origins.returned, "original": origins.original}))
-            .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
+        .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
     craft_anything_engine::project::write_atomic(path, &bytes)
 }
 
@@ -408,8 +409,15 @@ pub(super) fn hand_over_note_from(dir: &Path, note: &super::Note, text: &str, de
         if regular_note_file(&read(dir, note.id))? {
             return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
         }
-        save_note_with_original(&pending(dir, note.id), note.id, text, Some(&identity.note), &note.questions, delivered,
-            NoteOrigins { original: origin, ..NoteOrigins::default() })?;
+        save_note_with_original(
+            &pending(dir, note.id),
+            note.id,
+            text,
+            Some(&identity.note),
+            &note.questions,
+            delivered,
+            NoteOrigins { original: origin, ..NoteOrigins::default() },
+        )?;
         // Publication and removal share both the identity check and the submission lock.
         retire_prepared(dir, note.id)
     })
@@ -626,11 +634,9 @@ fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::T
 fn clear_unclaimed(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name == ACCEPTANCES || name == WITHDRAWALS || name.ends_with(".read.json") || name.ends_with(".sending.json") || name.ends_with(".accepted.json"))
-        {
+        if !entry.file_name().to_str().is_some_and(|name| {
+            name == ACCEPTANCES || name == WITHDRAWALS || name.ends_with(".read.json") || name.ends_with(".sending.json") || name.ends_with(".accepted.json")
+        }) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -674,9 +680,9 @@ fn take_left_locked(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> 
         Err(e) => {
             // Moving acceptance evidence out of the active folder would let a stale queued
             // request mistake its accepted note for a memory-only handoff.
-            let has_receipts = [ACCEPTANCES, WITHDRAWALS].iter().any(|kind| {
-                std::fs::symlink_metadata(dir.join(kind)).map_or_else(|error| error.kind() != std::io::ErrorKind::NotFound, |_| true)
-            })
+            let has_receipts = [ACCEPTANCES, WITHDRAWALS]
+                .iter()
+                .any(|kind| std::fs::symlink_metadata(dir.join(kind)).map_or_else(|error| error.kind() != std::io::ErrorKind::NotFound, |_| true))
                 || std::fs::read_dir(dir).map_or(true, |entries| {
                     entries.into_iter().any(|entry| entry.map_or(true, |entry| entry.file_name().to_str().is_some_and(|name| name.ends_with(".accepted.json"))))
                 });
@@ -820,8 +826,15 @@ fn begin_prompt_with(dir: &Path, note: &super::Note, origin: Option<&Carried>, c
         }
         checked();
         if !regular_note_file(&prompt(dir, note.id))? {
-            save_note_with_original(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, false,
-                NoteOrigins { original: origin, ..NoteOrigins::default() })?;
+            save_note_with_original(
+                &prompt(dir, note.id),
+                note.id,
+                &note.text,
+                Some(&identity.note),
+                &note.questions,
+                false,
+                NoteOrigins { original: origin, ..NoteOrigins::default() },
+            )?;
         }
         std::fs::rename(prompt(dir, note.id), sending(dir, note.id)).map_err(|error| ToolError::io(dir.display(), error))
     })
@@ -943,8 +956,15 @@ pub(super) fn restage_note(dir: &Path, note: &super::Note, origin: Option<&Carri
         check_origin(&identity, returned.as_ref())?;
         // An original legacy identity is provenance, not authority to undo acceptance.
         // Preserve an existing confirmed return, but never invent one while restaging.
-        save_note_with_original(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, true,
-            NoteOrigins { returned: returned.as_ref(), original: origin })
+        save_note_with_original(
+            &prompt(dir, note.id),
+            note.id,
+            &note.text,
+            Some(&identity.note),
+            &note.questions,
+            true,
+            NoteOrigins { returned: returned.as_ref(), original: origin },
+        )
     })
 }
 
@@ -1023,7 +1043,8 @@ pub fn claim(dir: &Path) -> Vec<String> {
             entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
         ids.sort_unstable();
         Ok(ids.into_iter().filter_map(|id| claim_locked(dir, id).ok().flatten()).collect())
-    }).unwrap_or_else(|error| {
+    })
+    .unwrap_or_else(|error| {
         log::warn!("The builder left the waiting notes unclaimed: {}", error.for_people());
         Vec::new()
     })
@@ -1197,8 +1218,12 @@ mod tests {
         std::fs::create_dir_all(dir.join("2.json")).unwrap();
         assert!(left(&dir, &[]).is_err());
         assert!(take_left(&dir, true).is_empty() && !dir.exists());
-        let aside: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path())
-            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("notes-unread-")).collect();
+        let aside: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("notes-unread-"))
+            .collect();
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert!(aside[0].file_name().unwrap().to_string_lossy().starts_with("notes-unread-") && aside[0].join("1.json").is_file());
         assert!(dir.with_extension("submission.lock").is_file(), "moving unread notes preserves their permanent ownership lock");
