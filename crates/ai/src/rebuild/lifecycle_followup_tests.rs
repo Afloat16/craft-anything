@@ -2240,3 +2240,54 @@ fn a_second_saved_request_cannot_replay_a_workers_accepted_carried_note() {
         assert!(!dir.join(format!("{id}.json")).exists());
     }
 }
+
+#[test]
+fn a_rejected_note_save_cannot_claim_another_workers_waiting_payload() {
+    for changed_text in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(temp.path(), "Conflicting note save", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        let note = Note {
+            id: 7,
+            text: "Keep this window's instructions".into(),
+            shown: "This window's note".into(),
+            pictures: Vec::new(),
+            questions: Vec::new(),
+            added: std::time::UNIX_EPOCH + Duration::from_secs(7),
+        };
+        let mut foreign = note.clone();
+        if changed_text {
+            foreign.text = "Keep the other window's instructions".into();
+        } else {
+            foreign.added += Duration::from_secs(1);
+        }
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        notes::hand_over_note(&dir, &foreign, &foreign.text, false).unwrap();
+        let path = dir.join(format!("{}.json", note.id));
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(run.add_waiting_note(note.clone(), false, None).unwrap_err().code, ErrorCode::FileChanged);
+        assert_eq!(run.waiting(), [note.clone()], "a refused save retains this window's request for reconciliation");
+
+        let mut worker = notes_worker(&ws, &run);
+        let error = worker.added(&mut ws, false, true).err().expect("a refused save must not authorize claiming a foreign payload");
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        for suffix in ["prompt.json", "sending.json", "read.json"] {
+            assert!(!dir.join(format!("{}.{suffix}", note.id)).exists(), "the other request remains unclaimed");
+        }
+        assert_eq!(run.waiting(), [note.clone()], "a failed preparation keeps the unsaved request available");
+
+        // Once its owner withdraws the competing request, this retained note really is
+        // memory-only. It can still take the ordinary preparation and acceptance path.
+        assert!(notes::take_back_note(&dir, &foreign, None).unwrap());
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        assert!(added.prompt.contains(&note.text));
+        deliver_added(&mut worker, &mut ws, &added);
+        drop(added);
+        assert!(run.waiting().is_empty());
+        assert_eq!(run.rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+        let error = notes::recover(&dir, &[notes::Carried::from(&note)]).err().expect("the successful retry is durably accepted");
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert!(error.message.contains("already accepted"));
+    }
+}

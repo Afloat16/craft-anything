@@ -372,3 +372,72 @@ fn a_completed_legacy_marker_allows_a_new_timestamp_without_losing_old_acceptanc
         }
     }
 }
+
+#[test]
+fn an_accepted_original_cannot_be_published_again_by_an_ordinary_restore() {
+    for legacy in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let note = note_fixture();
+        let origin = original_identity(&note, legacy);
+        begin_prompt(&dir, &note, Some(&origin)).unwrap();
+        accept_prompt(&dir, &note, Some(&origin)).unwrap();
+        let before = disk_state(&dir);
+
+        let mut cached = note.clone();
+        if legacy {
+            cached.added += Duration::from_secs(1);
+        }
+        assert_changed(
+            hand_over_note_from(&dir, &cached, &cached.text, false, Some(&origin)),
+            "ordinary restoration after another worker accepted the original",
+        );
+        assert_eq!(disk_state(&dir), before, "acceptance must survive a stale restore even after payload cleanup");
+        assert!(claim(&dir).is_empty(), "the hook cannot deliver the accepted note a second time");
+
+        let mut newer = cached.clone();
+        newer.text = "A genuinely different request under the reused id".into();
+        hand_over_note(&dir, &newer, &newer.text, false).unwrap();
+        assert_eq!(claim(&dir), [newer.text.clone()]);
+        finish_acknowledgement(&dir, newer.id).unwrap();
+        assert!(was_accepted(&dir, &Carried::from(&newer)).unwrap());
+        assert!(was_accepted(&dir, &origin).unwrap(), "the new request cannot erase the older original's acceptance");
+    }
+}
+
+#[test]
+fn restaging_a_recovered_memory_only_note_preserves_a_new_foreign_payload() {
+    for changed_text in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let cached = note_fixture();
+        let identity = Carried::from(&cached);
+        let (waiting, read) = recover(&dir, std::slice::from_ref(&identity)).unwrap();
+        assert!(read.is_empty());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].note, identity.note);
+        assert!(waiting[0].delivered, "the recovered carried note already has a feed row");
+        assert!(!pending(&dir, cached.id).exists() && !prompt(&dir, cached.id).exists());
+
+        let mut foreign = cached.clone();
+        if changed_text {
+            foreign.text = "The other window saved this after recovery".into();
+        } else {
+            foreign.added += Duration::from_secs(1);
+        }
+        hand_over_note(&dir, &foreign, &foreign.text, false).unwrap();
+        let before = disk_state(&dir);
+        assert_changed(restage_note(&dir, &cached, None), "displayed restoration after the slot changed owners");
+        assert_eq!(disk_state(&dir), before, "the later owner's payload must neither move nor be replaced");
+
+        assert!(take_back_note(&dir, &foreign, None).unwrap());
+        restage_note(&dir, &cached, None).unwrap();
+        let prepared = fs::read(prompt(&dir, cached.id)).unwrap();
+        restage_note(&dir, &cached, None).unwrap();
+        assert_eq!(fs::read(prompt(&dir, cached.id)).unwrap(), prepared, "an empty or matching slot still permits ordinary restaging");
+        begin_prompt(&dir, &cached, None).unwrap();
+        accept_prompt(&dir, &cached, None).unwrap();
+        assert!(was_accepted(&dir, &identity).unwrap());
+        assert!(was_withdrawn(&dir, &Carried::from(&foreign)).unwrap());
+    }
+}

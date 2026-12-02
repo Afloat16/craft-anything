@@ -51,11 +51,12 @@ A confirmed starter error removes its receipt so the backup can be retried. If t
 cannot be saved, the error explains that the marker remains and automatic replay is blocked.
 Receipt and backup changes hold the captured project's lifecycle reservation and a separate
 stable queue lock, which serializes cooperating windows; neither lock file is removed or replaced.
-Before Continue saves a request with retained notes, it compares the complete unstarted backup
+Before Continue saves or immediately starts a request, it compares the complete unstarted backup
 with the request it restored under that same lock. A removed or replaced request, including
 equal words with different saved metadata, is left unchanged and Continue reports the conflict
-before joining the queue. An already started residual backup counts as no unstarted request,
+before joining the queue, recording a start receipt or invoking the starter. An already started residual backup counts as no unstarted request,
 as it does during restore. A genuinely new explicit request can intentionally replace the backup.
+An already committed queue entry keeps its own snapshot and may start while preserving a newer backup.
 The version-1 receipt fingerprint keeps the normalized version-4 record for a single unchanged
 legacy part, including its original request time. It omits `request_parts` and fixes `version`
 to 4 for that projection, including after the same request is saved in version 5. New version-5
@@ -401,8 +402,15 @@ a later confirmed return. Withdrawal evidence is distinct from acceptance, is ne
 by confirmed-return cleanup, and is retained by ordinary note cleanup and failed legacy
 recovery. Its 4 KiB limit and regular-file checks match acceptance receipts. Reusing a numeric
 id with different words or a different original time creates a different identity and remains
-allowed. Handover and every ownership transition validate that identity before changing its
-payload or receipt.
+allowed. Handover, prompt claims, confirmed returns and restaging validate that identity before
+changing its payload or receipt.
+Note payloads retain the earlier format's lack of a fixed size ceiling, including existing
+large records and JSON escape expansion. Each ownership read is bounded by the opened regular
+file's length and refuses a file that changes size while being read; the separate acceptance
+and withdrawal proofs retain their 4 KiB limit.
+A command hook that cannot acquire the submission lock reports the failure on stderr and exits
+with code 2, so its PostToolUse host receives the error. It leaves the waiting payload intact
+for a later hook, instead of reporting an empty successful result.
 A failed withdrawal retains the in-memory note and reports the storage error. If the original project or its read markers cannot be verified at finished-run
 handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
 failure is reported. Unsaved memory-only notes do not survive process exit.

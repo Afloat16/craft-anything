@@ -383,8 +383,13 @@ impl RebuildRun {
         // everything below, the worker's saves included, works from this copy.
         let mut ws = ws;
         ws.reload()?;
+        let explicit = opts.message.is_some();
         let queued = queued_request::restore(&ws, &mut opts)?;
-        queued_request::start(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+        if explicit {
+            queued_request::start(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+        } else {
+            queued_request::start_continued(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+        }
     }
 
     /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.

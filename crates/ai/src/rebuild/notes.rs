@@ -215,7 +215,7 @@ fn recorded_file(dir: &Path, path: &Path, id: u64) -> Result<Option<serde_json::
     if !regular_note_file(path)? {
         return Ok(None);
     }
-    let bytes = craft_anything_platform::fs::read_file_capped(path, 16 * 1024 * 1024)?;
+    let bytes = read_note_payload(path)?;
     if !regular_note_file(path)? {
         return Err(ToolError::new(ErrorCode::FileChanged, "The note delivery receipt changed while it was read."));
     }
@@ -225,6 +225,22 @@ fn recorded_file(dir: &Path, path: &Path, id: u64) -> Result<Option<serde_json::
         return Err(ToolError::invalid("The note delivery receipt names a different note."));
     }
     Ok(Some(value))
+}
+
+/// Notes have no fixed payload limit, and legacy records can be large too. Bound each
+/// read to the opened file's size so every written payload stays readable without allowing
+/// a growing file to extend the read. Small ownership proofs keep their separate limit.
+fn read_note_payload(path: &Path) -> Result<Vec<u8>, ToolError> {
+    if !regular_note_file(path)? {
+        return Err(ToolError::io(path.display(), std::io::Error::from(std::io::ErrorKind::NotFound)));
+    }
+    let (mut file, metadata) = craft_anything_platform::fs::open_regular_file(path)?;
+    let bytes = craft_anything_platform::fs::read_open_file_capped(&mut file, path, &metadata, metadata.len())?;
+    let after = file.metadata().map_err(|error| ToolError::io(path.display(), error))?;
+    if !regular_note_file(path)? || bytes.len() as u64 != metadata.len() || after.len() != metadata.len() {
+        return Err(ToolError::new(ErrorCode::FileChanged, "The saved note changed size or disappeared while it was read."));
+    }
+    Ok(bytes)
 }
 
 fn original_identity(file: &serde_json::Value, identity: &Carried) -> Result<Option<Carried>, ToolError> {
@@ -928,7 +944,7 @@ fn return_note_locked(
             ToolError::new(ErrorCode::FileChanged, "The previously returned note is no longer waiting under its original saved identity.")
                 .with_remediation("Keep this window open and check the other builder's conversation before sending these instructions again.")
         };
-        let bytes = craft_anything_platform::fs::read_file_capped(&prompt(dir, note.id), 16 * 1024 * 1024)
+        let bytes = read_note_payload(&prompt(dir, note.id))
             .map_err(|error| if error.code == ErrorCode::NotFound { changed() } else { error })?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| changed())?;
         check_version(&value)?;
@@ -1055,16 +1071,21 @@ pub fn clear(dir: &Path) {
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
 /// another claimer (or "take back") got first is skipped.
 pub fn claim(dir: &Path) -> Vec<String> {
+    claim_checked(dir).unwrap_or_else(|error| {
+        log::warn!("The builder left the waiting notes unclaimed: {}", error.for_people());
+        Vec::new()
+    })
+}
+
+/// The command hook must distinguish a failed claim from an empty inbox. In particular,
+/// a lock timeout leaves the notes waiting and must reach the hook's error output.
+pub fn claim_checked(dir: &Path) -> Result<Vec<String>, ToolError> {
     with_submission_lock(dir, || {
         let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
         let mut ids: Vec<u64> =
             entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
         ids.sort_unstable();
         Ok(ids.into_iter().filter_map(|id| claim_locked(dir, id).ok().flatten()).collect())
-    })
-    .unwrap_or_else(|error| {
-        log::warn!("The builder left the waiting notes unclaimed: {}", error.for_people());
-        Vec::new()
     })
 }
 

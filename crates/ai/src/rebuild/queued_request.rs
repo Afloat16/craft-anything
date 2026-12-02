@@ -406,9 +406,40 @@ fn already_started() -> ToolError {
 /// survives successful cleanup, so a second reader of the old snapshot cannot start it again.
 /// A later snapshot remains independent, including when an older in-memory queue starts first.
 pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
-    let Some(saved) = saved else { return starter() };
+    if saved.is_none() {
+        return starter();
+    }
+    start_checked(ws, saved, || validate(ws), starter)
+}
+
+/// An immediate Continue still depends on the snapshot it just restored. Compare it while
+/// holding the same lock that records its start; already queued requests use `start` instead.
+pub(super) fn start_continued<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    start_checked(
+        ws,
+        saved,
+        || {
+            let current = load(ws)?;
+            let current_started = current.as_ref().map(|current| has_started(ws, current)).transpose()?.unwrap_or(false);
+            if current.as_ref().filter(|_| !current_started) != saved {
+                return Err(ToolError::new(ErrorCode::FileChanged, "The saved request changed in another window after Continue read it.")
+                    .with_remediation("Keep these instructions and reopen the project's current request before continuing."));
+            }
+            Ok(())
+        },
+        starter,
+    )
+}
+
+fn start_checked<T>(
+    ws: &Workspace,
+    saved: Option<&QueuedRequest>,
+    check_current: impl FnOnce() -> Result<(), ToolError>,
+    starter: impl FnOnce() -> Result<T, ToolError>,
+) -> Result<T, ToolError> {
     with_request_lock(ws, || {
-        validate(ws)?;
+        check_current()?;
+        let Some(saved) = saved else { return Ok(()) };
         if has_started(ws, saved)? {
             return Err(already_started());
         }
@@ -417,6 +448,7 @@ pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: i
         let bytes = serde_json::to_vec(&receipt).map_err(|error| ToolError::internal(error.to_string()))?;
         write_atomic(&receipt_path(ws, saved)?, &bytes)
     })?;
+    let Some(saved) = saved else { return starter() };
     match starter() {
         Ok(run) => {
             finished(ws, saved);

@@ -143,7 +143,11 @@ impl RunSet {
         }
         let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
         if self.active() < self.limit && self.queue.is_empty() {
-            let run = queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))?;
+            let run = if explicit {
+                queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))
+            } else {
+                queued_request::start_continued(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))
+            }?;
             let pending = self.replace_run(root, run);
             self.deferred_events.extend(pending);
             return Ok((Started::Running, adopted));
@@ -845,6 +849,122 @@ mod tests {
         let mut reopened = RunSet::new(1).with_starter(remembering_requests(seen.clone()));
         reopened.start(&hub, b, RunOptions::default()).unwrap();
         assert_eq!(seen.lock().unwrap()[0].0, None);
+    }
+
+    #[test]
+    fn an_immediate_continue_rejects_a_changed_snapshot_before_starting() {
+        for saved_request in [false, true] {
+            for retained in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let ws = Workspace::create(directory.path(), "Immediate", "Continue this request", TargetRef::None).unwrap();
+                let hub = hub();
+                let fake = StandIns::new();
+                let mut set = RunSet::new(1).with_starter(fake.starter());
+                if saved_request {
+                    let original = RunOptions {
+                        message: Some("Original request".into()),
+                        asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
+                        ..Default::default()
+                    };
+                    queued_request::save(&ws, &original).unwrap();
+                }
+                let note = retained_note(7, 20, "Keep the header blue");
+                let pending: &[Note] = if retained { std::slice::from_ref(&note) } else { &[] };
+                let record = ws.inbox_dir().join("queued-request.json");
+                let mut expected_bytes = Vec::new();
+                let mut expected_manifest = Vec::new();
+                let error = set
+                    .start_with_notes_after_restore(&hub, ws.clone(), RunOptions::default(), pending, || {
+                        let later = RunOptions {
+                            message: Some("Another window's request".into()),
+                            asked: std::time::UNIX_EPOCH + Duration::from_secs(30),
+                            ..Default::default()
+                        };
+                        queued_request::save(&ws, &later).unwrap();
+                        expected_bytes = std::fs::read(&record).unwrap();
+                        expected_manifest = std::fs::read(ws.root.join("craft.json")).unwrap();
+                    })
+                    .expect_err("a free build slot cannot bypass the Continue snapshot check");
+                assert_eq!(error.code, ErrorCode::FileChanged, "saved request: {saved_request}, retained note: {retained}");
+                assert_eq!(std::fs::read(&record).unwrap(), expected_bytes, "the other window keeps its exact saved request");
+                assert_eq!(std::fs::read(ws.root.join("craft.json")).unwrap(), expected_manifest, "a rejected Continue cannot change project status");
+                assert!(set.get(&ws.root).is_none() && set.position(&ws.root).is_none());
+                assert!(fake.started().is_empty(), "the stale request must not reach the starter");
+                let receipts = ws.inbox_dir().join("queued-request-starts");
+                if receipts.exists() {
+                    assert_eq!(std::fs::read_dir(receipts).unwrap().count(), 0, "a rejected snapshot must not acquire a start receipt");
+                }
+                let mut reopened = RunOptions::default();
+                queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
+                assert_eq!(reopened.message.as_deref(), Some("Another window's request"));
+                assert_eq!(reopened.asked, std::time::UNIX_EPOCH + Duration::from_secs(30));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unchanged_immediate_continue_can_start_with_or_without_retained_notes() {
+        for saved_request in [false, true] {
+            for retained in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let ws = Workspace::create(directory.path(), "Immediate", "Continue this request", TargetRef::None).unwrap();
+                let hub = hub();
+                if saved_request {
+                    let original = RunOptions {
+                        message: Some("Original request".into()),
+                        asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
+                        ..Default::default()
+                    };
+                    queued_request::save(&ws, &original).unwrap();
+                }
+                let note = retained_note(7, 20, "Keep the header blue");
+                let pending: &[Note] = if retained { std::slice::from_ref(&note) } else { &[] };
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let mut set = RunSet::new(1).with_starter(remembering_requests(seen.clone()));
+                let (started, _) = set.start_with_notes_after_restore(&hub, ws.clone(), RunOptions::default(), pending, || {}).unwrap();
+                assert_eq!(started, Started::Running);
+                let expected = match (saved_request, retained) {
+                    (true, true) => Some(format!("Original request\n\n{}", note.text)),
+                    (true, false) => Some("Original request".into()),
+                    (false, true) => Some(note.text.clone()),
+                    (false, false) => None,
+                };
+                let observed = seen.lock().unwrap();
+                assert_eq!(observed.len(), 1);
+                assert_eq!(observed[0].0, expected);
+                assert!(!ws.inbox_dir().join("queued-request.json").exists(), "successful Continue consumes only its matching backup");
+                set.stop_all();
+            }
+        }
+    }
+
+    #[test]
+    fn an_immediate_explicit_request_can_start_after_the_backup_changes() {
+        for saved_request in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Immediate", "Start a new request", TargetRef::None).unwrap();
+            let hub = hub();
+            if saved_request {
+                queued_request::save(&ws, &RunOptions { message: Some("Original request".into()), ..Default::default() }).unwrap();
+            }
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut set = RunSet::new(1).with_starter(remembering_requests(seen.clone()));
+            let explicit = RunOptions { message: Some("The person's new explicit request".into()), ..Default::default() };
+            let record = ws.inbox_dir().join("queued-request.json");
+            let mut expected_bytes = Vec::new();
+            let (started, _) = set
+                .start_with_notes_after_restore(&hub, ws.clone(), explicit, &[], || {
+                    queued_request::save(&ws, &RunOptions { message: Some("A concurrent backup".into()), ..Default::default() }).unwrap();
+                    expected_bytes = std::fs::read(&record).unwrap();
+                })
+                .unwrap();
+            assert_eq!(started, Started::Running);
+            let observed = seen.lock().unwrap();
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].0.as_deref(), Some("The person's new explicit request"));
+            assert_eq!(std::fs::read(&record).unwrap(), expected_bytes, "starting an explicit request must not clean up a later backup");
+            set.stop_all();
+        }
     }
 
     #[test]

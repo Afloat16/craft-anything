@@ -278,15 +278,18 @@ fn run(cli: Cli) -> u8 {
             let claimed = if let Some(expected) = inbox_generation {
                 let Some(parent) = dir.parent() else { return 1 };
                 let inbox = craft_anything_engine::inbox::Inbox::new(parent);
-                match inbox.expect_generation(expected).and_then(|()| inbox.with_reservation(|_| Ok(notes::claim(dir)))) {
-                    Ok(claimed) => claimed,
-                    Err(error) => {
-                        eprintln!("craft-anything builder-notes: {}", error.message);
-                        return 1;
-                    }
-                }
+                inbox.expect_generation(expected).and_then(|()| inbox.with_reservation(|_| notes::claim_checked(dir)))
             } else {
-                notes::claim(dir)
+                notes::claim_checked(dir)
+            };
+            let claimed = match claimed {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    eprintln!("craft-anything builder-notes: {}", error.for_people());
+                    // PostToolUse forwards stderr to the builder on exit 2. The tool has
+                    // already run; the waiting notes remain available for a later hook.
+                    return 2;
+                }
             };
             if let Some(out) = notes::hook_output(&claimed) {
                 println!("{out}");
