@@ -1,0 +1,86 @@
+name: Validate current lifecycle source
+
+'on':
+  push:
+    branches: [validation/20261202-lifecycle-3d39f84557a6]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Platforms to validate on the pinned source
+        type: choice
+        options: [windows, linux, both]
+        default: windows
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # The prepared default is Windows only. Enable this only when the upstream
+    # full gate does not provide evidence for the identical source tree.
+    if: >-
+      ${{ (github.event_name == 'push' && ('both' == 'linux' || 'both' == 'both'))
+          || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'linux' || inputs.mode == 'both')) }}
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: '1.100.1'
+      targets: wasm32-unknown-unknown
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      packages: >-
+        libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+        libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=3d39f84557a6fb75b002af6af135dcb27ac8eed6
+        export LIFECYCLE_SOURCE_TREE=925f5c9e2261cd810eeabbb7e7ca3933ff52a2f5
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-current-logs-linux"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-review-20261202/runner.py > "$RUNNER_TEMP/lifecycle-current-runner.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-current-runner.py" linux
+
+  windows:
+    if: >-
+      ${{ (github.event_name == 'push' && ('both' == 'windows' || 'both' == 'both'))
+          || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'windows' || inputs.mode == 'both')) }}
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["windows-2022"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=3d39f84557a6fb75b002af6af135dcb27ac8eed6
+        export LIFECYCLE_SOURCE_TREE=925f5c9e2261cd810eeabbb7e7ca3933ff52a2f5
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-current-logs-windows"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-review-20261202/runner.py > "$RUNNER_TEMP/lifecycle-current-runner.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-current-runner.py" windows
