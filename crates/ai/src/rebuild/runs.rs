@@ -861,11 +861,8 @@ mod tests {
                 let fake = StandIns::new();
                 let mut set = RunSet::new(1).with_starter(fake.starter());
                 if saved_request {
-                    let original = RunOptions {
-                        message: Some("Original request".into()),
-                        asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
-                        ..Default::default()
-                    };
+                    let original =
+                        RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
                     queued_request::save(&ws, &original).unwrap();
                 }
                 let note = retained_note(7, 20, "Keep the header blue");
@@ -910,11 +907,8 @@ mod tests {
                 let ws = Workspace::create(directory.path(), "Immediate", "Continue this request", TargetRef::None).unwrap();
                 let hub = hub();
                 if saved_request {
-                    let original = RunOptions {
-                        message: Some("Original request".into()),
-                        asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
-                        ..Default::default()
-                    };
+                    let original =
+                        RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
                     queued_request::save(&ws, &original).unwrap();
                 }
                 let note = retained_note(7, 20, "Keep the header blue");
@@ -969,13 +963,8 @@ mod tests {
 
     #[test]
     fn continuing_rejects_a_request_changed_between_restore_and_queue() {
-        for change in [
-            "different words",
-            "same words with a new date",
-            "created after an absent backup",
-            "already started",
-            "created after an empty Continue",
-        ] {
+        for change in ["different words", "same words with a new date", "created after an absent backup", "already started", "created after an empty Continue"]
+        {
             let directory = tempfile::tempdir().unwrap();
             let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
             let blocker_root = blocker.identity().unwrap().root().to_path_buf();

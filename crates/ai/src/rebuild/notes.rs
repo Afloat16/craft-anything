@@ -944,8 +944,7 @@ fn return_note_locked(
             ToolError::new(ErrorCode::FileChanged, "The previously returned note is no longer waiting under its original saved identity.")
                 .with_remediation("Keep this window open and check the other builder's conversation before sending these instructions again.")
         };
-        let bytes = read_note_payload(&prompt(dir, note.id))
-            .map_err(|error| if error.code == ErrorCode::NotFound { changed() } else { error })?;
+        let bytes = read_note_payload(&prompt(dir, note.id)).map_err(|error| if error.code == ErrorCode::NotFound { changed() } else { error })?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| changed())?;
         check_version(&value)?;
         let saved: Option<Left> = serde_json::from_value(value.get("left").cloned().unwrap_or_default()).map_err(|_| changed())?;

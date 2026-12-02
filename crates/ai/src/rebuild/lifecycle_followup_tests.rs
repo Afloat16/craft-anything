@@ -2186,7 +2186,12 @@ fn a_second_saved_request_cannot_replay_a_workers_accepted_carried_note() {
         let carried = if missing_time {
             let carried = notes::Carried {
                 id: 7,
-                note: notes::Left { text: "The instructions carried by both snapshots".into(), shown: "Shared instructions".into(), pictures: Vec::new(), added: None },
+                note: notes::Left {
+                    text: "The instructions carried by both snapshots".into(),
+                    shown: "Shared instructions".into(),
+                    pictures: Vec::new(),
+                    added: None,
+                },
             };
             notes::hand_over(&dir, carried.id, &carried.note.text, Some(&carried.note)).unwrap();
             carried
