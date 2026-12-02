@@ -1,0 +1,42 @@
+name: Validate immutable native layout evidence on Linux
+
+'on':
+  push:
+    branches: [validation/20261202-layout-4374529]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      packages: >-
+        libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+        libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LAYOUT_SOURCE_SHA=4374529cc703c393f39e63e5d3476e7c688372bc
+        export LAYOUT_SOURCE_TREE=457bbcdfb1e642b29ab97ff37d952378ce006358
+        export LAYOUT_LOG_DIR="$RUNNER_TEMP/layout-validation-logs-linux"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/native-layout-20261202/runner.py > "$RUNNER_TEMP/layout-validation-runner.py"
+        git fetch --no-tags --depth=1 origin "$LAYOUT_SOURCE_SHA"
+        git checkout --detach "$LAYOUT_SOURCE_SHA"
+        python "$RUNNER_TEMP/layout-validation-runner.py" linux
