@@ -21,7 +21,7 @@ jobs:
       - name: Format only the source follow-up
         id: source
         env:
-          SOURCE_SHA: c67988360dbf7233d0b00010bed4632e3379085f
+          SOURCE_SHA: 3f38400a9dcb3074b2d555017e5a8b08a2347ea6
           SOURCE_BRANCH: validation/20261202-withdrawal-proof-source
           SOURCE_FILES: |
             apps/craft-anything-cli/src/main.rs
