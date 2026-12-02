@@ -95,6 +95,7 @@ def prepare_fonts(root, runner_temp):
 def command_plan(mode):
     return [
         ("format", ["cargo", "xtask", "fmt", "--check"], False),
+        ("cli-build", ["cargo", "build", "--locked", "-p", "craft-anything-cli"], False),
         ("ai-full-crate", ["cargo", "test", "--locked", "--no-fail-fast", "-p", AI], True),
         ("ai-clippy", ["cargo", "clippy", "--locked", "-p", AI, "--all-targets", "--", "-D", "warnings"], False),
         ("status", ["cargo", "xtask", "status"], False),
