@@ -585,7 +585,7 @@ mod tests {
                 shown_pictures: vec![PathBuf::from("attachments/hidden-request.png")],
                 ..Default::default()
             };
-            let visible = include_pending_notes(&mut opts, std::slice::from_ref(&note), true, &displayed, notes::Carried::from);
+            let visible = include_pending_notes(&mut opts, std::slice::from_ref(&note), true, &displayed, |note| notes::Carried::from(note));
             assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: "de".into() }));
             assert!(opts.message.as_deref().unwrap().contains("Translate the site into German"));
             if already_displayed {
@@ -614,7 +614,7 @@ mod tests {
                 asked,
                 ..Default::default()
             };
-            let visible = include_pending_notes(&mut opts, &notes, false, &[], notes::Carried::from).unwrap();
+            let visible = include_pending_notes(&mut opts, &notes, false, &[], |note| notes::Carried::from(note)).unwrap();
             assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: expected.into() }));
             assert_eq!(opts.message.as_deref(), opts.shown.as_deref(), "the builder receives the same instruction order as the settings handler");
             let pictures: Vec<_> = order.map(|id| PathBuf::from(format!("attachments/note-{id}.png"))).into();
@@ -643,14 +643,15 @@ mod tests {
                 asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
                 ..Default::default()
             };
-            let first_visible = include_pending_notes(&mut first, std::slice::from_ref(&layout), false, &displayed, notes::Carried::from);
+            let first_visible = include_pending_notes(&mut first, std::slice::from_ref(&layout), false, &displayed, |note| notes::Carried::from(note));
             assert_eq!(first_visible.is_none(), hidden);
             queued_request::save(&ws, &first).unwrap();
 
             let reopened = Workspace::open(&ws.root).unwrap();
             let mut continued = RunOptions::default();
             queued_request::restore(&reopened, &mut continued).unwrap();
-            let visible = include_pending_notes(&mut continued, &[layout.clone(), german.clone()], false, &displayed, notes::Carried::from).unwrap();
+            let visible =
+                include_pending_notes(&mut continued, &[layout.clone(), german.clone()], false, &displayed, |note| notes::Carried::from(note)).unwrap();
             let ordered = format!("{original}\n\n{}\n\n{}", german.text, layout.text);
             assert_eq!(continued.message.as_deref(), Some(ordered.as_str()), "a later note cannot move the earlier French request after German");
             assert_eq!(continued.shown, continued.message, "settings retain hidden instructions as well as visible ones");
@@ -681,7 +682,7 @@ mod tests {
             assert_eq!(restored.request_parts, continued.request_parts);
 
             let later = retained_note(10, 40, "Make the search box wider");
-            include_pending_notes(&mut restored, &[layout, german, later.clone()], false, &displayed, notes::Carried::from);
+            include_pending_notes(&mut restored, &[layout, german, later.clone()], false, &displayed, |note| notes::Carried::from(note));
             assert_eq!(restored.message.as_deref(), Some(format!("{ordered}\n\n{}", later.text).as_str()));
             assert_eq!(recorded_language(&restored), Some(WebsiteLanguage::Requested { tag: "de".into() }));
             assert_eq!(restored.carried_notes.len(), 3);
@@ -701,7 +702,7 @@ mod tests {
         let asked = std::time::UNIX_EPOCH + Duration::from_secs(5);
         let mut fresh = RunOptions { message: Some(original.into()), shown: Some(original.into()), asked, ..Default::default() };
         queued_request::restore(&ws, &mut fresh).unwrap();
-        include_pending_notes(&mut fresh, &[german.clone(), layout.clone()], true, &[], notes::Carried::from);
+        include_pending_notes(&mut fresh, &[german.clone(), layout.clone()], true, &[], |note| notes::Carried::from(note));
         assert_eq!(fresh.asked, asked, "a new explicit request keeps its own original time even when clocks disagree");
         assert_eq!(recorded_language(&fresh), Some(WebsiteLanguage::Requested { tag: "it".into() }));
         queued_request::save(&ws, &fresh).unwrap();
@@ -709,7 +710,7 @@ mod tests {
         let mut continued = RunOptions::default();
         queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut continued).unwrap();
         let between = retained_note(9, 25, "Make the search box wider");
-        include_pending_notes(&mut continued, std::slice::from_ref(&between), false, &[], notes::Carried::from);
+        include_pending_notes(&mut continued, std::slice::from_ref(&between), false, &[], |note| notes::Carried::from(note));
         assert_eq!(continued.message.as_deref(), Some(format!("{}\n\n{}\n\n{}\n\n{original}", german.text, between.text, layout.text).as_str()));
         assert_eq!(recorded_language(&continued), Some(WebsiteLanguage::Requested { tag: "it".into() }), "requeueing must not undo explicit precedence");
         assert!(!continued.message.as_deref().unwrap().contains("Old request"));
@@ -718,7 +719,7 @@ mod tests {
         let mut latest = RunOptions::default();
         queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut latest).unwrap();
         let french = retained_note(10, 40, "Translate the site into French");
-        include_pending_notes(&mut latest, std::slice::from_ref(&french), false, &[], notes::Carried::from);
+        include_pending_notes(&mut latest, std::slice::from_ref(&french), false, &[], |note| notes::Carried::from(note));
         assert!(latest.message.as_deref().unwrap().ends_with(&french.text));
         assert_eq!(recorded_language(&latest), Some(WebsiteLanguage::Requested { tag: "fr".into() }), "a genuinely later instruction still takes effect");
     }
@@ -730,7 +731,7 @@ mod tests {
         let notes = [retained_note(7, 10, "Translate the site into Italian"), retained_note(8, 30, "Translate the site into German")];
         let mut opts =
             RunOptions { message: Some("Rebuild this website in French".into()), shown: Some("Rebuild this website in French".into()), ..Default::default() };
-        include_pending_notes(&mut opts, &notes, true, &[], notes::Carried::from);
+        include_pending_notes(&mut opts, &notes, true, &[], |note| notes::Carried::from(note));
         assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: "fr".into() }));
         assert!(opts.message.as_deref().unwrap().ends_with("Rebuild this website in French"));
     }
@@ -1103,7 +1104,7 @@ mod tests {
             set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
             if runtime_snapshot {
                 let mut old = RunOptions::default();
-                include_pending_notes(&mut old, &pending, false, &[], notes::Carried::from);
+                include_pending_notes(&mut old, &pending, false, &[], |note| notes::Carried::from(note));
                 queued_request::save(&ws, &old).unwrap();
             }
             assert_eq!(set.start_with_notes(&hub, ws.clone(), RunOptions::default(), &pending).unwrap().0, Started::Queued { position: 1 });
