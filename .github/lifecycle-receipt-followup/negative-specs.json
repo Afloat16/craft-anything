@@ -1,0 +1,173 @@
+[
+  {
+    "label": "foreign-read-receipt",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "full read receipt identity",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "read_note",
+        "old": "    if observed.receipt != identity && origin != Some(&observed.receipt) {\n        return Ok(None);\n    }\n",
+        "new": ""
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::tests::note_receipt::a_foreign_read_receipt_does_not_deliver_a_retained_note",
+        "first_panic": "a foreign receipt must not consume this window's retained note"
+      }
+    ]
+  },
+  {
+    "label": "acknowledgement-identity-cas",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "captured acknowledgement identity",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "finish_acknowledgement_with",
+        "old": "        if identity != *expected {\n            return Ok(());\n        }\n",
+        "new": ""
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::tests::note_receipt::a_stale_acknowledgement_preserves_a_reused_ids_read_receipt",
+        "first_panic": "a stale acknowledgement must leave the newer read receipt in place"
+      }
+    ]
+  },
+  {
+    "label": "hook-answers-from-receipt",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "actual delivered question metadata",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "read_note",
+        "old": "    observed.note.added = note.added;",
+        "new": "    observed.note = note.clone();"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::tests::note_receipt::a_foreign_read_receipt_does_not_deliver_a_retained_note",
+        "first_panic": "delivery bookkeeping keeps the hook's actual answers"
+      }
+    ]
+  },
+  {
+    "label": "claim-preflight-errors",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "visible candidate errors",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "claim_checked_with",
+        "old": "prepare_claim_locked(dir, id).map_err(|mut error| {\n                error.message = format!(\"Waiting note {id}: {}\", error.message);\n                error\n            })?",
+        "new": "prepare_claim_locked(dir, id).map_err(|mut error| {\n                error.message = format!(\"Waiting note {id}: {}\", error.message);\n                error\n            }).ok().flatten()"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::notes::claim_tests::hook_preflight_reports_bad_candidates_without_claiming_earlier_notes",
+        "first_panic": "called `Result::unwrap_err()` on an `Ok` value"
+      }
+    ]
+  },
+  {
+    "label": "partial-claim-error-context",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "partial error remains observable",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "claim_checked_with",
+        "old": "                result.error = Some(error);",
+        "new": "                result.error = None;"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::notes::claim_tests::a_later_claim_rename_failure_delivers_prior_text_and_retries_only_remaining_notes",
+        "first_panic": "a failed rename cannot look like a complete delivery"
+      }
+    ]
+  },
+  {
+    "label": "prepared-copy-keeps-hook-ownership",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "prepared copy stays out of hook claim",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "prepare_claim_locked",
+        "old": "    if regular_note_file(&read(dir, id))? || regular_note_file(&prompt(dir, id))? {",
+        "new": "    if regular_note_file(&read(dir, id))? {"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::notes::claim_tests::the_hook_leaves_matching_pending_and_prepared_copies_for_prompt_submission",
+        "first_panic": "ordinary pending notes still go through the hook"
+      }
+    ]
+  },
+  {
+    "label": "carried-batch-terminal-preflight",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "all carried terminal states before cleanup",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "recover_locked_with",
+        "old": "    // evidence. Validate every carried identity before any cleanup or ownership change.\n    for carried in carried {",
+        "new": "    // evidence. Validate every carried identity before any cleanup or ownership change.\n    for carried in carried.iter().take(0) {"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::notes::recovery_batch_tests::a_terminal_carried_batch_preserves_pending_notes_and_confirmed_returns",
+        "first_panic": "a rejected batch cannot retire another member's return evidence"
+      }
+    ]
+  },
+  {
+    "label": "pending-eligibility-after-failed-recovery",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "restore earlier pending notes after a later failure",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "recover_locked_with",
+        "old": "restore_pending_after_failed_recovery(dir, &moved, error)",
+        "new": "{ let _ = restore_pending_after_failed_recovery; error }"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::notes::recovery_batch_tests::a_failed_carried_move_restores_pending_notes_and_reports_every_unrestored_owner",
+        "first_panic": "a failed later move must restore earlier pending notes"
+      }
+    ]
+  },
+  {
+    "label": "finish-interrupted-withdrawal",
+    "package": "craft-anything-ai",
+    "edits": [
+      {
+        "label": "recover a withdrawn payload after its proof was published",
+        "path": "crates/ai/src/rebuild/notes.rs",
+        "function": "recover_locked_with",
+        "old": "            withdrawn.push((identity, origin.cloned()));",
+        "new": "            check_not_withdrawn(dir, &identity, origin)?;\n            withdrawn.push((identity, origin.cloned()));"
+      }
+    ],
+    "tests": [
+      {
+        "name": "rebuild::notes::recovery_batch_tests::recovery_finishes_an_interrupted_withdrawal_and_keeps_other_notes_deliverable",
+        "first_panic": "an interrupted withdrawal must not block unrelated waiting notes"
+      }
+    ]
+  }
+]

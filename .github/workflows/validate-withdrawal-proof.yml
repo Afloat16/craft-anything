@@ -1,4 +1,4 @@
-name: Validate matching pending note submission
+name: Validate note receipt and recovery follow-up
 
 'on':
   push:
@@ -21,12 +21,24 @@ jobs:
       - name: Format only the source follow-up
         id: source
         env:
-          SOURCE_SHA: 40ed4eb8706e84772c96a78e6667fe3a548eb19a
+          SOURCE_SHA: baff8ea989570cbbb011460a7be35c8a9ca32e2e
           SOURCE_BRANCH: validation/20261202-withdrawal-proof-source
           SOURCE_FILES: |
+            apps/craft-anything-cli/src/main.rs
+            apps/craft-anything-cli/tests/cli.rs
+            crates/ai/src/rebuild/lifecycle_followup_tests.rs
+            crates/ai/src/rebuild/mod.rs
+            crates/ai/src/rebuild/note_claim_tests.rs
+            crates/ai/src/rebuild/note_progress_tests.rs
+            crates/ai/src/rebuild/note_receipt_tests.rs
             crates/ai/src/rebuild/notes.rs
+            crates/ai/src/rebuild/notes_ownership_tests.rs
+            crates/ai/src/rebuild/notes_recovery_batch_tests.rs
+            crates/ai/src/rebuild/tests.rs
+            crates/ai/src/rebuild/website_language_tests.rs
+            docs/file-formats.md
         run: |
-          git show HEAD:.github/lifecycle-withdrawal-proof/format.py > "$RUNNER_TEMP/lifecycle-format.py"
+          git show HEAD:.github/lifecycle-receipt-followup/format.py > "$RUNNER_TEMP/lifecycle-format.py"
           python "$RUNNER_TEMP/lifecycle-format.py"
 
   linux:
@@ -57,10 +69,11 @@ jobs:
         export LIFECYCLE_SOURCE_TREE=${{ needs.format.outputs.tree }}
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-linux"
         export CARGO_TERM_COLOR=never
-        git show HEAD:.github/lifecycle-withdrawal-proof/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        git show HEAD:.github/lifecycle-receipt-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         export LIFECYCLE_NEGATIVE_SCRIPT="$RUNNER_TEMP/lifecycle-review-negative.py"
-        git show HEAD:.github/lifecycle-withdrawal-proof/negative.py > "$LIFECYCLE_NEGATIVE_SCRIPT"
-        git fetch --no-tags --depth=1 origin 3f38400a9dcb3074b2d555017e5a8b08a2347ea6
+        git show HEAD:.github/lifecycle-receipt-followup/negative.py > "$LIFECYCLE_NEGATIVE_SCRIPT"
+        git show HEAD:.github/lifecycle-receipt-followup/negative-specs.json > "$RUNNER_TEMP/lifecycle-review-negative-specs.json"
+        git fetch --no-tags --depth=1 origin 40ed4eb8706e84772c96a78e6667fe3a548eb19a
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$RUNNER_TEMP/lifecycle-review-runner.py" linux
@@ -90,7 +103,7 @@ jobs:
         export LIFECYCLE_SOURCE_TREE=${{ needs.format.outputs.tree }}
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-windows"
         export CARGO_TERM_COLOR=never
-        git show HEAD:.github/lifecycle-withdrawal-proof/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        git show HEAD:.github/lifecycle-receipt-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$RUNNER_TEMP/lifecycle-review-runner.py" windows
@@ -120,7 +133,7 @@ jobs:
         export LIFECYCLE_SOURCE_TREE=${{ needs.format.outputs.tree }}
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-macos"
         export CARGO_TERM_COLOR=never
-        git show HEAD:.github/lifecycle-withdrawal-proof/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        git show HEAD:.github/lifecycle-receipt-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python3 "$RUNNER_TEMP/lifecycle-review-runner.py" macos
