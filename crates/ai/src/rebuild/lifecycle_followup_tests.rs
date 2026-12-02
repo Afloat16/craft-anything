@@ -2271,26 +2271,30 @@ fn a_rejected_note_save_cannot_claim_another_workers_waiting_payload() {
         let path = dir.join(format!("{}.json", note.id));
         let before = std::fs::read(&path).unwrap();
         assert_eq!(run.add_waiting_note(note.clone(), false, None).unwrap_err().code, ErrorCode::FileChanged);
-        assert_eq!(run.waiting(), [note.clone()], "a refused save retains this window's request for reconciliation");
+        assert_eq!(run.waiting().as_slice(), std::slice::from_ref(&note), "a refused save retains this window's request for reconciliation");
 
         let mut worker = notes_worker(&ws, &run);
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
         let error = worker.added(&mut ws, false, true).err().expect("a refused save must not authorize claiming a foreign payload");
         assert_eq!(error.code, ErrorCode::FileChanged);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         for suffix in ["prompt.json", "sending.json", "read.json"] {
             assert!(!dir.join(format!("{}.{suffix}", note.id)).exists(), "the other request remains unclaimed");
         }
-        assert_eq!(run.waiting(), [note.clone()], "a failed preparation keeps the unsaved request available");
+        assert_eq!(run.waiting().as_slice(), std::slice::from_ref(&note), "a failed preparation keeps the unsaved request available");
+        assert!(!events.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "a refused preparation cannot publish a delivery");
 
         // Once its owner withdraws the competing request, this retained note really is
         // memory-only. It can still take the ordinary preparation and acceptance path.
         assert!(notes::take_back_note(&dir, &foreign, None).unwrap());
         let added = worker.added(&mut ws, false, true).unwrap().unwrap();
         assert!(added.prompt.contains(&note.text));
+        assert!(!events.try_iter().any(|event| matches!(event, RunEvent::Note { .. })), "preparing the retry does not publish delivery");
         deliver_added(&mut worker, &mut ws, &added);
         drop(added);
         assert!(run.waiting().is_empty());
-        assert_eq!(run.rx.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
+        assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 1);
         let error = notes::recover(&dir, &[notes::Carried::from(&note)]).err().expect("the successful retry is durably accepted");
         assert_eq!(error.code, ErrorCode::FileChanged);
         assert!(error.message.contains("already accepted"));
