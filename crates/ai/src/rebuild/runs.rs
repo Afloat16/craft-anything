@@ -142,13 +142,29 @@ impl RunSet {
             self.deferred_events.extend(pending);
             return Ok((Started::Running, adopted));
         }
+        let started = self.queue_saved_request(hub, ws, opts, saved.as_ref(), explicit)?;
+        Ok((started, adopted))
+    }
+
+    fn queue_saved_request(
+        &mut self,
+        hub: &AiHub,
+        mut ws: Workspace,
+        opts: RunOptions,
+        expected: Option<&queued_request::QueuedRequest>,
+        explicit: bool,
+    ) -> Result<Started, ToolError> {
         // Fail now, not when its turn comes, when no coding agent is set up.
         let cfg = hub.config();
         builder_backend(&cfg, opts.backend.as_deref().or_else(|| super::project_builder(&cfg, &ws)))?;
-        queued_request::save(&ws, &opts)?;
+        if explicit {
+            queued_request::save(&ws, &opts)?;
+        } else {
+            queued_request::save_continued(&ws, &opts, expected)?;
+        }
         ws.set_status(Status::Stopped, "Waiting for a build slot.")?;
         self.queue.push_back((ws, opts));
-        Ok((Started::Queued { position: self.queue.len() }, adopted))
+        Ok(Started::Queued { position: self.queue.len() })
     }
 
     /// A finished worker can still have usage and completion events in its receiver. Keep
@@ -906,6 +922,88 @@ mod tests {
         let mut reopened = RunSet::new(1).with_starter(remembering_requests(seen.clone()));
         reopened.start(&hub, b, RunOptions::default()).unwrap();
         assert_eq!(seen.lock().unwrap()[0].0.as_deref(), Some("Resume my change"));
+    }
+
+    #[test]
+    fn a_stale_continue_keeps_the_newer_backup_and_stays_out_of_the_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let ws = Workspace::create(directory.path(), "Queued", "Continue this request", TargetRef::None).unwrap();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        queued_request::save(&ws, &RunOptions { message: Some("Saved request A".into()), ..Default::default() }).unwrap();
+
+        let mut continued = RunOptions::default();
+        let expected = queued_request::restore(&ws, &mut continued).unwrap();
+        let retained = retained_note(41, 20, "Keep this retained note");
+        include_pending_notes(&mut continued, std::slice::from_ref(&retained), false, &[]);
+        let later = RunOptions {
+            message: Some("Another window's request B".into()),
+            asked: std::time::UNIX_EPOCH + Duration::from_secs(30),
+            ..Default::default()
+        };
+        queued_request::save(&ws, &later).unwrap();
+        let record = ws.inbox_dir().join("queued-request.json");
+        let before = std::fs::read(&record).unwrap();
+        let before_status = Workspace::open(&ws.root).unwrap().manifest.status;
+
+        // Resume the same queue-commit phase used by start_with_notes after restore and
+        // note merging, with the other window's save deterministically between them.
+        let error = set.queue_saved_request(&hub, ws.clone(), continued, expected.as_ref(), false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(&record).unwrap(), before, "the newer request keeps its complete payload and original metadata");
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, before_status, "a rejected Continue cannot change the project's status");
+        assert_eq!(set.waiting(), 0);
+        assert_eq!(set.position(&ws.root), None);
+        assert_eq!(fake.started().len(), 1, "the stale request is neither queued nor started");
+
+        let (started, _) = set.start_with_notes(&hub, ws.clone(), RunOptions::default(), std::slice::from_ref(&retained)).unwrap();
+        assert_eq!(started, Started::Queued { position: 1 }, "a fresh Continue can merge notes into the snapshot it just restored");
+        let mut saved = RunOptions::default();
+        queued_request::restore(&ws, &mut saved).unwrap();
+        assert_eq!(saved.message.as_deref(), Some(format!("{}\n\n{}", retained.text, later.message.as_deref().unwrap()).as_str()));
+        assert_eq!(saved.carried_notes, [notes::Carried::from(&retained)]);
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Stopped);
+        assert!(fake.finish(&blocker.root));
+        set.poll_with_identity(&hub);
+        assert_eq!(fake.started().len(), 2);
+        assert!(set.is_running(&ws.root));
+        assert!(!record.exists(), "a successful fresh Continue consumes its matching backup");
+        set.stop_all();
+    }
+
+    #[test]
+    fn an_empty_continue_cannot_queue_over_a_newly_saved_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let ws = Workspace::create(directory.path(), "Queued", "Continue this project", TargetRef::None).unwrap();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        let mut continued = RunOptions::default();
+        let expected = queued_request::restore(&ws, &mut continued).unwrap();
+        assert!(expected.is_none() && continued.message.is_none(), "this Continue has neither a restored request nor retained-note payload");
+
+        queued_request::save(&ws, &RunOptions { message: Some("Another window's new request B".into()), ..Default::default() }).unwrap();
+        let record = ws.inbox_dir().join("queued-request.json");
+        let before = std::fs::read(&record).unwrap();
+        let before_status = Workspace::open(&ws.root).unwrap().manifest.status;
+        let error = set.queue_saved_request(&hub, ws.clone(), continued, expected.as_ref(), false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, before_status);
+        assert_eq!(set.waiting(), 0);
+        assert_eq!(set.position(&ws.root), None);
+        assert_eq!(fake.started().len(), 1, "the empty stale Continue must not reach the starter or queue");
+
+        queued_request::save(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(std::fs::read(&record).unwrap(), before, "an explicit empty save remains a no-op");
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(set.start(&hub, ws, RunOptions::default()).unwrap(), Started::Queued { position: 1 }, "an unchanged empty Continue is still allowed");
+        set.stop_all();
     }
 
     #[test]

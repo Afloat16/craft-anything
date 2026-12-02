@@ -349,13 +349,33 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
 
 pub(super) fn save(ws: &Workspace, opts: &RunOptions) -> Result<(), ToolError> {
     let Some(saved) = QueuedRequest::from_options(opts) else { return Ok(()) };
-    check_parts(&saved)?;
+    save_checked(ws, Some(saved), |_| Ok(()))
+}
+
+/// Continue only the snapshot this caller restored. A new explicit request uses `save` and
+/// intentionally replaces the current backup instead of carrying this comparison forward.
+pub(super) fn save_continued(ws: &Workspace, opts: &RunOptions, expected: Option<&QueuedRequest>) -> Result<(), ToolError> {
+    save_checked(ws, QueuedRequest::from_options(opts), |current| {
+        if current != expected {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The saved request changed in another window before it could join the build queue.")
+                .with_remediation("Reopen the project to continue its current request, or send a new request."));
+        }
+        Ok(())
+    })
+}
+
+fn save_checked(ws: &Workspace, saved: Option<QueuedRequest>, check_current: impl FnOnce(Option<&QueuedRequest>) -> Result<(), ToolError>) -> Result<(), ToolError> {
+    if let Some(saved) = &saved {
+        check_parts(saved)?;
+    }
     with_request_lock(ws, || {
         // A newer or broken record may have appeared since the caller read it.
         let current = load(ws)?;
-        if let Some(current) = &current {
-            has_started(ws, current)?;
-        }
+        let current_started = current.as_ref().map(|current| has_started(ws, current)).transpose()?.unwrap_or(false);
+        // Restore treats a consumed backup whose cleanup was delayed as absent. Compare
+        // the same logical snapshot here without letting that residue block new notes.
+        check_current(current.as_ref().filter(|_| !current_started))?;
+        let Some(saved) = saved else { return Ok(()) };
         if has_started(ws, &saved)? {
             return Err(already_started());
         }
@@ -623,6 +643,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_continue_cannot_replace_or_recreate_another_windows_request() {
+        for change in ["replaced", "removed", "created"] {
+            let (_dir, ws) = project();
+            if change != "created" {
+                save(&ws, &request("Saved request A")).unwrap();
+            }
+            let mut continued = RunOptions::default();
+            let expected = restore(&ws, &mut continued).unwrap();
+            if expected.is_none() {
+                // Continue can also consist only of notes retained by the previous run.
+                continued = request("Retained note A");
+            }
+            let path = ws.root.join(FILE);
+            if change == "removed" {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                save(&ws, &request("Another window's saved request B")).unwrap();
+            }
+            let before = std::fs::read(&path).ok();
+
+            let error = save_continued(&ws, &continued, expected.as_ref()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::FileChanged, "{change}: Continue must recheck the snapshot it restored");
+            assert_eq!(std::fs::read(&path).ok(), before, "{change}: a stale Continue must leave the current backup exactly as it found it");
+
+            save(&ws, &request("An intentional new request C")).unwrap();
+            assert_eq!(load(&ws).unwrap().unwrap().message, "An intentional new request C", "a new explicit request can still replace the backup");
+        }
+    }
+
+    #[test]
+    fn a_consumed_backup_does_not_block_continuing_new_retained_notes() {
+        let (_dir, ws) = project();
+        save(&ws, &request("Already started request")).unwrap();
+        let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+        let mut copy = None;
+        start(&ws, Some(&saved), || {
+            copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        drop(copy);
+        assert!(ws.root.join(FILE).is_file(), "a copy delayed cleanup of the consumed backup");
+
+        let mut continued = RunOptions::default();
+        let expected = restore(&ws, &mut continued).unwrap();
+        assert!(expected.is_none() && continued.message.is_none());
+        continued = request("A new retained note");
+        save_continued(&ws, &continued, expected.as_ref()).unwrap();
+        assert_eq!(load(&ws).unwrap().unwrap().message, "A new retained note");
+        assert!(has_started(&ws, &saved).unwrap(), "saving the new note cannot reopen the previous start receipt");
+    }
+
+    #[test]
     fn reusing_a_large_legacy_backup_keeps_size_and_receipt_checks() {
         let (_dir, ws) = project();
         let message = "x".repeat(9 * 1024 * 1024);
@@ -632,7 +705,7 @@ mod tests {
         let mut restored = RunOptions::default();
         let saved = restore(&ws, &mut restored).unwrap().unwrap();
         assert!(serde_json::to_vec(&saved).unwrap().len() as u64 > MAX_BYTES, "duplicating the migrated piece would exceed the unchanged limit");
-        save(&ws, &restored).unwrap();
+        save_continued(&ws, &restored, Some(&saved)).unwrap();
         assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), bytes);
 
         let mut changed = RunOptions::default();

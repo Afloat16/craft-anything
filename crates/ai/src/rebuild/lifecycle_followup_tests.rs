@@ -2108,12 +2108,17 @@ fn a_failed_return_cleanup_cannot_retire_another_workers_new_acceptance() {
     deliver_added(&mut first, &mut ws, &added);
     drop(added);
     let dir = notes::notes_dir(&ws.inbox_dir());
-    let blocked = dir.join(format!("{id}.read.json"));
-    std::fs::create_dir(&blocked).unwrap();
+    // A foreign or unreadable active slot is now rejected before publication. Obstruct
+    // receipt retirement instead, so this still exercises a failure after publication.
+    let blocked = dir.join("accepted");
+    let receipts_parked = ws.inbox_dir().join("accepted-before-return");
+    std::fs::rename(&blocked, &receipts_parked).unwrap();
+    std::fs::write(&blocked, b"temporarily obstructed receipt folder").unwrap();
     let error = first.give_back_taken(&ws, ToolError::new(ErrorCode::ProgramFailed, "The accepted conversation was lost."));
     assert!(error.message.contains("could not be saved for a restart"));
     assert!(dir.join(format!("{id}.prompt.json")).is_file(), "the return was published before its cleanup failed");
-    std::fs::remove_dir(blocked).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::rename(receipts_parked, blocked).unwrap();
 
     let (waiting, read) = notes::recover(&dir, &[]).unwrap();
     assert!(read.is_empty());

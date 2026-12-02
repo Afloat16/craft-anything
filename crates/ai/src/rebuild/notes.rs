@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const NOTE_VERSION: u32 = 1;
 const ACCEPTANCES: &str = "accepted";
+const WITHDRAWALS: &str = "withdrawn";
 const ACCEPTANCE_VERSION: u32 = 1;
 
 fn check_version(file: &serde_json::Value) -> Result<(), craft_anything_evidence::ToolError> {
@@ -149,27 +150,44 @@ fn with_submission_lock<T>(dir: &Path, action: impl FnOnce() -> Result<T, ToolEr
 }
 
 fn acceptance_path(dir: &Path, note: &Carried) -> Result<PathBuf, ToolError> {
-    Ok(dir.join(ACCEPTANCES).join(format!("{}.json", acceptance_fingerprint(note)?)))
+    proof_path(dir, ACCEPTANCES, note)
+}
+
+#[cfg(test)]
+fn withdrawal_path(dir: &Path, note: &Carried) -> Result<PathBuf, ToolError> {
+    proof_path(dir, WITHDRAWALS, note)
+}
+
+fn proof_path(dir: &Path, kind: &str, note: &Carried) -> Result<PathBuf, ToolError> {
+    Ok(dir.join(kind).join(format!("{}.json", acceptance_fingerprint(note)?)))
 }
 
 fn has_receipt(dir: &Path, note: &Carried) -> Result<bool, ToolError> {
-    if !regular_note_directory(dir)? || !regular_note_directory(&dir.join(ACCEPTANCES))? {
+    has_proof(dir, ACCEPTANCES, note)
+}
+
+fn was_withdrawn(dir: &Path, note: &Carried) -> Result<bool, ToolError> {
+    has_proof(dir, WITHDRAWALS, note)
+}
+
+fn has_proof(dir: &Path, kind: &str, note: &Carried) -> Result<bool, ToolError> {
+    if !regular_note_directory(dir)? || !regular_note_directory(&dir.join(kind))? {
         return Ok(false);
     }
-    let path = acceptance_path(dir, note)?;
+    let path = proof_path(dir, kind, note)?;
     if !regular_note_file(&path)? {
         return Ok(false);
     }
     let bytes = craft_anything_platform::fs::read_file_capped(&path, 4096)?;
     if !regular_note_file(&path)? {
-        return Err(ToolError::new(ErrorCode::FileChanged, "The note acceptance receipt changed while it was read."));
+        return Err(ToolError::new(ErrorCode::FileChanged, "The note ownership receipt changed while it was read."));
     }
     let receipt: AcceptanceReceipt = serde_json::from_slice(&bytes).map_err(|error| ToolError::invalid(error.to_string()))?;
     if receipt.version != ACCEPTANCE_VERSION {
-        return Err(ToolError::unsupported("The note acceptance receipt has an unsupported format and is left unchanged."));
+        return Err(ToolError::unsupported("The note ownership receipt has an unsupported format and is left unchanged."));
     }
     if receipt.identity != acceptance_fingerprint(note)? {
-        return Err(ToolError::invalid("The note acceptance receipt names a different saved identity."));
+        return Err(ToolError::invalid("The note ownership receipt names a different saved identity."));
     }
     Ok(true)
 }
@@ -181,6 +199,16 @@ fn legacy_acceptance(dir: &Path, id: u64) -> Result<Option<Carried>, ToolError> 
 }
 
 fn recorded_identity(dir: &Path, path: &Path, id: u64, require_left: bool) -> Result<Option<Carried>, ToolError> {
+    let Some(value) = recorded_file(dir, path, id)? else { return Ok(None) };
+    let left = value.get("left").cloned().unwrap_or(serde_json::Value::Null);
+    if left.is_null() && !require_left {
+        return Ok(None);
+    }
+    let note = serde_json::from_value(left).map_err(|error| ToolError::invalid(format!("The note delivery receipt cannot identify its request: {error}")))?;
+    Ok(Some(Carried { id, note }))
+}
+
+fn recorded_file(dir: &Path, path: &Path, id: u64) -> Result<Option<serde_json::Value>, ToolError> {
     if !regular_note_directory(dir)? {
         return Ok(None);
     }
@@ -196,12 +224,26 @@ fn recorded_identity(dir: &Path, path: &Path, id: u64, require_left: bool) -> Re
     if value.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
         return Err(ToolError::invalid("The note delivery receipt names a different note."));
     }
-    let left = value.get("left").cloned().unwrap_or(serde_json::Value::Null);
-    if left.is_null() && !require_left {
-        return Ok(None);
+    Ok(Some(value))
+}
+
+fn original_identity(file: &serde_json::Value, identity: &Carried) -> Result<Option<Carried>, ToolError> {
+    let value = file.get("original").filter(|value| !value.is_null()).or_else(|| file.get("returned"));
+    let original: Option<Carried> = serde_json::from_value(value.cloned().unwrap_or(serde_json::Value::Null))
+        .map_err(|error| ToolError::invalid(format!("The note's original identity cannot be read: {error}")))?;
+    check_origin(identity, original.as_ref())?;
+    Ok(original)
+}
+
+fn check_origin(identity: &Carried, origin: Option<&Carried>) -> Result<(), ToolError> {
+    if let Some(origin) = origin {
+        let mut original = identity.clone();
+        original.note.added = origin.note.added;
+        if &original != origin || (origin.note.added.is_some() && origin.note.added != identity.note.added) {
+            return Err(ToolError::invalid("The note names a different original saved identity."));
+        }
     }
-    let note = serde_json::from_value(left).map_err(|error| ToolError::invalid(format!("The note delivery receipt cannot identify its request: {error}")))?;
-    Ok(Some(Carried { id, note }))
+    Ok(())
 }
 
 fn was_accepted(dir: &Path, note: &Carried) -> Result<bool, ToolError> {
@@ -211,10 +253,16 @@ fn was_accepted(dir: &Path, note: &Carried) -> Result<bool, ToolError> {
 }
 
 fn record_acceptance(dir: &Path, note: &Carried) -> Result<(), ToolError> {
-    if has_receipt(dir, note)? {
+    record_proof(dir, ACCEPTANCES, note)
+}
+
+fn record_proof(dir: &Path, kind: &str, note: &Carried) -> Result<(), ToolError> {
+    if has_proof(dir, kind, note)? {
         return Ok(());
     }
-    let directory = dir.join(ACCEPTANCES);
+    std::fs::create_dir_all(dir).map_err(|error| ToolError::io(dir.display(), error))?;
+    regular_note_directory(dir)?;
+    let directory = dir.join(kind);
     match std::fs::create_dir(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -223,7 +271,48 @@ fn record_acceptance(dir: &Path, note: &Carried) -> Result<(), ToolError> {
     regular_note_directory(&directory)?;
     let receipt = AcceptanceReceipt { version: ACCEPTANCE_VERSION, identity: acceptance_fingerprint(note)? };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| ToolError::internal(error.to_string()))?;
-    craft_anything_engine::project::write_atomic(&acceptance_path(dir, note)?, &bytes)
+    craft_anything_engine::project::write_atomic(&proof_path(dir, kind, note)?, &bytes)
+}
+
+fn withdrawn_carried() -> ToolError {
+    ToolError::new(ErrorCode::FileChanged, "This saved note was withdrawn and cannot be submitted again.")
+        .with_remediation("Keep any new instructions as a new note instead of reusing the withdrawn request.")
+}
+
+fn check_not_withdrawn(dir: &Path, identity: &Carried, origin: Option<&Carried>) -> Result<(), ToolError> {
+    check_origin(identity, origin)?;
+    if was_withdrawn(dir, identity)? || origin.map(|original| was_withdrawn(dir, original)).transpose()?.unwrap_or(false) {
+        return Err(withdrawn_carried());
+    }
+    Ok(())
+}
+
+/// An id is only a slot name. Every destructive operation must still own the complete
+/// identity in each occupied slot, including the original identity of a legacy note.
+fn check_slots(dir: &Path, identity: &Carried, origin: Option<&Carried>) -> Result<(), ToolError> {
+    for path in [pending(dir, identity.id), prompt(dir, identity.id), read(dir, identity.id), sending(dir, identity.id)] {
+        if !regular_note_file(&path)? {
+            continue;
+        }
+        let saved = recorded_identity(dir, &path, identity.id, false)?;
+        if !saved.as_ref().is_some_and(|saved| saved == identity || Some(saved) == origin) {
+            return Err(ToolError::new(ErrorCode::FileChanged, "This note's saved slot now belongs to a different request.")
+                .with_remediation("Keep both requests and reconcile the other builder's conversation before retrying."));
+        }
+    }
+    Ok(())
+}
+
+fn check_unsubmitted(dir: &Path, identity: &Carried, origin: Option<&Carried>) -> Result<(), ToolError> {
+    check_not_withdrawn(dir, identity, origin)?;
+    check_slots(dir, identity, origin)?;
+    if was_accepted(dir, identity)? || origin.map(|original| was_accepted(dir, original)).transpose()?.unwrap_or(false) {
+        return Err(accepted_carried());
+    }
+    if regular_note_file(&sending(dir, identity.id))? {
+        return Err(ToolError::new(ErrorCode::FileChanged, "The note already has an unfinished submission."));
+    }
+    Ok(())
 }
 
 fn retire_acceptance(dir: &Path, note: &Carried) -> Result<(), ToolError> {
@@ -248,7 +337,33 @@ fn accepted_carried() -> ToolError {
 
 /// Leave a note for the builder's next step: `text` is what the agent's hook hands over.
 pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result<(), craft_anything_evidence::ToolError> {
-    save_note(&pending(dir, id), id, text, left, &[], false, None)
+    with_submission_lock(dir, || {
+        if let Some(left) = left {
+            let identity = Carried { id, note: left.clone() };
+            check_unsubmitted(dir, &identity, None)?;
+            if regular_note_file(&read(dir, id))? {
+                return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
+            }
+        } else {
+            // Old hook-only records have no recoverable Left identity. They cannot replace
+            // a typed request or any record that has already changed hands.
+            for path in [pending(dir, id), prompt(dir, id), read(dir, id), sending(dir, id)] {
+                if let Some(saved) = recorded_file(dir, &path, id)?
+                    && (path != pending(dir, id) || !saved.get("left").is_none_or(serde_json::Value::is_null)
+                        || saved.get("text").and_then(serde_json::Value::as_str) != Some(text))
+                {
+                    return Err(ToolError::new(ErrorCode::FileChanged, "This note number already belongs to a different saved request."));
+                }
+            }
+        }
+        save_note(&pending(dir, id), id, text, left, &[], false, None)
+    })
+}
+
+#[derive(Default)]
+struct NoteOrigins<'a> {
+    returned: Option<&'a Carried>,
+    original: Option<&'a Carried>,
 }
 
 fn save_note(
@@ -260,16 +375,44 @@ fn save_note(
     delivered: bool,
     returned: Option<&Carried>,
 ) -> Result<(), craft_anything_evidence::ToolError> {
+    save_note_with_original(path, id, text, left, questions, delivered, NoteOrigins { returned, original: returned })
+}
+
+fn save_note_with_original(
+    path: &Path,
+    id: u64,
+    text: &str,
+    left: Option<&Left>,
+    questions: &[craft_anything_engine::questions::AskedQuestion],
+    delivered: bool,
+    origins: NoteOrigins<'_>,
+) -> Result<(), ToolError> {
     let dir = path.parent().ok_or_else(|| craft_anything_evidence::ToolError::invalid("The waiting note has no folder."))?;
     std::fs::create_dir_all(dir).map_err(|e| craft_anything_evidence::ToolError::io(dir.display(), e))?;
     let bytes =
-        serde_json::to_vec(&serde_json::json!({"version": NOTE_VERSION, "id": id, "text": text, "left": left, "questions": questions, "delivered": delivered, "returned": returned}))
+        serde_json::to_vec(&serde_json::json!({"version": NOTE_VERSION, "id": id, "text": text, "left": left, "questions": questions, "delivered": delivered,
+            "returned": origins.returned, "original": origins.original}))
             .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
     craft_anything_engine::project::write_atomic(path, &bytes)
 }
 
-pub(super) fn hand_over_note(dir: &Path, note: &super::Note, text: &str, delivered: bool) -> Result<(), craft_anything_evidence::ToolError> {
-    save_note(&pending(dir, note.id), note.id, text, Some(&Carried::from(note).note), &note.questions, delivered, None)
+#[cfg(test)]
+pub(super) fn hand_over_note(dir: &Path, note: &super::Note, text: &str, delivered: bool) -> Result<(), ToolError> {
+    hand_over_note_from(dir, note, text, delivered, None)
+}
+
+pub(super) fn hand_over_note_from(dir: &Path, note: &super::Note, text: &str, delivered: bool, origin: Option<&Carried>) -> Result<(), ToolError> {
+    with_submission_lock(dir, || {
+        let identity = Carried::from(note);
+        check_unsubmitted(dir, &identity, origin)?;
+        if regular_note_file(&read(dir, note.id))? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
+        }
+        save_note_with_original(&pending(dir, note.id), note.id, text, Some(&identity.note), &note.questions, delivered,
+            NoteOrigins { original: origin, ..NoteOrigins::default() })?;
+        // Publication and removal share both the identity check and the submission lock.
+        retire_prepared(dir, note.id)
+    })
 }
 
 pub(super) struct Waiting {
@@ -277,6 +420,7 @@ pub(super) struct Waiting {
     pub note: Left,
     pub delivered: bool,
     pub returned: Option<Carried>,
+    pub original: Option<Carried>,
 }
 
 /// The notes an earlier run left waiting (the app closed before the builder took them, #1620),
@@ -322,7 +466,9 @@ fn waiting(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Waiting>> {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "The returned note names a different saved identity."));
                 }
             }
-            notes.push(Waiting { id, note, delivered: file.get("delivered").and_then(serde_json::Value::as_bool).unwrap_or(false), returned });
+            let original = original_identity(&file, &Carried { id, note: note.clone() })
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?;
+            notes.push(Waiting { id, note, delivered: file.get("delivered").and_then(serde_json::Value::as_bool).unwrap_or(false), returned, original });
         }
     }
     Ok(notes)
@@ -398,6 +544,25 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
     check_handoffs(dir)?;
     let mut read = pending_acknowledgements(dir)?;
     let mut notes = waiting(dir, &[]).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
+    // Validate every occupied slot before any recovery cleanup. A reused numeric id must
+    // not let an older return retire another request's payload or ownership evidence.
+    for note in &notes {
+        let identity = Carried { id: note.id, note: note.note.clone() };
+        let origin = note.original.as_ref().or(note.returned.as_ref());
+        check_not_withdrawn(dir, &identity, origin)?;
+        check_slots(dir, &identity, origin)?;
+    }
+    for carried in carried {
+        check_not_withdrawn(dir, carried, None)?;
+        if let Some(saved) = notes.iter().find(|note| note.id == carried.id) {
+            if saved.note != carried.note && saved.original.as_ref() != Some(carried) && saved.returned.as_ref() != Some(carried) {
+                return Err(ToolError::new(ErrorCode::FileChanged, "A carried note's saved identity changed before this run could start.")
+                    .with_remediation("Keep both requests and check the waiting notes before continuing."));
+            }
+        } else {
+            check_slots(dir, carried, None)?;
+        }
+    }
     // A confirmed lost/empty turn writes this explicit return before retiring acceptance.
     // Its durable payload authorizes recovery even if that cleanup was interrupted.
     for note in notes.iter().filter(|note| note.returned.is_some()) {
@@ -425,14 +590,10 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
         if was_accepted(dir, carried)? {
             return Err(accepted_carried());
         }
-        if notes.iter().any(|note| note.id == carried.id && note.note != carried.note && note.returned.as_ref() != Some(carried)) {
-            return Err(craft_anything_evidence::ToolError::new(
-                craft_anything_evidence::ErrorCode::FileChanged,
-                "A carried note's saved identity changed before this run could start.",
-            )
-            .with_remediation("Keep both requests and check the waiting notes before continuing."));
-        }
-        if read.iter().any(|note| note.id == carried.id) || !take_for_prompt(dir, carried.id)? {
+        let saved = notes.iter().find(|note| note.id == carried.id);
+        let identity = saved.map(|note| Carried { id: note.id, note: note.note.clone() }).unwrap_or_else(|| carried.clone());
+        let origin = saved.and_then(|note| note.original.as_ref().or(note.returned.as_ref()));
+        if read.iter().any(|note| note.id == carried.id) || !take_for_prompt_locked(dir, &identity, origin)? {
             return Err(craft_anything_evidence::ToolError::new(
                 craft_anything_evidence::ErrorCode::FileChanged,
                 "A note included in this request was already read by the builder. The request has been kept without sending it again.",
@@ -446,7 +607,7 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
         } else {
             // A retained run may have kept this note only in memory after a failed save.
             // Restage that payload too before the successor can start its worker.
-            notes.push(Waiting { id: carried.id, note: carried.note.clone(), delivered: true, returned: None });
+            notes.push(Waiting { id: carried.id, note: carried.note.clone(), delivered: true, returned: None, original: None });
         }
     }
     // The next run restages each waiting note under its original id before starting its
@@ -454,7 +615,7 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
     Ok((notes, read))
 }
 
-pub(super) fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
     match std::fs::remove_file(prompt(dir, id)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -468,7 +629,7 @@ fn clear_unclaimed(dir: &Path) {
         if !entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name == ACCEPTANCES || name.ends_with(".read.json") || name.ends_with(".sending.json") || name.ends_with(".accepted.json"))
+            .is_some_and(|name| name == ACCEPTANCES || name == WITHDRAWALS || name.ends_with(".read.json") || name.ends_with(".sending.json") || name.ends_with(".accepted.json"))
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -490,6 +651,13 @@ pub fn take_uncarried(dir: &Path, carried: &[Carried]) -> Vec<Left> {
 }
 
 fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
+    with_submission_lock(dir, || Ok(take_left_locked(dir, wanted, carried))).unwrap_or_else(|error| {
+        log::warn!("The waiting notes were left in place: {}", error.for_people());
+        Vec::new()
+    })
+}
+
+fn take_left_locked(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
     if let Err(error) = check_handoffs(dir) {
         log::warn!("{}", error.for_people());
         return Vec::new();
@@ -506,7 +674,9 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
         Err(e) => {
             // Moving acceptance evidence out of the active folder would let a stale queued
             // request mistake its accepted note for a memory-only handoff.
-            let has_receipts = std::fs::symlink_metadata(dir.join(ACCEPTANCES)).is_ok()
+            let has_receipts = [ACCEPTANCES, WITHDRAWALS].iter().any(|kind| {
+                std::fs::symlink_metadata(dir.join(kind)).map_or_else(|error| error.kind() != std::io::ErrorKind::NotFound, |_| true)
+            })
                 || std::fs::read_dir(dir).map_or(true, |entries| {
                     entries.into_iter().any(|entry| entry.map_or(true, |entry| entry.file_name().to_str().is_some_and(|name| name.ends_with(".accepted.json"))))
                 });
@@ -526,46 +696,112 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
 }
 
 /// Take a note back before the builder read it: true when it was still waiting.
-pub fn take_back(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
+pub fn take_back(dir: &Path, id: u64) -> Result<bool, ToolError> {
     with_submission_lock(dir, || {
-        if sending(dir, id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
-            return Err(craft_anything_evidence::ToolError::new(
-                craft_anything_evidence::ErrorCode::FileChanged,
-                "This note may already have reached the builder and cannot be taken back until its submission is checked.",
-            ));
+        if regular_note_file(&sending(dir, id))? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "This note may already have reached the builder and cannot be taken back."));
         }
-        let mut removed = false;
+        if regular_note_file(&read(dir, id))? {
+            return Ok(false);
+        }
         for path in [pending(dir, id), prompt(dir, id)] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => removed = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(craft_anything_evidence::ToolError::io(path.display(), error)),
+            if let Some(identity) = recorded_identity(dir, &path, id, false)? {
+                let file = recorded_file(dir, &path, id)?.ok_or_else(|| ToolError::new(ErrorCode::FileChanged, "The waiting note changed."))?;
+                let origin = original_identity(&file, &identity)?;
+                return take_back_locked(dir, &identity, origin.as_ref());
             }
         }
-        Ok(removed)
+        // Legacy hook-only records have no Left payload and cannot be restored as cached
+        // Carried notes. Their withdrawal still shares the hook's claim lock.
+        remove_waiting(dir, id)
     })
 }
 
-/// Claim a waiting note for the next prompt against the hook's atomic rename, retaining its
-/// durable contents until acceptance. A note without any file is memory-only (its hand-over
-/// write failed); a read marker belongs to the hook.
-/// An I/O error must not be mistaken for ownership while a pending file can still be claimed.
-pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
-    match std::fs::symlink_metadata(pending(dir, id)) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(craft_anything_evidence::ToolError::invalid("The waiting note isn't a regular file.")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+/// A memory-only request needs the same lasting withdrawal evidence as a prepared one:
+/// another worker may already hold its complete payload even when this window has no file.
+pub(super) fn take_back_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<bool, ToolError> {
+    with_submission_lock(dir, || take_back_locked(dir, &Carried::from(note), origin))
+}
+
+fn take_back_locked(dir: &Path, identity: &Carried, origin: Option<&Carried>) -> Result<bool, ToolError> {
+    check_origin(identity, origin)?;
+    check_slots(dir, identity, origin)?;
+    // Validate both proof files before writing either of them. Existing valid withdrawals
+    // are idempotent, so a failed payload removal can be completed on the next attempt.
+    was_withdrawn(dir, identity)?;
+    if let Some(origin) = origin {
+        was_withdrawn(dir, origin)?;
     }
+    if regular_note_file(&sending(dir, identity.id))? {
+        return Err(ToolError::new(ErrorCode::FileChanged, "This note may already have reached the builder and cannot be taken back."));
+    }
+    if regular_note_file(&read(dir, identity.id))?
+        || was_accepted(dir, identity)?
+        || origin.map(|original| was_accepted(dir, original)).transpose()?.unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    record_proof(dir, WITHDRAWALS, identity)?;
+    if let Some(origin) = origin {
+        record_proof(dir, WITHDRAWALS, origin)?;
+    }
+    remove_waiting(dir, identity.id)?;
+    Ok(true)
+}
+
+fn remove_waiting(dir: &Path, id: u64) -> Result<bool, ToolError> {
+    let mut removed = false;
+    for path in [pending(dir, id), prompt(dir, id)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, ToolError> {
+    with_submission_lock(dir, || {
+        for path in [pending(dir, id), prompt(dir, id), read(dir, id)] {
+            if let Some(identity) = recorded_identity(dir, &path, id, false)? {
+                let file = recorded_file(dir, &path, id)?.ok_or_else(|| ToolError::new(ErrorCode::FileChanged, "The waiting note changed."))?;
+                let origin = original_identity(&file, &identity)?;
+                return take_for_prompt_locked(dir, &identity, origin.as_ref());
+            }
+        }
+        take_for_prompt_paths(dir, id)
+    })
+}
+
+/// Claim a particular waiting request against the hook, retaining its durable contents
+/// until acceptance. Only a request without a withdrawal or delivery proof is memory-only.
+pub(super) fn take_for_prompt_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<bool, ToolError> {
+    with_submission_lock(dir, || take_for_prompt_locked(dir, &Carried::from(note), origin))
+}
+
+fn take_for_prompt_locked(dir: &Path, identity: &Carried, origin: Option<&Carried>) -> Result<bool, ToolError> {
+    check_unsubmitted(dir, identity, origin)?;
+    if regular_note_file(&read(dir, identity.id))? {
+        return Ok(false);
+    }
+    take_for_prompt_paths(dir, identity.id)
+}
+
+fn take_for_prompt_paths(dir: &Path, id: u64) -> Result<bool, ToolError> {
+    regular_note_file(&pending(dir, id))?;
+    regular_note_file(&prompt(dir, id))?;
     match std::fs::rename(pending(dir, id), prompt(dir, id)) {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(prompt(dir, id)) {
-            Ok(metadata) if metadata.is_file() => Ok(true),
-            Ok(_) => Err(craft_anything_evidence::ToolError::invalid("The prepared note isn't a regular file.")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => was_read_checked(dir, id).map(|claimed| !claimed),
-            Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
-        },
-        Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if regular_note_file(&prompt(dir, id))? {
+                Ok(true)
+            } else {
+                was_read_checked(dir, id).map(|claimed| !claimed)
+            }
+        }
+        Err(error) => Err(ToolError::io(dir.display(), error)),
     }
 }
 
@@ -577,22 +813,30 @@ pub(super) fn begin_prompt(dir: &Path, note: &super::Note, origin: Option<&Carri
 
 fn begin_prompt_with(dir: &Path, note: &super::Note, origin: Option<&Carried>, checked: impl FnOnce()) -> Result<(), ToolError> {
     with_submission_lock(dir, || {
-        if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {
-            return Err(accepted_carried());
-        }
-        if regular_note_file(&sending(dir, note.id))? {
-            return Err(ToolError::new(ErrorCode::FileChanged, "The note already has an unfinished submission."));
+        let identity = Carried::from(note);
+        check_unsubmitted(dir, &identity, origin)?;
+        if regular_note_file(&read(dir, note.id))? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
         }
         checked();
         if !regular_note_file(&prompt(dir, note.id))? {
-            save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, false, None)?;
+            save_note_with_original(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, false,
+                NoteOrigins { original: origin, ..NoteOrigins::default() })?;
         }
         std::fs::rename(prompt(dir, note.id), sending(dir, note.id)).map_err(|error| ToolError::io(dir.display(), error))
     })
 }
 
 pub(super) fn refuse_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
-    with_submission_lock(dir, || std::fs::rename(sending(dir, id), prompt(dir, id)).map_err(|error| ToolError::io(dir.display(), error)))
+    with_submission_lock(dir, || {
+        let path = sending(dir, id);
+        let identity = recorded_identity(dir, &path, id, true)?.ok_or_else(|| ToolError::invalid("The note has no submission record to return."))?;
+        let file = recorded_file(dir, &path, id)?.ok_or_else(|| ToolError::new(ErrorCode::FileChanged, "The submitting note changed."))?;
+        let origin = original_identity(&file, &identity)?;
+        check_not_withdrawn(dir, &identity, origin.as_ref())?;
+        check_slots(dir, &identity, origin.as_ref())?;
+        std::fs::rename(path, prompt(dir, id)).map_err(|error| ToolError::io(dir.display(), error))
+    })
 }
 
 /// Record local acceptance while the same project reservation still covers the send. A
@@ -603,6 +847,9 @@ pub(super) fn accept_prompt(dir: &Path, note: &super::Note, origin: Option<&Carr
 
 fn accept_prompt_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), ToolError> {
     let id = note.id;
+    let identity = Carried::from(note);
+    check_not_withdrawn(dir, &identity, origin)?;
+    check_slots(dir, &identity, origin)?;
     if !regular_note_file(&sending(dir, id))? {
         return Err(ToolError::invalid("The note has no pre-submission record to acknowledge."));
     }
@@ -610,7 +857,7 @@ fn accept_prompt_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>
     if let Some(previous) = legacy_acceptance(dir, id)? {
         record_acceptance(dir, &previous)?;
     }
-    record_acceptance(dir, &Carried::from(note))?;
+    record_acceptance(dir, &identity)?;
     if let Some(origin) = origin {
         record_acceptance(dir, origin)?;
     }
@@ -642,6 +889,8 @@ fn return_note_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>, 
     if !original.matches_note(note) {
         return Err(ToolError::invalid("The returned note names a different saved identity."));
     }
+    check_not_withdrawn(dir, &identity, Some(original))?;
+    check_slots(dir, &identity, Some(original))?;
     if progress.published {
         // Another worker can recover and consume a published return even when this caller's
         // cleanup failed. Its stale in-memory authority must never recreate that payload or
@@ -684,16 +933,18 @@ fn return_note_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>, 
 /// cannot retire an acceptance recorded by another queued request in the meantime.
 pub(super) fn restage_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), ToolError> {
     with_submission_lock(dir, || {
-        if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {
-            return Err(accepted_carried());
-        }
-        if regular_note_file(&sending(dir, note.id))? {
-            return Err(ToolError::new(ErrorCode::FileChanged, "The displayed note already has an unfinished submission."));
-        }
-        if !take_for_prompt(dir, note.id)? {
+        let identity = Carried::from(note);
+        if !take_for_prompt_locked(dir, &identity, origin)? {
             return Err(ToolError::new(ErrorCode::FileChanged, "The displayed note was already read by the builder and cannot be restaged."));
         }
-        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, true, origin)
+        let file = recorded_file(dir, &prompt(dir, note.id), note.id)?;
+        let returned: Option<Carried> = serde_json::from_value(file.as_ref().and_then(|file| file.get("returned")).cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|error| ToolError::invalid(format!("The returned note's identity cannot be read: {error}")))?;
+        check_origin(&identity, returned.as_ref())?;
+        // An original legacy identity is provenance, not authority to undo acceptance.
+        // Preserve an existing confirmed return, but never invent one while restaging.
+        save_note_with_original(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, true,
+            NoteOrigins { returned: returned.as_ref(), original: origin })
     })
 }
 
@@ -714,9 +965,12 @@ pub(super) fn was_read_checked(dir: &Path, id: u64) -> Result<bool, craft_anythi
 
 /// Done with a note: its files go.
 pub fn forget(dir: &Path, id: u64) {
-    let _ = std::fs::remove_file(pending(dir, id));
-    let _ = std::fs::remove_file(read(dir, id));
-    let _ = std::fs::remove_file(prompt(dir, id));
+    if let Err(error) = with_submission_lock(dir, || {
+        remove_waiting(dir, id)?;
+        retire_read(dir, id)
+    }) {
+        log::warn!("The old note was left in place: {}", error.for_people());
+    }
 }
 
 pub(super) fn finish_acknowledgement(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
@@ -729,8 +983,15 @@ fn finish_acknowledgement_with(dir: &Path, id: u64, recorded: impl FnOnce()) -> 
         // Otherwise an acknowledgement paused after reading could re-accept a returned note.
         // A marker without Left cannot produce proof and remains as the older receipt.
         let Some(identity) = recorded_identity(dir, &read(dir, id), id, false)? else { return Ok(()) };
+        let file = recorded_file(dir, &read(dir, id), id)?.ok_or_else(|| ToolError::new(ErrorCode::FileChanged, "The hook receipt changed."))?;
+        let origin = original_identity(&file, &identity)?;
+        check_not_withdrawn(dir, &identity, origin.as_ref())?;
+        check_slots(dir, &identity, origin.as_ref())?;
         recorded();
         record_acceptance(dir, &identity)?;
+        if let Some(origin) = &origin {
+            record_acceptance(dir, origin)?;
+        }
         retire_read(dir, id)
     })
 }
@@ -745,24 +1006,43 @@ fn retire_read(dir: &Path, id: u64) -> Result<(), ToolError> {
 
 /// Start a run with no notes left over from an earlier one (ids restart with the process).
 pub fn clear(dir: &Path) {
-    clear_unclaimed(dir);
+    if let Err(error) = with_submission_lock(dir, || {
+        clear_unclaimed(dir);
+        Ok(())
+    }) {
+        log::warn!("The waiting notes were left in place: {}", error.for_people());
+    }
 }
 
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
 /// another claimer (or "take back") got first is skipped.
 pub fn claim(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut ids: Vec<u64> =
-        entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
-    ids.sort_unstable();
-    ids.into_iter()
-        .filter_map(|id| {
-            let text = std::fs::read(pending(dir, id)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?;
-            check_version(&text).ok()?;
-            std::fs::rename(pending(dir, id), read(dir, id)).ok()?;
-            text.get("text").and_then(serde_json::Value::as_str).map(String::from)
-        })
-        .collect()
+    with_submission_lock(dir, || {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
+        let mut ids: Vec<u64> =
+            entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
+        ids.sort_unstable();
+        Ok(ids.into_iter().filter_map(|id| claim_locked(dir, id).ok().flatten()).collect())
+    }).unwrap_or_else(|error| {
+        log::warn!("The builder left the waiting notes unclaimed: {}", error.for_people());
+        Vec::new()
+    })
+}
+
+fn claim_locked(dir: &Path, id: u64) -> Result<Option<String>, ToolError> {
+    let Some(file) = recorded_file(dir, &pending(dir, id), id)? else { return Ok(None) };
+    let Some(text) = file.get("text").and_then(serde_json::Value::as_str) else { return Ok(None) };
+    if let Some(identity) = recorded_identity(dir, &pending(dir, id), id, false)? {
+        let origin = original_identity(&file, &identity)?;
+        check_unsubmitted(dir, &identity, origin.as_ref())?;
+    } else if regular_note_file(&prompt(dir, id))? || regular_note_file(&sending(dir, id))? {
+        return Err(ToolError::new(ErrorCode::FileChanged, "This note number already belongs to another submission."));
+    }
+    if regular_note_file(&read(dir, id))? {
+        return Ok(None);
+    }
+    std::fs::rename(pending(dir, id), read(dir, id)).map_err(|error| ToolError::io(dir.display(), error))?;
+    Ok(Some(text.to_owned()))
 }
 
 /// The notes as context for the builder's next step, or nothing: what a coding agent's hook
@@ -783,6 +1063,10 @@ pub fn hook_output(texts: &[String]) -> Option<String> {
     let context = context(texts)?;
     Some(serde_json::json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}}).to_string())
 }
+
+#[cfg(test)]
+#[path = "notes_ownership_tests.rs"]
+mod ownership_tests;
 
 #[cfg(test)]
 mod tests {
@@ -913,9 +1197,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("2.json")).unwrap();
         assert!(left(&dir, &[]).is_err());
         assert!(take_left(&dir, true).is_empty() && !dir.exists());
-        let aside: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()).collect();
+        let aside: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("notes-unread-")).collect();
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert!(aside[0].file_name().unwrap().to_string_lossy().starts_with("notes-unread-") && aside[0].join("1.json").is_file());
+        assert!(dir.with_extension("submission.lock").is_file(), "moving unread notes preserves their permanent ownership lock");
     }
 
     #[test]
@@ -973,10 +1259,16 @@ mod tests {
                 assert_eq!(take_left(&dir, true), std::slice::from_ref(&note), "a restart retains the exact unaccepted request");
             }
         }
+        // Each terminal outcome below owns a fresh request: an accepted or withdrawn
+        // identity is intentionally no longer reusable as another unaccepted fixture.
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
         hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
         assert!(take_for_prompt(&dir, 7).unwrap());
         assert!(take_back(&dir, 7).unwrap());
         assert!(take_left(&dir, true).is_empty(), "taking back a refused prompt removes its durable copy too");
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
         hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
         assert!(take_for_prompt(&dir, 7).unwrap());
         forget(&dir, 7);
