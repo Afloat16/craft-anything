@@ -50,11 +50,15 @@ A confirmed starter error removes its receipt so the backup can be retried. If t
 cannot be saved, the error explains that the marker remains and automatic replay is blocked.
 Receipt and backup changes hold the captured project's lifecycle reservation and a separate
 stable queue lock, which serializes cooperating windows; neither lock file is removed or replaced.
-Before Continue saves a request with retained notes, it compares the complete unstarted backup
-with the request it restored under that same lock. A removed or replaced request, including
-equal words with different saved metadata, is left unchanged and Continue reports the conflict
-before joining the queue. An already started residual backup counts as no unstarted request,
-as it does during restore. A genuinely new explicit request can intentionally replace the backup.
+Before Continue saves a request with retained notes or starts it immediately, it compares the
+complete unstarted backup with the request it restored under that same lock. The comparison
+also covers an absent backup: a request saved after that read cannot be skipped by an immediate
+Continue. A removed or replaced request, including equal words with different saved metadata,
+is left unchanged and Continue reports the conflict before joining the queue or invoking the
+starter. An already started residual backup counts as no unstarted request, as it does during
+restore. A genuinely new explicit request can intentionally replace the backup. A request
+already admitted to the in-memory queue retains its own start authority; starting it leaves a
+different, later saved backup intact.
 The version-1 receipt fingerprint keeps the normalized version-4 record for a single unchanged
 legacy part, including its original request time. It omits `request_parts` and fixes `version`
 to 4 for that projection, including after the same request is saved in version 5. New version-5
@@ -348,8 +352,14 @@ calling the adapter. A confirmed local refusal restores the prepared record. Acc
 saves a version-1 receipt under `accepted/`, then moves the submitting record to
 `<id>.accepted.json` before payload cleanup. The retained receipt identifies the complete
 request, so reusing a numeric id for different words does not claim that new note was accepted.
-Legacy carried notes without a time retain evidence for their original identity as well as
-their runtime identity. Future migrations must preserve that canonical fingerprint mapping.
+Legacy notes without a time retain evidence for their original identity as well as their
+runtime identity, including ordinary waiting-note recovery. A recovered original identity
+does not itself authorize a confirmed return. Future migrations must preserve that canonical
+fingerprint mapping.
+When a retained run hands a note to a successor, the queued request carries that known
+original identity too, including a missing original time. Its dated request part keeps the
+runtime ordering used to assemble the prompt. A later acceptance can therefore reject the
+same original note even after its numeric payload has been cleaned up.
 The permanent sibling `inbox/notes.submission.lock` serializes short prompt ownership
 transitions across workers holding shared project reservations. Checking acceptance and
 claiming the submitting record happen under one OS lock; a second holder cannot submit an
@@ -361,7 +371,14 @@ a confirmed return publishes or removes any payload, every existing pending, pre
 and submitting record must name that note's complete runtime or original identity. A different
 or unreadable owner leaves all records untouched and keeps the failed return for reconciliation.
 Ordinary note restaging cannot overwrite another identity's slot or retire its prepared record.
-The receipt is capped at 4 KiB. Ordinary note cleanup retains these receipts. A later saved
+Prompt preparation and the actual submission boundary both check the complete runtime or
+known original identity under this lock. Submission claims a matching pending record again if
+ordinary restaging moved it back after preparation, leaving no second hook-claimable payload.
+Ordinary restaging also checks lasting acceptance before publishing a pending record; removal
+of the older numeric payload is not permission to deliver the same identity again.
+Full-payload identity reads accept the same note sizes the public note writer accepts, so a
+large successfully queued note remains withdrawable. The small acceptance receipt is capped
+at 4 KiB. Ordinary note cleanup retains these receipts. A later saved
 request carrying an accepted identity is kept intact and refused, rather than extracting or
 repeating words from its combined message. If an acceptance receipt cannot be written,
 the submitting record remains, and recovery stops for reconciliation rather than replaying a
@@ -379,6 +396,9 @@ recoverable `left` identity stays in place instead of fabricating one from runti
 Reading that hook identity, saving its acceptance and retiring the read marker hold the same
 short submission lock as a confirmed return, so a delayed acknowledgement cannot recreate
 acceptance after the return completed.
+The `builder-notes` CLI reports failure to acquire the submission lock on stderr with a nonzero
+exit, both with and without an expected inbox generation. A busy hook attempt leaves its pending
+notes available for the next invocation instead of reporting a successful empty claim.
 An explicitly lost or confirmed empty conversation saves returned notes as prepared records
 with `delivered: true` and their original `returned` identity before retiring the corresponding
 acceptance receipts, so they survive restart without a second feed row. Recovery can finish

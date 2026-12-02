@@ -383,8 +383,13 @@ impl RebuildRun {
         // everything below, the worker's saves included, works from this copy.
         let mut ws = ws;
         ws.reload()?;
+        let explicit = opts.message.is_some();
         let queued = queued_request::restore(&ws, &mut opts)?;
-        queued_request::start(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+        if explicit {
+            queued_request::start(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+        } else {
+            queued_request::start_continued(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+        }
     }
 
     /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.
@@ -504,7 +509,7 @@ impl RebuildRun {
         let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
         let run =
             RebuildRun { rx, stop, inbox, running: running.clone(), preview, notes, returned_notes, clean_room, feed, root, started: Instant::now(), activity };
-        run.restore_waiting(left)?;
+        run.restore_waiting_with_carried(left, carried)?;
         ctx.hold_carried_notes(carried);
         let r2 = running.clone();
         let key_store = hub.keys.clone();
@@ -546,8 +551,16 @@ impl RebuildRun {
         }
     }
 
+    #[cfg(test)]
     fn restore_waiting(&self, left: Vec<notes::Waiting>) -> Result<(), ToolError> {
+        self.restore_waiting_with_carried(left, &[])
+    }
+
+    fn restore_waiting_with_carried(&self, left: Vec<notes::Waiting>, carried: &[notes::Carried]) -> Result<(), ToolError> {
         for saved in left {
+            let identity = notes::Carried { id: saved.id, note: saved.note.clone() };
+            let added = saved.note.added.or_else(|| carried.iter().find(|carried| identity.undated_matches(carried)).and_then(|carried| carried.note.added));
+            let origin = Some(saved.returned.unwrap_or(identity));
             let n = saved.note;
             let note = Note {
                 id: saved.id,
@@ -555,9 +568,9 @@ impl RebuildRun {
                 shown: n.shown,
                 pictures: n.pictures,
                 questions: Vec::new(),
-                added: n.added.unwrap_or_else(std::time::SystemTime::now),
+                added: added.unwrap_or_else(std::time::SystemTime::now),
             };
-            self.add_waiting_note(note, saved.delivered, saved.returned)?;
+            self.add_waiting_note(note, saved.delivered, origin)?;
         }
         Ok(())
     }
@@ -600,11 +613,19 @@ impl RebuildRun {
         // answers by its own mode instead of inheriting this run's.
         let saved = self.inbox.with_reservation(|inbox| {
             let dir = notes::notes_dir(inbox);
-            if delivered { notes::restage_note(&dir, &note, origin.as_ref()) } else { notes::hand_over_note(&dir, &note, &file_text, false) }
+            if delivered {
+                notes::restage_note(&dir, &note, origin.as_ref())
+            } else if let Some(origin) = origin.as_ref() {
+                notes::hand_over_note_with_origin(&dir, &note, &file_text, false, Some(origin))
+            } else {
+                notes::hand_over_note(&dir, &note, &file_text, false)
+            }
         });
-        if delivered {
+        if delivered || origin.is_some() {
             let mut returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
-            returned.displayed.insert(note.id);
+            if delivered {
+                returned.displayed.insert(note.id);
+            }
             if let Some(origin) = origin {
                 returned.origins.insert(note.id, origin);
             }
@@ -622,6 +643,19 @@ impl RebuildRun {
         let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
         notes.iter().filter(|note| returned.displayed.contains(&note.id)).map(notes::Carried::from).collect()
+    }
+
+    /// Preserve a restored note's serialized identity while its runtime request still belongs
+    /// to this run. An external note with the same words must keep its own request time.
+    fn carried_note_identity(&self, note: &Note) -> notes::Carried {
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        if notes.contains(note) {
+            let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(origin) = returned.origin(note) {
+                return origin.clone();
+            }
+        }
+        notes::Carried::from(note)
     }
 
     /// Take back a note the agent hasn't read yet; `None` once it has.
@@ -1233,7 +1267,7 @@ impl Worker {
                 if returned.displayed.contains(&note.id) {
                     notes::restage_note(&dir, note, returned.origin(note))?;
                 }
-                if !notes::take_for_prompt(&dir, note.id)? {
+                if !notes::take_note_for_prompt(&dir, note, returned.origin(note))? {
                     read.push(note.clone());
                 }
             }

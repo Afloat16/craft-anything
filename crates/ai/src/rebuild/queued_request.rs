@@ -376,8 +376,7 @@ fn save_with_mode(ws: &Workspace, opts: &RunOptions, mode: SaveMode<'_>) -> Resu
         if let SaveMode::Continue(expected) = mode
             && current.as_ref().filter(|_| !current_started) != expected
         {
-            return Err(ToolError::new(ErrorCode::FileChanged, "The queued request changed in another window after Continue read it.")
-                .with_remediation("Keep these instructions and reopen the project's current request before continuing."));
+            return Err(changed_since_continue());
         }
         let Some(saved) = &saved else { return Ok(()) };
         if has_started(ws, saved)? {
@@ -402,13 +401,44 @@ fn already_started() -> ToolError {
         .with_remediation("Read that run's conversation before sending a new request.")
 }
 
+fn changed_since_continue() -> ToolError {
+    ToolError::new(ErrorCode::FileChanged, "The queued request changed in another window after Continue read it.")
+        .with_remediation("Keep these instructions and reopen the project's current request before continuing.")
+}
+
 /// Claim the exact saved snapshot durably before a starter can launch its worker. A receipt
 /// survives successful cleanup, so a second reader of the old snapshot cannot start it again.
 /// A later snapshot remains independent, including when an older in-memory queue starts first.
 pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
-    let Some(saved) = saved else { return starter() };
+    start_with_mode(ws, saved, StartMode::Prepared, starter)
+}
+
+/// A fresh Continue can start only the snapshot it just restored. Compare under the claim
+/// lock even when no backup was found, so another window's newly saved request is not skipped.
+pub(super) fn start_continued<T>(ws: &Workspace, expected: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    start_with_mode(ws, expected, StartMode::Continue, starter)
+}
+
+enum StartMode {
+    Prepared,
+    Continue,
+}
+
+fn start_with_mode<T>(ws: &Workspace, saved: Option<&QueuedRequest>, mode: StartMode, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    if saved.is_none() && matches!(mode, StartMode::Prepared) {
+        return starter();
+    }
     with_request_lock(ws, || {
-        validate(ws)?;
+        if matches!(mode, StartMode::Continue) {
+            let current = load(ws)?;
+            let current_started = current.as_ref().map(|current| has_started(ws, current)).transpose()?.unwrap_or(false);
+            if current.as_ref().filter(|_| !current_started) != saved {
+                return Err(changed_since_continue());
+            }
+        } else {
+            validate(ws)?;
+        }
+        let Some(saved) = saved else { return Ok(()) };
         if has_started(ws, saved)? {
             return Err(already_started());
         }
@@ -419,10 +449,13 @@ pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: i
     })?;
     match starter() {
         Ok(run) => {
-            finished(ws, saved);
+            if let Some(saved) = saved {
+                finished(ws, saved);
+            }
             Ok(run)
         }
         Err(mut error) => {
+            let Some(saved) = saved else { return Err(error) };
             let restored = with_request_lock(ws, || {
                 if has_started(ws, saved)? {
                     let path = receipt_path(ws, saved)?;
@@ -699,6 +732,16 @@ mod tests {
         let mut continued = RunOptions::default();
         let expected = restore(&ws, &mut continued).unwrap();
         assert!(expected.is_none() && continued.message.is_none(), "the stale payload must not be restored");
+        let before = std::fs::read(ws.root.join(FILE)).unwrap();
+        let mut started = false;
+        start_continued(&ws, expected.as_ref(), || {
+            started = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(started, "an already consumed backup cannot block a fresh Continue");
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before, "an absent restored snapshot must not claim the old payload");
+        assert_eq!(std::fs::read(&receipt).unwrap(), proof);
         continued.message = Some("A retained note to continue with".into());
         save_continued(&ws, &continued, expected.as_ref()).unwrap();
         assert_eq!(load(&ws).unwrap().unwrap().message, "A retained note to continue with");
@@ -846,33 +889,36 @@ mod tests {
 
     #[test]
     fn a_confirmed_start_failure_restores_its_snapshot_or_reports_the_retained_marker() {
-        for blocked in [false, true] {
-            let (_dir, ws) = project();
-            save(&ws, &request("Keep the refused start")).unwrap();
-            let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
-            let before = std::fs::read(ws.root.join(FILE)).unwrap();
-            let mut copy = None;
-            let result: Result<(), _> = start(&ws, Some(&saved), || {
+        for continued in [false, true] {
+            for blocked in [false, true] {
+                let (_dir, ws) = project();
+                save(&ws, &request("Keep the refused start")).unwrap();
+                let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+                let before = std::fs::read(ws.root.join(FILE)).unwrap();
+                let mut copy = None;
+                let starter = || {
+                    if blocked {
+                        copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+                    }
+                    Err(ToolError::new(ErrorCode::ProgramFailed, "The starter refused this request."))
+                };
+                let result: Result<(), _> = if continued { start_continued(&ws, Some(&saved), starter) } else { start(&ws, Some(&saved), starter) };
+                let error = result.unwrap_err();
+                drop(copy);
+                assert_eq!(error.code, ErrorCode::ProgramFailed);
+                assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
+                let mut next = RunOptions::default();
+                let restored = restore(&ws, &mut next).unwrap();
                 if blocked {
-                    copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+                    assert!(error.message.contains("start marker could not be removed"), "{}", error.message);
+                    assert!(error.remediation.as_deref().unwrap().contains("start receipt"));
+                    assert!(restored.is_none() && next.message.is_none(), "an uncertain rollback remains fail-closed");
+                } else {
+                    assert_eq!(error.message, "The starter refused this request.");
+                    assert_eq!(restored, Some(saved.clone()));
+                    assert_eq!(next.message.as_deref(), Some("Keep the refused start"));
+                    start(&ws, Some(&saved), || Ok(())).unwrap();
                 }
-                Err(ToolError::new(ErrorCode::ProgramFailed, "The starter refused this request."))
-            });
-            let error = result.unwrap_err();
-            drop(copy);
-            assert_eq!(error.code, ErrorCode::ProgramFailed);
-            assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
-            let mut next = RunOptions::default();
-            let restored = restore(&ws, &mut next).unwrap();
-            if blocked {
-                assert!(error.message.contains("start marker could not be removed"), "{}", error.message);
-                assert!(error.remediation.as_deref().unwrap().contains("start receipt"));
-                assert!(restored.is_none() && next.message.is_none(), "an uncertain rollback remains fail-closed");
-            } else {
-                assert_eq!(error.message, "The starter refused this request.");
-                assert_eq!(restored, Some(saved.clone()));
-                assert_eq!(next.message.as_deref(), Some("Keep the refused start"));
-                start(&ws, Some(&saved), || Ok(())).unwrap();
             }
         }
     }

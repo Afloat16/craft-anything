@@ -838,6 +838,133 @@ fn a_failed_durable_withdrawal_keeps_the_request_and_reports_the_error() {
 }
 
 #[test]
+fn a_rejected_note_cannot_claim_another_workers_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Separate note owners", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let note_dir = notes::notes_dir(&ws.inbox_dir());
+    let rejected = Note {
+        id: 7,
+        text: "The retained window's request".into(),
+        shown: "Retained request".into(),
+        pictures: vec![PathBuf::from("retained.png")],
+        questions: Vec::new(),
+        added: std::time::UNIX_EPOCH + Duration::from_secs(7),
+    };
+    let other = Note { text: "The other worker's request".into(), ..rejected.clone() };
+    notes::hand_over_note(&note_dir, &other, &other.text, false).unwrap();
+    let path = note_dir.join("7.json");
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(run.add_waiting_note(rejected.clone(), false, None).unwrap_err().code, ErrorCode::FileChanged);
+    assert_eq!(run.waiting().as_slice(), std::slice::from_ref(&rejected), "a rejected save remains available for reconciliation");
+    let mut worker = notes_worker(&ws, &run);
+    assert!(
+        matches!(worker.added(&mut ws, true, true), Err(error) if error.code == ErrorCode::FileChanged),
+        "a rejected note cannot claim the other worker's payload during real preparation"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!note_dir.join("7.prompt.json").exists() && !note_dir.join("7.sending.json").exists());
+    assert_eq!(run.waiting(), [rejected]);
+    // Once the other worker really receives its own note, the retained, distinct request
+    // has an empty slot and remains usable without retiring the other identity's receipt.
+    assert_eq!(notes::claim(&note_dir).as_slice(), std::slice::from_ref(&other.text));
+    notes::finish_acknowledgement(&note_dir, other.id).unwrap();
+    let added = worker.added(&mut ws, true, true).unwrap().unwrap();
+    deliver_added(&mut worker, &mut ws, &added);
+    assert!(run.waiting().is_empty());
+    assert!(notes::recover(&note_dir, &[notes::Carried::from(&other)]).is_err());
+}
+
+#[test]
+fn ordinary_restoration_cannot_replay_an_accepted_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Two ordinary readers", "Build it", TargetRef::None).unwrap();
+    let note_dir = notes::notes_dir(&ws.inbox_dir());
+    let left = notes::Left {
+        text: "Apply these instructions once".into(),
+        shown: "Instructions".into(),
+        added: Some(std::time::SystemTime::now()),
+        ..Default::default()
+    };
+    notes::hand_over(&note_dir, 7, &left.text, Some(&left)).unwrap();
+    let first = notes::recover(&note_dir, &[]).unwrap().0;
+    let second = notes::recover(&note_dir, &[]).unwrap().0;
+    let run = bare_run(&ws);
+    run.restore_waiting(first).unwrap();
+    let mut worker = notes_worker(&ws, &run);
+    let added = worker.added(&mut ws, true, true).unwrap().unwrap();
+    deliver_added(&mut worker, &mut ws, &added);
+    assert!(!note_dir.join("7.json").exists() && !note_dir.join("7.prompt.json").exists());
+    let stale = bare_run(&ws);
+    assert_eq!(stale.restore_waiting(second).expect_err("an accepted ordinary note must not be restaged by a stale reader").code, ErrorCode::FileChanged);
+    assert_eq!(stale.waiting().len(), 1, "the stale reader retains its rejected request without resending it");
+    assert!(notes::claim(&note_dir).is_empty());
+    assert!(notes::recover(&note_dir, &[notes::Carried { id: 7, note: left }]).is_err());
+    let mut different = stale.waiting().pop().unwrap();
+    different.added += Duration::from_secs(1);
+    notes::hand_over_note(&note_dir, &different, &different.text, false).unwrap();
+    assert_eq!(notes::claim(&note_dir).as_slice(), std::slice::from_ref(&different.text), "a new identity may reuse the numeric id");
+}
+
+#[test]
+fn legacy_ordinary_restoration_keeps_its_saved_identity() {
+    struct Accepted(usize);
+    impl Conversation for Accepted {
+        fn send(&mut self, _: &str) {
+            self.0 += 1;
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            vec![AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Legacy ordinary readers", "Build it", TargetRef::None).unwrap();
+    let note_dir = notes::notes_dir(&ws.inbox_dir());
+    let original = notes::Carried { id: 7, note: notes::Left { text: "Keep the old note once".into(), shown: "Old note".into(), ..Default::default() } };
+    notes::hand_over(&note_dir, original.id, &original.note.text, Some(&original.note)).unwrap();
+    let stale_snapshot = notes::recover(&note_dir, &[]).unwrap().0;
+    let first = bare_run(&ws);
+    first.restore_waiting(notes::recover(&note_dir, &[]).unwrap().0).unwrap();
+    let retained = first.waiting().pop().unwrap();
+    assert_eq!(first.returned_notes.lock().unwrap().origin(&retained), Some(&original), "ordinary recovery retains the exact original identity");
+    let carried = notes::Carried::from(&retained);
+    let pending: serde_json::Value = serde_json::from_slice(&std::fs::read(note_dir.join("7.json")).unwrap()).unwrap();
+    assert!(pending["left"]["added"].is_null(), "another restart must still see the original undated identity");
+    assert!(pending["returned"].is_null(), "an ordinary origin is not confirmed-return authority");
+    drop(first);
+
+    let waiting = notes::recover(&note_dir, std::slice::from_ref(&carried)).unwrap().0;
+    let successor = bare_run(&ws);
+    successor.restore_waiting_with_carried(waiting, std::slice::from_ref(&carried)).unwrap();
+    assert_eq!(successor.waiting()[0].added, retained.added, "the successor adopts this carried request's runtime time");
+    let mut worker = notes_worker(&ws, &successor);
+    worker.hold_carried_notes(std::slice::from_ref(&carried));
+    assert!(successor.waiting().is_empty(), "the initial prompt's note cannot also remain in the ordinary batch");
+    assert!(worker.carried_notes.is_some());
+    let mut accepted = Accepted(0);
+    worker.converse_turn(&mut ws, &mut accepted, "The initial request already includes the old note", false, false).unwrap();
+    assert_eq!(accepted.0, 1);
+    assert!(worker.added(&mut ws, true, true).unwrap().is_none());
+    for identity in [&original, &carried] {
+        assert!(notes::recover(&note_dir, std::slice::from_ref(identity)).is_err(), "both saved and runtime identities retain acceptance evidence");
+    }
+    assert_eq!(bare_run(&ws).restore_waiting(stale_snapshot).unwrap_err().code, ErrorCode::FileChanged);
+    assert!(notes::claim(&note_dir).is_empty());
+}
+
+#[test]
 fn every_builder_submission_reserves_its_owner_even_without_pending_notes() {
     struct Submitted {
         owner: craft_anything_engine::workspace::ProjectIdentity,

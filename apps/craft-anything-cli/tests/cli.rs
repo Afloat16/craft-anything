@@ -8,6 +8,67 @@ fn cli(args: &[&str], config: &std::path::Path) -> Output {
     Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", config).timeout(Duration::from_secs(60)).run().unwrap()
 }
 
+#[test]
+fn builder_notes_reports_a_busy_submission_without_consuming_notes() {
+    use craft_anything_ai::rebuild::notes;
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+
+    for with_generation in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(temp.path(), "Busy note hook", "Build it", TargetRef::None).unwrap();
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        let left = notes::Left { text: "Keep this until the hook can claim it".into(), shown: "Waiting note".into(), ..Default::default() };
+        notes::hand_over(&dir, 7, &left.text, Some(&left)).unwrap();
+        let pending = dir.join("7.json");
+        let before = std::fs::read(&pending).unwrap();
+        let generation = ws.identity().unwrap().generation().unwrap().to_string();
+        let mut args = vec!["builder-notes", dir.to_str().unwrap()];
+        if with_generation {
+            args.extend(["--inbox-generation", generation.as_str()]);
+        }
+        let lock = craft_anything_platform::fs::open_lock_file(&dir.with_extension("submission.lock"), true).unwrap();
+        lock.try_lock().unwrap();
+        let output = cli(&args, temp.path());
+        assert_eq!(output.code, Some(1), "a busy submission must not look like a successful empty hook");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Another worker is updating this project's note submission"));
+        assert_eq!(std::fs::read(&pending).unwrap(), before);
+        assert!(!notes::was_read(&dir, 7));
+        drop(lock);
+        let delivered = cli(&args, temp.path());
+        assert!(delivered.success);
+        let output: Value = serde_json::from_slice(&delivered.stdout).unwrap();
+        assert!(output["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains(&left.text));
+        assert!(!pending.exists() && notes::was_read(&dir, 7));
+        let repeated = cli(&args, temp.path());
+        assert!(repeated.success && repeated.stdout.is_empty(), "a released lock does not duplicate the delivered note");
+    }
+}
+
+#[test]
+fn builder_notes_delivers_waiting_notes_once() {
+    use craft_anything_ai::rebuild::notes;
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+
+    for with_generation in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(temp.path(), "Available note hook", "Build it", TargetRef::None).unwrap();
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        notes::hand_over(&dir, 7, "One available note", None).unwrap();
+        let generation = ws.identity().unwrap().generation().unwrap().to_string();
+        let mut args = vec!["builder-notes", dir.to_str().unwrap()];
+        if with_generation {
+            args.extend(["--inbox-generation", generation.as_str()]);
+        }
+        let first = cli(&args, temp.path());
+        assert!(first.success);
+        let output: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert!(output["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("One available note"));
+        let second = cli(&args, temp.path());
+        assert!(second.success && second.stdout.is_empty());
+    }
+}
+
 /// The CLI lists installation-specific depths and refuses unsupported selections using an isolated agent fixture.
 #[cfg(unix)]
 #[test]

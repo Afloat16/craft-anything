@@ -672,6 +672,34 @@ mod tests {
         assert!(e.call("rebuild_stop", json!({"project": ws.root}), ok()).is_err());
     }
 
+    #[test]
+    fn an_accepted_large_note_can_be_withdrawn_through_the_registered_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(temp.path(), "Large note", "Build it", TargetRef::None).unwrap();
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.ai = toml::from_str("[[backends]]\nname = \"Agent\"\nkind = \"agent_cli\"\nmodel = \"claude-code\"\n").unwrap();
+        let engine = Engine::shared(session, specs());
+        let hub = AiHub::with_stores(engine.clone(), temp.path().join("config.toml"), crate::KeyStore::file_only(temp.path().join("keys.toml")));
+        let mut set = RunSet::new(1).with_starter(crate::rebuild::StandIns::new().starter());
+        set.start(&hub, ws.clone(), RunOptions::default()).unwrap();
+        engine.session().ext.insert(Arc::new(Runs(Arc::new(Mutex::new(set)))));
+        let ok = || CallOptions::new(Caller::Cli).with_consent(Consent::Granted);
+        let text = "x".repeat(6 * 1024 * 1024);
+        let added = engine.call("rebuild_note", json!({"project": ws.root, "text": text}), ok()).unwrap().to_json();
+        let id = added["result"]["id"].as_u64().unwrap();
+        let path = notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.json"));
+        assert!(std::fs::metadata(&path).unwrap().len() > 16 * 1024 * 1024, "the accepted public record exceeds the old identity read cap");
+        let withdrawn = engine
+            .call("rebuild_note_withdraw", json!({"project": ws.root, "id": id}), ok())
+            .expect("a note accepted by rebuild_note must remain withdrawable")
+            .to_json();
+        let returned = withdrawn["result"]["withdrawn"].as_str().unwrap();
+        assert_eq!(returned.len(), text.len());
+        assert!(returned == text, "withdrawal returns the complete original text");
+        assert!(!path.exists());
+        assert!(engine.call("rebuild_note_withdraw", json!({"project": ws.root, "id": id}), ok()).is_err(), "the same note cannot be withdrawn twice");
+    }
+
     /// An existing project is attached, not treated as new: its saved settings stay,
     /// new-project-only options are refused, and the request becomes a follow-up.
     #[test]

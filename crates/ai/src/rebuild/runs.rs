@@ -141,9 +141,14 @@ impl RunSet {
             let _project = ws.reserve()?;
             displayed.extend(notes::displayed(&notes::notes_dir(&ws.inbox_dir()))?);
         }
-        let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
+        let retained = self.get_for_project(&project);
+        let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed, |note| {
+            retained.map_or_else(|| notes::Carried::from(note), |run| run.carried_note_identity(note))
+        });
         if self.active() < self.limit && self.queue.is_empty() {
-            let run = queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))?;
+            let starter = || (self.starter)(hub, ws.clone(), opts);
+            let run =
+                if explicit { queued_request::start(&ws, saved.as_ref(), starter)? } else { queued_request::start_continued(&ws, saved.as_ref(), starter)? };
             let pending = self.replace_run(root, run);
             self.deferred_events.extend(pending);
             return Ok((Started::Running, adopted));
@@ -384,17 +389,54 @@ fn run_key(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-fn include_pending_notes(opts: &mut RunOptions, pending: &[Note], explicit: bool, displayed: &[notes::Carried]) -> Option<feed::UserItem> {
+fn include_pending_notes(
+    opts: &mut RunOptions,
+    pending: &[Note],
+    explicit: bool,
+    displayed: &[notes::Carried],
+    mut identity: impl FnMut(&Note) -> notes::Carried,
+) -> Option<feed::UserItem> {
     use queued_request::{PartKind, RequestPart};
 
-    let mut pending: Vec<_> = pending.iter().filter(|note| !opts.carried_notes.contains(&notes::Carried::from(*note))).collect();
     if pending.is_empty() {
         return None;
     }
-    pending.sort_by_key(|note| note.added);
+    let mut pending: Vec<_> = pending
+        .iter()
+        .filter_map(|note| {
+            let runtime = notes::Carried::from(note);
+            let original = identity(note);
+            let mut included = false;
+            for carried in &mut opts.carried_notes {
+                if *carried == runtime {
+                    // An earlier queue kept the runtime date of an undated legacy note.
+                    // Upgrade only this retained run's known identity, without adding its
+                    // already included words or changing the dated request pieces.
+                    *carried = original.clone();
+                    included = true;
+                } else if *carried == original {
+                    included = true;
+                }
+            }
+            (!included).then_some((note, original))
+        })
+        .collect();
+    let mut carried = Vec::new();
+    opts.carried_notes.retain(|identity| {
+        if carried.contains(identity) {
+            false
+        } else {
+            carried.push(identity.clone());
+            true
+        }
+    });
+    if pending.is_empty() {
+        return None;
+    }
+    pending.sort_by_key(|(note, _)| note.added);
     let mut incoming: VecDeque<_> = pending
         .iter()
-        .map(|note| {
+        .map(|(note, _)| {
             let visible = !displayed.contains(&notes::Carried::from(*note));
             RequestPart {
                 kind: PartKind::Note,
@@ -446,7 +488,7 @@ fn include_pending_notes(opts: &mut RunOptions, pending: &[Note], explicit: bool
     opts.shown_pictures = combined.shown_pictures;
     opts.feed_display = combined.feed_display;
     opts.request_parts = parts;
-    opts.carried_notes.extend(pending.into_iter().map(notes::Carried::from));
+    opts.carried_notes.extend(pending.into_iter().map(|(_, identity)| identity));
     opts.feed_user()
 }
 
@@ -543,7 +585,7 @@ mod tests {
                 shown_pictures: vec![PathBuf::from("attachments/hidden-request.png")],
                 ..Default::default()
             };
-            let visible = include_pending_notes(&mut opts, std::slice::from_ref(&note), true, &displayed);
+            let visible = include_pending_notes(&mut opts, std::slice::from_ref(&note), true, &displayed, notes::Carried::from);
             assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: "de".into() }));
             assert!(opts.message.as_deref().unwrap().contains("Translate the site into German"));
             if already_displayed {
@@ -572,7 +614,7 @@ mod tests {
                 asked,
                 ..Default::default()
             };
-            let visible = include_pending_notes(&mut opts, &notes, false, &[]).unwrap();
+            let visible = include_pending_notes(&mut opts, &notes, false, &[], notes::Carried::from).unwrap();
             assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: expected.into() }));
             assert_eq!(opts.message.as_deref(), opts.shown.as_deref(), "the builder receives the same instruction order as the settings handler");
             let pictures: Vec<_> = order.map(|id| PathBuf::from(format!("attachments/note-{id}.png"))).into();
@@ -601,14 +643,14 @@ mod tests {
                 asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
                 ..Default::default()
             };
-            let first_visible = include_pending_notes(&mut first, std::slice::from_ref(&layout), false, &displayed);
+            let first_visible = include_pending_notes(&mut first, std::slice::from_ref(&layout), false, &displayed, notes::Carried::from);
             assert_eq!(first_visible.is_none(), hidden);
             queued_request::save(&ws, &first).unwrap();
 
             let reopened = Workspace::open(&ws.root).unwrap();
             let mut continued = RunOptions::default();
             queued_request::restore(&reopened, &mut continued).unwrap();
-            let visible = include_pending_notes(&mut continued, &[layout.clone(), german.clone()], false, &displayed).unwrap();
+            let visible = include_pending_notes(&mut continued, &[layout.clone(), german.clone()], false, &displayed, notes::Carried::from).unwrap();
             let ordered = format!("{original}\n\n{}\n\n{}", german.text, layout.text);
             assert_eq!(continued.message.as_deref(), Some(ordered.as_str()), "a later note cannot move the earlier French request after German");
             assert_eq!(continued.shown, continued.message, "settings retain hidden instructions as well as visible ones");
@@ -639,7 +681,7 @@ mod tests {
             assert_eq!(restored.request_parts, continued.request_parts);
 
             let later = retained_note(10, 40, "Make the search box wider");
-            include_pending_notes(&mut restored, &[layout, german, later.clone()], false, &displayed);
+            include_pending_notes(&mut restored, &[layout, german, later.clone()], false, &displayed, notes::Carried::from);
             assert_eq!(restored.message.as_deref(), Some(format!("{ordered}\n\n{}", later.text).as_str()));
             assert_eq!(recorded_language(&restored), Some(WebsiteLanguage::Requested { tag: "de".into() }));
             assert_eq!(restored.carried_notes.len(), 3);
@@ -659,7 +701,7 @@ mod tests {
         let asked = std::time::UNIX_EPOCH + Duration::from_secs(5);
         let mut fresh = RunOptions { message: Some(original.into()), shown: Some(original.into()), asked, ..Default::default() };
         queued_request::restore(&ws, &mut fresh).unwrap();
-        include_pending_notes(&mut fresh, &[german.clone(), layout.clone()], true, &[]);
+        include_pending_notes(&mut fresh, &[german.clone(), layout.clone()], true, &[], notes::Carried::from);
         assert_eq!(fresh.asked, asked, "a new explicit request keeps its own original time even when clocks disagree");
         assert_eq!(recorded_language(&fresh), Some(WebsiteLanguage::Requested { tag: "it".into() }));
         queued_request::save(&ws, &fresh).unwrap();
@@ -667,7 +709,7 @@ mod tests {
         let mut continued = RunOptions::default();
         queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut continued).unwrap();
         let between = retained_note(9, 25, "Make the search box wider");
-        include_pending_notes(&mut continued, std::slice::from_ref(&between), false, &[]);
+        include_pending_notes(&mut continued, std::slice::from_ref(&between), false, &[], notes::Carried::from);
         assert_eq!(continued.message.as_deref(), Some(format!("{}\n\n{}\n\n{}\n\n{original}", german.text, between.text, layout.text).as_str()));
         assert_eq!(recorded_language(&continued), Some(WebsiteLanguage::Requested { tag: "it".into() }), "requeueing must not undo explicit precedence");
         assert!(!continued.message.as_deref().unwrap().contains("Old request"));
@@ -676,7 +718,7 @@ mod tests {
         let mut latest = RunOptions::default();
         queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut latest).unwrap();
         let french = retained_note(10, 40, "Translate the site into French");
-        include_pending_notes(&mut latest, std::slice::from_ref(&french), false, &[]);
+        include_pending_notes(&mut latest, std::slice::from_ref(&french), false, &[], notes::Carried::from);
         assert!(latest.message.as_deref().unwrap().ends_with(&french.text));
         assert_eq!(recorded_language(&latest), Some(WebsiteLanguage::Requested { tag: "fr".into() }), "a genuinely later instruction still takes effect");
     }
@@ -688,7 +730,7 @@ mod tests {
         let notes = [retained_note(7, 10, "Translate the site into Italian"), retained_note(8, 30, "Translate the site into German")];
         let mut opts =
             RunOptions { message: Some("Rebuild this website in French".into()), shown: Some("Rebuild this website in French".into()), ..Default::default() };
-        include_pending_notes(&mut opts, &notes, true, &[]);
+        include_pending_notes(&mut opts, &notes, true, &[], notes::Carried::from);
         assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: "fr".into() }));
         assert!(opts.message.as_deref().unwrap().ends_with("Rebuild this website in French"));
     }
@@ -848,99 +890,260 @@ mod tests {
     }
 
     #[test]
-    fn continuing_rejects_a_request_changed_between_restore_and_queue() {
-        for change in ["different words", "same words with a new date", "created after an absent backup", "already started"] {
-            let directory = tempfile::tempdir().unwrap();
-            let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
-            let blocker_root = blocker.identity().unwrap().root().to_path_buf();
-            let ws = Workspace::create(directory.path(), "Queued", "A game", TargetRef::None).unwrap();
-            let hub = hub();
-            let fake = StandIns::new();
-            let mut set = RunSet::new(1).with_starter(fake.starter());
-            set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
-            let original =
-                RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
-            if change != "created after an absent backup" {
-                queued_request::save(&ws, &original).unwrap();
-            }
-            let note = retained_note(7, 20, "Keep the header blue");
-            let record = ws.root.join("inbox/queued-request.json");
-            let mut expected_bytes = None;
-            let mut expected_manifest = Vec::new();
-            let error = set
-                .start_with_notes_after_restore(&hub, ws.clone(), RunOptions::default(), std::slice::from_ref(&note), || {
-                    if change == "already started" {
-                        let snapshot = queued_request::QueuedRequest::from_options(&original).unwrap();
-                        queued_request::start(&ws, Some(&snapshot), || Ok(())).unwrap();
-                    } else {
-                        let later = RunOptions {
-                            message: Some(if change == "same words with a new date" { "Original request" } else { "Later request" }.into()),
-                            asked: std::time::UNIX_EPOCH + Duration::from_secs(30),
-                            ..Default::default()
-                        };
-                        queued_request::save(&ws, &later).unwrap();
-                    }
-                    expected_bytes = std::fs::read(&record).ok();
-                    expected_manifest = std::fs::read(ws.root.join("craft.json")).unwrap();
-                })
-                .expect_err("Continue must reject a different committed snapshot");
-            assert_eq!(error.code, craft_anything_evidence::ErrorCode::FileChanged, "{change}");
-            assert_eq!(std::fs::read(&record).ok(), expected_bytes, "{change}: preserve the other window's exact bytes or successful cleanup");
-            assert_eq!(std::fs::read(ws.root.join("craft.json")).unwrap(), expected_manifest, "{change}: a rejected request must not update status");
-            assert!(set.position(&ws.root).is_none() && set.get(&ws.root).is_none(), "{change}: do not enqueue or start the stale request");
-            assert_eq!(fake.started(), [blocker_root]);
-            let mut reopened = RunOptions::default();
-            let saved = queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
-            if change == "already started" {
-                assert!(saved.is_none() && reopened.message.is_none(), "a started request stays consumed");
-            } else {
-                assert!(saved.is_some());
-                assert_eq!(reopened.asked, std::time::UNIX_EPOCH + Duration::from_secs(30));
-                assert_eq!(reopened.message.as_deref(), Some(if change == "same words with a new date" { "Original request" } else { "Later request" }));
+    fn continuing_rejects_a_request_changed_between_restore_and_start() {
+        for queued in [false, true] {
+            for change in ["different words", "same words with a new date", "created after an absent backup", "already started"] {
+                let directory = tempfile::tempdir().unwrap();
+                let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
+                let blocker_root = blocker.identity().unwrap().root().to_path_buf();
+                let ws = Workspace::create(directory.path(), "Queued", "A game", TargetRef::None).unwrap();
+                let hub = hub();
+                let fake = StandIns::new();
+                let mut set = RunSet::new(1).with_starter(fake.starter());
+                if queued {
+                    set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+                }
+                let original =
+                    RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
+                if change != "created after an absent backup" {
+                    queued_request::save(&ws, &original).unwrap();
+                }
+                let note = retained_note(7, 20, "Keep the header blue");
+                let record = ws.root.join("inbox/queued-request.json");
+                let mut expected_bytes = None;
+                let mut expected_manifest = Vec::new();
+                let error = set
+                    .start_with_notes_after_restore(&hub, ws.clone(), RunOptions::default(), std::slice::from_ref(&note), || {
+                        if change == "already started" {
+                            let snapshot = queued_request::QueuedRequest::from_options(&original).unwrap();
+                            queued_request::start(&ws, Some(&snapshot), || Ok(())).unwrap();
+                        } else {
+                            let later = RunOptions {
+                                message: Some(if change == "same words with a new date" { "Original request" } else { "Later request" }.into()),
+                                asked: std::time::UNIX_EPOCH + Duration::from_secs(30),
+                                ..Default::default()
+                            };
+                            queued_request::save(&ws, &later).unwrap();
+                        }
+                        expected_bytes = std::fs::read(&record).ok();
+                        expected_manifest = std::fs::read(ws.root.join("craft.json")).unwrap();
+                    })
+                    .expect_err("Continue must reject a different committed snapshot");
+                assert_eq!(error.code, craft_anything_evidence::ErrorCode::FileChanged, "{change}");
+                assert_eq!(std::fs::read(&record).ok(), expected_bytes, "{change}: preserve the other window's exact bytes or successful cleanup");
+                assert_eq!(std::fs::read(ws.root.join("craft.json")).unwrap(), expected_manifest, "{change}: a rejected request must not update status");
+                assert!(set.position(&ws.root).is_none() && set.get(&ws.root).is_none(), "{change}: do not enqueue or start the stale request");
+                assert_eq!(fake.started(), if queued { vec![blocker_root] } else { Vec::new() });
+                let mut reopened = RunOptions::default();
+                let saved = queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
+                if change == "already started" {
+                    assert!(saved.is_none() && reopened.message.is_none(), "a started request stays consumed");
+                } else {
+                    assert!(saved.is_some());
+                    assert_eq!(reopened.asked, std::time::UNIX_EPOCH + Duration::from_secs(30));
+                    assert_eq!(reopened.message.as_deref(), Some(if change == "same words with a new date" { "Original request" } else { "Later request" }));
+                }
             }
         }
     }
 
     #[test]
-    fn an_explicit_request_can_replace_a_backup_saved_after_restore() {
-        let directory = tempfile::tempdir().unwrap();
-        let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
-        let ws = Workspace::create(directory.path(), "Queued", "A game", TargetRef::None).unwrap();
-        let hub = hub();
-        let mut set = RunSet::new(1).with_starter(StandIns::new().starter());
-        set.start(&hub, blocker, RunOptions::default()).unwrap();
-        queued_request::save(&ws, &RunOptions { message: Some("Original request".into()), ..Default::default() }).unwrap();
-        let explicit = RunOptions { message: Some("The person's new explicit request".into()), ..Default::default() };
-        let (started, _) = set
-            .start_with_notes_after_restore(&hub, ws.clone(), explicit, &[], || {
-                queued_request::save(&ws, &RunOptions { message: Some("A concurrent backup".into()), ..Default::default() }).unwrap();
-            })
-            .unwrap();
-        assert_eq!(started, Started::Queued { position: 1 });
-        let mut reopened = RunOptions::default();
-        queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
-        assert_eq!(reopened.message.as_deref(), Some("The person's new explicit request"));
+    fn an_explicit_request_keeps_its_intent_after_a_backup_is_saved() {
+        for queued in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
+            let ws = Workspace::create(directory.path(), "Queued", "A game", TargetRef::None).unwrap();
+            let hub = hub();
+            let fake = StandIns::new();
+            let mut starter = fake.starter();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let requests = seen.clone();
+            let mut set = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                requests.lock().unwrap().push(opts.message.clone());
+                starter(hub, ws, opts)
+            }));
+            if queued {
+                set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+            }
+            queued_request::save(&ws, &RunOptions { message: Some("Original request".into()), ..Default::default() }).unwrap();
+            let explicit = RunOptions { message: Some("The person's new explicit request".into()), ..Default::default() };
+            let (started, _) = set
+                .start_with_notes_after_restore(&hub, ws.clone(), explicit, &[], || {
+                    queued_request::save(&ws, &RunOptions { message: Some("A concurrent backup".into()), ..Default::default() }).unwrap();
+                })
+                .unwrap();
+            assert_eq!(started, if queued { Started::Queued { position: 1 } } else { Started::Running });
+            let mut reopened = RunOptions::default();
+            queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
+            assert_eq!(reopened.message.as_deref(), Some(if queued { "The person's new explicit request" } else { "A concurrent backup" }));
+            if queued {
+                fake.finish(&blocker.root);
+                set.poll(&hub);
+            }
+            assert_eq!(seen.lock().unwrap().last().unwrap().as_deref(), Some("The person's new explicit request"));
+        }
     }
 
     #[test]
     fn continuing_can_add_retained_notes_to_its_unchanged_backup() {
-        let directory = tempfile::tempdir().unwrap();
-        let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
-        let ws = Workspace::create(directory.path(), "Queued", "A game", TargetRef::None).unwrap();
-        let hub = hub();
-        let mut set = RunSet::new(1).with_starter(StandIns::new().starter());
-        set.start(&hub, blocker, RunOptions::default()).unwrap();
-        let original = RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
-        queued_request::save(&ws, &original).unwrap();
-        let note = retained_note(7, 20, "Keep the header blue");
-        assert_eq!(set.start_with_notes(&hub, ws.clone(), RunOptions::default(), std::slice::from_ref(&note)).unwrap().0, Started::Queued { position: 1 });
-        let mut reopened = RunOptions::default();
-        queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
-        assert_eq!(reopened.message.as_deref(), Some("Original request\n\nKeep the header blue"));
-        assert_eq!(reopened.carried_notes, [notes::Carried::from(&note)]);
-        assert_eq!(reopened.request_parts.len(), 2);
-        assert_eq!(reopened.request_parts[0].asked, original.asked);
-        assert_eq!(reopened.request_parts[1].asked, note.added);
+        for queued in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
+            let ws = Workspace::create(directory.path(), "Queued", "A game", TargetRef::None).unwrap();
+            let hub = hub();
+            let fake = StandIns::new();
+            let mut starter = fake.starter();
+            let seen = Arc::new(Mutex::new(None::<RunOptions>));
+            let requests = seen.clone();
+            let mut set = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                *requests.lock().unwrap() = Some(opts.clone());
+                starter(hub, ws, opts)
+            }));
+            if queued {
+                set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+            }
+            let original =
+                RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
+            queued_request::save(&ws, &original).unwrap();
+            let note = retained_note(7, 20, "Keep the header blue");
+            let (started, adopted) = set.start_with_notes(&hub, ws.clone(), RunOptions::default(), std::slice::from_ref(&note)).unwrap();
+            assert_eq!(started, if queued { Started::Queued { position: 1 } } else { Started::Running });
+            assert_eq!(adopted.unwrap().text(), note.shown, "Continue retains the original request's hidden display");
+            if queued {
+                let mut reopened = RunOptions::default();
+                queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut reopened).unwrap();
+                assert_eq!(reopened.message.as_deref(), Some("Original request\n\nKeep the header blue"));
+                assert_eq!(reopened.carried_notes, [notes::Carried::from(&note)]);
+                assert_eq!(reopened.request_parts.len(), 2);
+                assert_eq!(reopened.request_parts[0].asked, original.asked);
+                assert_eq!(reopened.request_parts[1].asked, note.added);
+                fake.finish(&blocker.root);
+                set.poll(&hub);
+            }
+            let request = seen.lock().unwrap().take().unwrap();
+            assert_eq!(request.message.as_deref(), Some("Original request\n\nKeep the header blue"));
+            assert_eq!(request.carried_notes, [notes::Carried::from(&note)]);
+            assert_eq!(request.request_parts.len(), 2);
+            assert_eq!(request.request_parts[0].asked, original.asked);
+            assert_eq!(request.request_parts[1].asked, note.added);
+            assert!(queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut RunOptions::default()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn retained_original_identities_do_not_duplicate_or_redate_queued_instructions() {
+        for runtime_snapshot in [false, true] {
+            let legacy = retained_note(7, 20, "Keep the header blue");
+            let mut original = notes::Carried::from(&legacy);
+            original.note.added = None;
+            let earlier = retained_note(8, 10, "Make the title larger");
+            let later = retained_note(9, 30, "Add a search box");
+            let mut opts = RunOptions {
+                message: Some("Build the original site".into()),
+                shown: Some("Build the original site".into()),
+                asked: std::time::UNIX_EPOCH + Duration::from_secs(5),
+                ..Default::default()
+            };
+            include_pending_notes(&mut opts, std::slice::from_ref(&legacy), false, &[], |note| {
+                if runtime_snapshot { notes::Carried::from(note) } else { original.clone() }
+            });
+            let message = opts.message.clone();
+            let parts = opts.request_parts.clone();
+            assert!(include_pending_notes(&mut opts, std::slice::from_ref(&legacy), false, &[], |_| original.clone()).is_none());
+            assert_eq!(opts.message, message, "recovering a known origin must not append its words twice");
+            assert_eq!(opts.request_parts, parts, "an identity correction does not change the saved request's time or display");
+            assert_eq!(opts.carried_notes.as_slice(), std::slice::from_ref(&original));
+
+            include_pending_notes(&mut opts, &[later.clone(), legacy.clone(), earlier.clone()], false, &[], |note| {
+                if note == &legacy { original.clone() } else { notes::Carried::from(note) }
+            });
+            assert_eq!(opts.message.as_deref(), Some(format!("Build the original site\n\n{}\n\n{}\n\n{}", earlier.text, legacy.text, later.text).as_str()));
+            assert_eq!(opts.message.as_deref().unwrap().matches(&legacy.text).count(), 1);
+            assert_eq!(opts.asked, later.added);
+            assert_eq!(
+                opts.request_parts.iter().map(|part| part.asked).collect::<Vec<_>>(),
+                [5, 10, 20, 30].map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            );
+            assert_eq!(opts.carried_notes.len(), 3);
+            assert!(opts.carried_notes.contains(&original));
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Original note identity", "Build the site", TargetRef::None).unwrap();
+            queued_request::save(&ws, &opts).unwrap();
+            let mut restored = RunOptions::default();
+            queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut restored).unwrap();
+            assert_eq!(restored.carried_notes, opts.carried_notes);
+            assert_eq!(restored.request_parts, opts.request_parts);
+        }
+    }
+
+    #[test]
+    fn a_queued_legacy_handoff_retains_acceptance_identity_after_another_window_finishes() {
+        for runtime_snapshot in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
+            let ws = Workspace::create(directory.path(), "Legacy handoff", "A game", TargetRef::None).unwrap();
+            let hub = hub();
+            let fake = StandIns::new();
+            let mut set = RunSet::new(1).with_starter(fake.starter());
+            set.start(&hub, ws.clone(), RunOptions::default()).unwrap();
+            let dir = notes::notes_dir(&ws.inbox_dir());
+            let original = notes::Carried {
+                id: 7,
+                note: notes::Left { text: "Keep this old instruction once".into(), shown: "Old instruction".into(), ..Default::default() },
+            };
+            notes::hand_over(&dir, original.id, &original.note.text, Some(&original.note)).unwrap();
+            let retained = set.get(&ws.root).unwrap();
+            retained.restore_waiting(notes::recover(&dir, &[]).unwrap().0).unwrap();
+            let pending = retained.try_pending_notes().unwrap();
+            let started_before = retained.started();
+            let mut independent = pending[0].clone();
+            independent.added += Duration::from_secs(1);
+            assert_eq!(retained.carried_note_identity(&independent), notes::Carried::from(&independent), "a new runtime note does not inherit an older origin");
+            assert!(fake.finish(&ws.root));
+            set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+            if runtime_snapshot {
+                let mut old = RunOptions::default();
+                include_pending_notes(&mut old, &pending, false, &[], notes::Carried::from);
+                queued_request::save(&ws, &old).unwrap();
+            }
+            assert_eq!(set.start_with_notes(&hub, ws.clone(), RunOptions::default(), &pending).unwrap().0, Started::Queued { position: 1 });
+            let backup = std::fs::read(ws.root.join("inbox/queued-request.json")).unwrap();
+            let mut queued = RunOptions::default();
+            queued_request::restore(&ws, &mut queued).unwrap();
+            // The real UI acknowledges the old run after queueing. Its original identity
+            // must already be in the durable queue, not left only in this window's memory.
+            set.get(&ws.root).unwrap().acknowledge_notes(&[original.id]);
+
+            // A second window can accept the same original legacy payload with a different
+            // runtime date after the first window inspected and queued its waiting notes.
+            notes::hand_over_note_with_origin(&dir, &independent, &independent.text, false, Some(&original)).unwrap();
+            assert!(notes::take_note_for_prompt(&dir, &independent, Some(&original)).unwrap());
+            notes::begin_prompt(&dir, &independent, Some(&original)).unwrap();
+            notes::accept_prompt(&dir, &independent, Some(&original)).unwrap();
+            assert!(notes::recover(&dir, &[]).unwrap().0.is_empty());
+            for suffix in ["json", "prompt.json", "sending.json", "read.json"] {
+                assert!(!dir.join(format!("7.{suffix}")).exists(), "only durable acceptance remains");
+            }
+            set.starter = Box::new(RebuildRun::start_prepared);
+            assert!(fake.finish(&blocker.root));
+            let events = set.poll_with_identity(&hub);
+            let replayed = set.get(&ws.root).is_some_and(|run| run.started() != started_before);
+            set.stop_all();
+            assert!(!replayed, "a queued legacy handoff must not start after another window accepted its original identity");
+            assert!(
+                events.iter().any(|event| {
+                    event.from_queue && matches!(&event.event, RunEvent::Finished { ok: false, message, .. } if message.contains("already accepted"))
+                }),
+                "the queued successor must report the original acceptance, not an unrelated startup failure"
+            );
+            assert_eq!(std::fs::read(ws.root.join("inbox/queued-request.json")).unwrap(), backup, "refusing the stale successor keeps its saved request");
+            assert_eq!(queued.carried_notes.as_slice(), std::slice::from_ref(&original));
+            assert_eq!(queued.message.as_deref().unwrap().matches(&original.note.text).count(), 1);
+            assert_eq!(queued.asked, pending[0].added);
+            assert_eq!(queued.request_parts.len(), 1);
+            assert_eq!(queued.request_parts[0].asked, pending[0].added);
+            assert!(notes::recover(&dir, std::slice::from_ref(&original)).is_err(), "a rejected handoff does not retire the other worker's acceptance");
+        }
     }
 
     #[test]
