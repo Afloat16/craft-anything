@@ -23,7 +23,8 @@ impl CraftApp {
 
     /// Delete a project (after the person confirmed). Never one that's building.
     pub fn delete_project(&mut self, root: &Path) {
-        if self.runs.is_busy(root) {
+        let key = project(self, root).map_or(root, crate::project::run_root);
+        if self.runs.is_busy(key) {
             return self.toast(tr("Pause the build first, then delete the project."), true);
         }
         self.act("project_delete", json!({"project": root, "confirm": true}), tr("Delete the project"));
@@ -77,7 +78,7 @@ pub fn menu(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
     ui.separator();
     if ui
-        .add_enabled_ui(!app.runs.is_busy(&ws.root), |ui| widgets::menu_item(ui, false, tr("Delete…")))
+        .add_enabled_ui(!app.runs.is_busy(crate::project::run_root(ws)), |ui| widgets::menu_item(ui, false, tr("Delete…")))
         .inner
         .on_disabled_hover_text(tr("Pause the build first."))
         .clicked()
@@ -99,7 +100,7 @@ pub fn rows(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
 
 /// The row that deletes the project: last in its list, and not there while it builds.
 pub fn delete_row(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
-    if !app.runs.is_busy(&ws.root) && widgets::action_row(ui, "trash-2", "Delete the project", true).clicked() {
+    if !app.runs.is_busy(crate::project::run_root(ws)) && widgets::action_row(ui, "trash-2", "Delete the project", true).clicked() {
         app.state.modal = Some(Modal::Delete(ws.root.clone()));
     }
 }

@@ -44,8 +44,8 @@ impl StandIns {
             let running = Arc::new(AtomicBool::new(true));
             let clean_room = opts.clean_room.unwrap_or(false);
             let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
-            if let Some(shown) = opts.shown {
-                feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures)));
+            if let Some(user) = opts.feed_user() {
+                feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(user));
             }
             all.lock().unwrap_or_else(PoisonError::into_inner).push(Handle {
                 root: ws.root.clone(),

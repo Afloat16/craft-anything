@@ -2,7 +2,7 @@
 //! attachments and identities of waiting notes it already carries. Restarting uses the current
 //! builder, mode and limits, and never starts a run by itself.
 
-use super::{RunOptions, Workspace, notes};
+use super::{RequestDisplay, RunOptions, Workspace, notes};
 use craft_anything_engine::versioned;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::fs::{read_file_capped, write_atomic};
@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "inbox/queued-request.json";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
-const STEPS: &[versioned::Step<Value>] = &[v1_to_v2, v2_to_v3];
+const STEPS: &[versioned::Step<Value>] = &[v1_to_v2, v2_to_v3, v3_to_v4];
 const _: () = assert!(1 + STEPS.len() == VERSION as usize);
 
 fn v1_to_v2(doc: &mut Value) -> Result<(), String> {
@@ -41,6 +41,16 @@ fn v2_to_v3(doc: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+fn v3_to_v4(doc: &mut Value) -> Result<(), String> {
+    let doc = doc.as_object_mut().ok_or("the queued request is not an object")?;
+    if doc.contains_key("feed_display") {
+        return Err("version 3 did not record a feed display override".into());
+    }
+    doc.insert("feed_display".into(), Value::Null);
+    doc.insert("version".into(), Value::from(4));
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QueuedRequest {
@@ -50,6 +60,8 @@ pub(super) struct QueuedRequest {
     shown: Option<String>,
     #[serde(default)]
     shown_pictures: Vec<PathBuf>,
+    #[serde(default)]
+    feed_display: Option<RequestDisplay>,
     #[serde(default)]
     carried_notes: Vec<notes::Carried>,
 }
@@ -63,6 +75,7 @@ impl QueuedRequest {
             asked: opts.asked,
             shown: opts.shown.clone(),
             shown_pictures: opts.shown_pictures.clone(),
+            feed_display: opts.feed_display.clone(),
             carried_notes: opts.carried_notes.clone(),
         })
     }
@@ -118,6 +131,7 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
         opts.asked = saved.asked;
         opts.shown.clone_from(&saved.shown);
         opts.shown_pictures.clone_from(&saved.shown_pictures);
+        opts.feed_display.clone_from(&saved.feed_display);
         opts.carried_notes.clone_from(&saved.carried_notes);
     }
     Ok(saved)
@@ -283,7 +297,7 @@ mod tests {
             "{unfinished",
             r#"{"message":"No version"}"#,
             r#"{"version":0,"message":"No such old format"}"#,
-            r#"{"version":4,"message":"Keep the newer data","future":true}"#,
+            r#"{"version":5,"message":"Keep the newer data","future":true}"#,
             r#"{"version":1,"message":"Known format","unexpected":true}"#,
             r#"{"version":1,"message":"   "}"#,
             r#"{"version":1,"message":12}"#,
@@ -291,6 +305,7 @@ mod tests {
             r#"{"version":3,"message":"Missing request time"}"#,
             r#"{"version":3,"message":"Invalid request time","asked":null}"#,
             r#"{"version":3,"message":"Invalid request time","asked":{"secs_since_epoch":-1,"nanos_since_epoch":0}}"#,
+            r#"{"version":3,"message":"No display override in this format","asked":{"secs_since_epoch":1,"nanos_since_epoch":0},"feed_display":null}"#,
         ] {
             std::fs::write(ws.root.join(FILE), bytes).unwrap();
             let mut opts = request("Do not replace unreadable words");

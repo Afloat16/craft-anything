@@ -77,8 +77,21 @@ impl RunSet {
 
     /// Start a run on `ws`, or queue it when `limit` are already working. A project that is
     /// working or queued is refused.
-    pub fn start(&mut self, hub: &AiHub, mut ws: Workspace, mut opts: RunOptions) -> Result<Started, ToolError> {
-        if self.is_running(&ws.root) || self.position(&ws.root).is_some() {
+    pub fn start(&mut self, hub: &AiHub, ws: Workspace, opts: RunOptions) -> Result<Started, ToolError> {
+        self.start_with_notes(hub, ws, opts, &[]).map(|(started, _)| started)
+    }
+
+    /// Restore the saved request before adding notes retained by a finished run. A genuinely
+    /// new message still replaces that request; retained notes alone do not.
+    pub fn start_with_notes(
+        &mut self,
+        hub: &AiHub,
+        mut ws: Workspace,
+        mut opts: RunOptions,
+        pending: &[Note],
+    ) -> Result<(Started, Option<feed::UserItem>), ToolError> {
+        let root = ws.identity()?.root().to_path_buf();
+        if self.is_running(&root) || self.position(&root).is_some() {
             return Err(
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
@@ -86,13 +99,23 @@ impl RunSet {
         // Queueing saves its waiting status too. Keep the last run's final session and builder
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
+        ws.root = root.clone();
+        let explicit = opts.message.is_some();
         let saved = queued_request::restore(&ws, &mut opts)?;
+        let mut displayed = Vec::new();
+        if !pending.is_empty() {
+            if let Some(run) = self.get(&root).filter(|run| run.project_identity().ok() == ws.identity().ok()) {
+                displayed = run.displayed_notes();
+            }
+            let _project = ws.reserve()?;
+            displayed.extend(notes::displayed(&notes::notes_dir(&ws.inbox_dir()))?);
+        }
+        let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
         if self.active() < self.limit && self.queue.is_empty() {
-            let root = ws.root.clone();
             let run = (self.starter)(hub, ws.clone(), opts)?;
             queued_request::finished(&ws, saved.as_ref());
             self.runs.insert(root, run);
-            return Ok(Started::Running);
+            return Ok((Started::Running, adopted));
         }
         // Fail now, not when its turn comes, when no coding agent is set up.
         let cfg = hub.config();
@@ -100,7 +123,7 @@ impl RunSet {
         queued_request::save(&ws, &opts)?;
         ws.set_status(Status::Stopped, "Waiting for a build slot.")?;
         self.queue.push_back((ws, opts));
-        Ok(Started::Queued { position: self.queue.len() })
+        Ok((Started::Queued { position: self.queue.len() }, adopted))
     }
 
     /// Every run's new events, by project folder, then start queued runs in the places that came
@@ -144,33 +167,41 @@ impl RunSet {
 
     /// The project's run, working or finished.
     pub fn get(&self, root: &Path) -> Option<&RebuildRun> {
-        self.runs.get(root)
+        self.runs.get(root).or_else(|| self.runs.get(&run_key(root)))
     }
 
     pub fn get_mut(&mut self, root: &Path) -> Option<&mut RebuildRun> {
-        self.runs.get_mut(root)
+        let key = if self.runs.contains_key(root) { root.to_path_buf() } else { run_key(root) };
+        self.runs.get_mut(&key)
     }
 
     /// The project's run is working.
     pub fn is_running(&self, root: &Path) -> bool {
-        self.runs.get(root).is_some_and(RebuildRun::is_running)
+        self.get(root).is_some_and(RebuildRun::is_running)
     }
 
     /// Its place in the queue (1 starts next).
     pub fn position(&self, root: &Path) -> Option<usize> {
-        self.queue.iter().position(|(ws, _)| ws.root == root).map(|i| i + 1)
+        self.queue
+            .iter()
+            .position(|(ws, _)| ws.root == root)
+            .or_else(|| {
+                let key = run_key(root);
+                self.queue.iter().position(|(ws, _)| ws.root == key)
+            })
+            .map(|i| i + 1)
     }
 
     /// The queued project's captured workspace, without reopening its path.
     pub fn queued_workspace(&self, root: &Path) -> Option<&Workspace> {
-        self.queue.iter().find(|(ws, _)| ws.root == root).map(|(ws, _)| ws)
+        self.queue.get(self.position(root)? - 1).map(|(ws, _)| ws)
     }
 
     /// The waiting request has not reached its run's feed yet. Display its exact words and
     /// pictures without treating an equal message from an earlier run as the same request.
     pub fn queued_user(&self, root: &Path) -> Option<feed::UserItem> {
-        let (_, opts) = self.queue.iter().find(|(ws, _)| ws.root == root)?;
-        opts.shown.as_ref().map(|shown| feed::UserItem::new(shown.clone(), opts.shown_pictures.clone()))
+        let (_, opts) = self.queue.get(self.position(root)? - 1)?;
+        opts.feed_user()
     }
 
     /// How many are waiting.
@@ -202,11 +233,11 @@ impl RunSet {
 
     /// Stop the project's run, or take it out of the queue.
     pub fn stop(&mut self, root: &Path) -> Stopped {
-        if let Some(i) = self.queue.iter().position(|(ws, _)| ws.root == root) {
-            self.queue.remove(i);
+        if let Some(position) = self.position(root) {
+            self.queue.remove(position - 1);
             return Stopped::Unqueued;
         }
-        match self.runs.get(root).filter(|r| r.is_running()) {
+        match self.get(root).filter(|r| r.is_running()) {
             Some(r) => {
                 r.stop();
                 Stopped::Stopping
@@ -222,6 +253,34 @@ impl RunSet {
             r.stop();
         }
     }
+}
+
+fn run_key(root: &Path) -> PathBuf {
+    // Keep a deleted project's canonical key addressable without inventing a new identity.
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn include_pending_notes(opts: &mut RunOptions, pending: &[Note], explicit: bool, displayed: &[notes::Carried]) -> Option<feed::UserItem> {
+    let pending: Vec<_> = pending.iter().filter(|note| !opts.carried_notes.contains(&notes::Carried::from(*note))).collect();
+    if pending.is_empty() {
+        return None;
+    }
+    if !explicit {
+        let saved_time = opts.message.as_ref().map(|_| opts.asked);
+        opts.asked = pending.iter().map(|note| note.added).chain(saved_time).max().unwrap_or(opts.asked);
+    }
+    let visible: Vec<_> = pending.iter().filter(|note| !displayed.contains(&notes::Carried::from(**note))).collect();
+    let mut display = opts.feed_display.clone().unwrap_or_else(|| RequestDisplay { shown: opts.shown.clone(), pictures: opts.shown_pictures.clone() });
+    let shown: Vec<_> = visible.iter().map(|note| note.shown.clone()).chain(display.shown).collect();
+    display.shown = (!shown.is_empty()).then(|| shown.join("\n\n"));
+    display.pictures = visible.iter().flat_map(|note| note.pictures.clone()).chain(display.pictures).collect();
+    opts.feed_display = Some(display);
+    let join = |part: fn(&Note) -> &str, last: Option<String>| pending.iter().map(|note| part(note).to_owned()).chain(last).collect::<Vec<_>>().join("\n\n");
+    opts.message = Some(join(|note| &note.text, opts.message.take()));
+    opts.shown = Some(join(|note| &note.shown, opts.shown.take()));
+    opts.shown_pictures = pending.iter().flat_map(|note| note.pictures.clone()).chain(std::mem::take(&mut opts.shown_pictures)).collect();
+    opts.carried_notes.extend(pending.into_iter().map(notes::Carried::from));
+    opts.feed_user()
 }
 
 /// Poll `set` every `every` on a background thread while runs wait, so queued runs start as

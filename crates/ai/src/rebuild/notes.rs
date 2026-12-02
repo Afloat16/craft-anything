@@ -7,11 +7,22 @@
 //! Notes nobody claimed still go in after the turn, as before. A note's file also keeps the
 //! person's own words ([`Left`]), so a note still waiting when the app closes isn't lost: the
 //! next run takes it as its own waiting note ([`take_left`]).
-//! A local prompt claims a durable note as `<id>.prompt.json` until its adapter accepts it;
-//! hooks cannot claim that name, while a later run can still recover an unaccepted prompt.
+//! A local prompt claims a durable note as `<id>.prompt.json`. Before submission it becomes
+//! `<id>.sending.json`, so a crash or failed receipt cannot replay a possibly accepted prompt.
+//! Confirmed refusals return to the prepared state; hook receipts survive until acknowledged.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+const NOTE_VERSION: u32 = 1;
+
+fn check_version(file: &serde_json::Value) -> Result<(), craft_anything_evidence::ToolError> {
+    match file.get("version") {
+        None => Ok(()), // Earlier notes had no version or delivery metadata.
+        Some(version) if version.as_u64() == Some(u64::from(NOTE_VERSION)) => Ok(()),
+        _ => Err(craft_anything_evidence::ToolError::unsupported("The saved note has an unsupported format and is left unchanged.")),
+    }
+}
 
 /// Where a project's notes wait for the builder.
 pub fn notes_dir(inbox: &Path) -> PathBuf {
@@ -28,6 +39,14 @@ fn read(dir: &Path, id: u64) -> PathBuf {
 
 fn prompt(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id}.prompt.json"))
+}
+
+fn sending(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.sending.json"))
+}
+
+fn accepted(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.accepted.json"))
 }
 
 /// A note as the person sent it: what a later run sends if this one ends before handing it over.
@@ -62,17 +81,40 @@ impl From<&super::Note> for Carried {
 
 /// Leave a note for the builder's next step: `text` is what the agent's hook hands over.
 pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result<(), craft_anything_evidence::ToolError> {
+    save_note(&pending(dir, id), id, text, left, &[], false)
+}
+
+fn save_note(
+    path: &Path,
+    id: u64,
+    text: &str,
+    left: Option<&Left>,
+    questions: &[craft_anything_engine::questions::AskedQuestion],
+    delivered: bool,
+) -> Result<(), craft_anything_evidence::ToolError> {
+    let dir = path.parent().ok_or_else(|| craft_anything_evidence::ToolError::invalid("The waiting note has no folder."))?;
     std::fs::create_dir_all(dir).map_err(|e| craft_anything_evidence::ToolError::io(dir.display(), e))?;
-    let bytes = serde_json::to_vec(&serde_json::json!({"id": id, "text": text, "left": left}))
-        .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
-    craft_anything_engine::project::write_atomic(&pending(dir, id), &bytes)
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({"version": NOTE_VERSION, "id": id, "text": text, "left": left, "questions": questions, "delivered": delivered}))
+            .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
+    craft_anything_engine::project::write_atomic(path, &bytes)
+}
+
+pub(super) fn hand_over_note(dir: &Path, note: &super::Note, text: &str, delivered: bool) -> Result<(), craft_anything_evidence::ToolError> {
+    save_note(&pending(dir, note.id), note.id, text, Some(&Carried::from(note).note), &note.questions, delivered)
+}
+
+pub(super) struct Waiting {
+    pub id: u64,
+    pub note: Left,
+    pub delivered: bool,
 }
 
 /// The notes an earlier run left waiting (the app closed before the builder took them, #1620),
 /// oldest first. A file without the person's words (from before they were kept) can't be sent
 /// safely and is left out, as is one that isn't a note; read notes were handed over already. A
 /// folder or file that can't be read is an error, not "no notes".
-fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
+fn waiting(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Waiting>> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         r => r?,
@@ -90,13 +132,124 @@ fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
         }
     }
     files.sort_unstable();
+    // A restart may see the atomic restaging write before its older prepared name was
+    // removed. Both names are the same request; the ordinary pending record comes first.
+    files.dedup_by_key(|(id, _)| *id);
     let mut notes = Vec::new();
     for (id, path) in files {
         let bytes = std::fs::read(path)?;
-        let note = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok());
-        notes.extend(note.filter(|l| !l.text.trim().is_empty() && !carried.iter().any(|c| c.id == id && c.note == *l)));
+        let Ok(file) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+        check_version(&file).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?;
+        if let Some(note) = file.get("left").and_then(|left| serde_json::from_value::<Left>(left.clone()).ok())
+            && !note.text.trim().is_empty()
+            && !carried.iter().any(|c| c.id == id && c.note == note)
+        {
+            notes.push(Waiting { id, note, delivered: file.get("delivered").and_then(serde_json::Value::as_bool).unwrap_or(false) });
+        }
     }
     Ok(notes)
+}
+
+fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
+    waiting(dir, carried).map(|notes| notes.into_iter().map(|note| note.note).collect())
+}
+
+pub(super) fn displayed(dir: &Path) -> Result<Vec<Carried>, craft_anything_evidence::ToolError> {
+    waiting(dir, &[])
+        .map(|notes| notes.into_iter().filter(|note| note.delivered).map(|note| Carried { id: note.id, note: note.note }).collect())
+        .map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))
+}
+
+/// Keep the hook's original receipts through startup, including its exact attached answers.
+/// A receipt is bookkeeping work, never a request to send to the builder again.
+pub(super) fn pending_acknowledgements(dir: &Path) -> Result<Vec<super::Note>, craft_anything_evidence::ToolError> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?,
+    };
+    let mut notes = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".read.json")).and_then(|id| id.parse::<u64>().ok()) else { continue };
+        let bytes = std::fs::read(entry.path()).map_err(|error| craft_anything_evidence::ToolError::io(entry.path().display(), error))?;
+        let file: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| craft_anything_evidence::ToolError::invalid(error.to_string()))?;
+        check_version(&file)?;
+        let Some(left) = file.get("left").filter(|left| !left.is_null()) else { continue };
+        let left: Left = serde_json::from_value(left.clone()).map_err(|error| craft_anything_evidence::ToolError::invalid(error.to_string()))?;
+        let questions = file.get("questions").cloned().unwrap_or_else(|| serde_json::json!([]));
+        let questions = serde_json::from_value(questions).map_err(|error| craft_anything_evidence::ToolError::invalid(error.to_string()))?;
+        notes.push(super::Note {
+            id,
+            text: left.text,
+            shown: left.shown,
+            pictures: left.pictures,
+            questions,
+            added: left.added.unwrap_or(std::time::UNIX_EPOCH),
+        });
+    }
+    notes.sort_by_key(|note| note.id);
+    Ok(notes)
+}
+
+/// An interrupted local submission needs reconciliation: neither acceptance nor refusal is
+/// known. Leave every record in place and tell the caller before clearing any waiting notes.
+pub(super) fn check_handoffs(dir: &Path) -> Result<(), craft_anything_evidence::ToolError> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
+        if entry.file_name().to_str().is_some_and(|name| name.ends_with(".sending.json")) {
+            return Err(craft_anything_evidence::ToolError::new(
+                craft_anything_evidence::ErrorCode::FileChanged,
+                "A previous note submission may already have reached the builder. Its saved request has been kept without sending it again.",
+            )
+            .with_remediation("Check the builder's conversation before retrying or removing the saved note submission."));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<super::Note>), craft_anything_evidence::ToolError> {
+    check_handoffs(dir)?;
+    let mut read = pending_acknowledgements(dir)?;
+    let mut notes = waiting(dir, &[]).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
+    // A return may have published its prepared record just before interruption prevented
+    // retiring the old hook receipt. It supersedes that receipt even when a new request
+    // already carries the returned note.
+    for note in notes.iter().filter(|note| note.delivered) {
+        if read.iter().any(|ack| ack.id == note.id && Carried::from(ack).note == note.note) {
+            finish_acknowledgement(dir, note.id)?;
+            read.retain(|ack| ack.id != note.id);
+        }
+    }
+    for note in notes.iter().filter(|note| carried.iter().any(|carried| carried.id == note.id && carried.note == note.note)) {
+        take_back(dir, note.id)?;
+    }
+    notes.retain(|note| !carried.iter().any(|carried| carried.id == note.id && carried.note == note.note));
+    // The next run restages each waiting note under its original id before starting its
+    // worker. Keep the old payload until that write succeeds, including a failed startup.
+    Ok((notes, read))
+}
+
+pub(super) fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+    match std::fs::remove_file(prompt(dir, id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+    }
+}
+
+fn clear_unclaimed(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(|name| name.ends_with(".read.json") || name.ends_with(".sending.json")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Start a run's notes: an empty folder, and the notes an earlier run left waiting. `wanted`
@@ -113,10 +266,18 @@ pub fn take_uncarried(dir: &Path, carried: &[Carried]) -> Vec<Left> {
 }
 
 fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
+    if let Err(error) = check_handoffs(dir) {
+        log::warn!("{}", error.for_people());
+        return Vec::new();
+    }
     match left(dir, carried) {
         Ok(notes) => {
-            clear(dir);
+            clear_unclaimed(dir);
             if wanted { notes } else { Vec::new() }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            log::warn!("The notes waiting in {} use an unsupported format and are left unchanged: {error}", dir.display());
+            Vec::new()
         }
         Err(e) => {
             let aside = dir
@@ -131,8 +292,22 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
 }
 
 /// Take a note back before the builder read it: true when it was still waiting.
-pub fn take_back(dir: &Path, id: u64) -> bool {
-    std::fs::remove_file(pending(dir, id)).is_ok() || std::fs::remove_file(prompt(dir, id)).is_ok()
+pub fn take_back(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
+    if sending(dir, id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
+        return Err(craft_anything_evidence::ToolError::new(
+            craft_anything_evidence::ErrorCode::FileChanged,
+            "This note may already have reached the builder and cannot be taken back until its submission is checked.",
+        ));
+    }
+    let mut removed = false;
+    for path in [pending(dir, id), prompt(dir, id)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(craft_anything_evidence::ToolError::io(path.display(), error)),
+        }
+    }
+    Ok(removed)
 }
 
 /// Claim a waiting note for the next prompt against the hook's atomic rename, retaining its
@@ -158,22 +333,47 @@ pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anythin
     }
 }
 
+/// Publish uncertainty before invoking the adapter. Memory-only notes need a record too:
+/// the adapter may accept them just before the process or filesystem fails.
+pub(super) fn begin_prompt(dir: &Path, note: &super::Note) -> Result<(), craft_anything_evidence::ToolError> {
+    if sending(dir, note.id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
+        return Err(craft_anything_evidence::ToolError::invalid("The note already has an unfinished submission."));
+    }
+    if !prompt(dir, note.id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
+        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, false)?;
+    }
+    std::fs::rename(prompt(dir, note.id), sending(dir, note.id)).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))
+}
+
+pub(super) fn refuse_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+    std::fs::rename(sending(dir, id), prompt(dir, id)).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))
+}
+
 /// Record local acceptance while the same project reservation still covers the send. A
-/// receipt left behind by failed cleanup cannot be recovered as another waiting request.
+/// failed rename leaves the pre-submission uncertainty record, never a recoverable prompt.
 pub(super) fn accept_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
-    match std::fs::rename(prompt(dir, id), read(dir, id)) {
+    match std::fs::rename(sending(dir, id), accepted(dir, id)) {
         Ok(()) => {
-            let _ = std::fs::remove_file(read(dir, id));
+            let _ = std::fs::remove_file(accepted(dir, id));
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            // The adapter already accepted this note. If a damaged receipt blocks its rename,
-            // remove the recoverable prompt rather than replaying the accepted request.
-            let _ = std::fs::remove_file(prompt(dir, id));
-            Err(craft_anything_evidence::ToolError::io(dir.display(), error))
+        Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+    }
+}
+
+/// An empty or lost turn did not receive these instructions. Publish a recoverable prepared
+/// record before retiring its old marker. It cannot race the old builder's hook for a second
+/// delivery, and retains the fact that its feed row already exists.
+pub(super) fn return_note(dir: &Path, note: &super::Note) -> Result<(), craft_anything_evidence::ToolError> {
+    save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, true)?;
+    for path in [read(dir, note.id), pending(dir, note.id), sending(dir, note.id), accepted(dir, note.id)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(craft_anything_evidence::ToolError::io(path.display(), error)),
         }
     }
+    Ok(())
 }
 
 /// The builder has read the note (it was claimed).
@@ -198,6 +398,14 @@ pub fn forget(dir: &Path, id: u64) {
     let _ = std::fs::remove_file(prompt(dir, id));
 }
 
+pub(super) fn finish_acknowledgement(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+    match std::fs::remove_file(read(dir, id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
+    }
+}
+
 /// Start a run with no notes left over from an earlier one (ids restart with the process).
 pub fn clear(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
@@ -213,6 +421,7 @@ pub fn claim(dir: &Path) -> Vec<String> {
     ids.into_iter()
         .filter_map(|id| {
             let text = std::fs::read(pending(dir, id)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?;
+            check_version(&text).ok()?;
             std::fs::rename(pending(dir, id), read(dir, id)).ok()?;
             text.get("text").and_then(serde_json::Value::as_str).map(String::from)
         })
@@ -243,6 +452,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn future_note_formats_stay_untouched_by_recovery_and_hooks() {
+        for name in ["7.json", "7.prompt.json", "7.read.json"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            let future = br#"{"version":2,"id":7,"text":"Keep the future request","left":{"text":"Keep the future request","shown":"Future"}}"#;
+            std::fs::write(&path, future).unwrap();
+            assert!(recover(&dir, &[]).is_err());
+            assert!(claim(&dir).is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), future);
+        }
+    }
+
+    #[test]
+    fn a_returned_note_supersedes_its_old_hook_receipt_even_when_carried() {
+        for carried in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = super::super::Note {
+                id: 7,
+                text: "Return the lost instructions".into(),
+                shown: "The original request".into(),
+                pictures: Vec::new(),
+                questions: Vec::new(),
+                added: std::time::UNIX_EPOCH,
+            };
+            hand_over_note(&dir, &note, &note.text, false).unwrap();
+            assert_eq!(claim(&dir), std::slice::from_ref(&note.text));
+            // Simulate interruption after return_note publishes the recoverable payload but
+            // before it retires the earlier hook receipt.
+            let identity = Carried::from(&note);
+            save_note(&prompt(&dir, note.id), note.id, &note.text, Some(&identity.note), &[], true).unwrap();
+            let carried_notes = if carried { std::slice::from_ref(&identity) } else { &[] };
+            let (waiting, read) = recover(&dir, carried_notes).unwrap();
+            assert!(read.is_empty(), "a lost conversation's old hook receipt is no longer an acknowledgement to resume");
+            assert!(!was_read(&dir, note.id));
+            assert_eq!(waiting.len(), usize::from(!carried));
+            if let Some(saved) = waiting.first() {
+                assert_eq!(saved.note, identity.note);
+            }
+        }
+    }
+
+    #[test]
     fn a_note_changes_hands_once_and_can_be_taken_back_until_then() {
         let d = tempfile::tempdir().unwrap();
         let dir = notes_dir(d.path());
@@ -250,10 +504,10 @@ mod tests {
         hand_over(&dir, 2, "make the header blue", None).unwrap();
         hand_over(&dir, 10, "add a contact form", None).unwrap();
         hand_over(&dir, 3, "never mind the footer", None).unwrap();
-        assert!(take_back(&dir, 3), "still waiting: it can be taken back");
+        assert!(take_back(&dir, 3).unwrap(), "still waiting: it can be taken back");
         assert_eq!(claim(&dir), ["make the header blue", "add a contact form"], "oldest first, by number");
         assert!(was_read(&dir, 2) && was_read(&dir, 10) && !was_read(&dir, 3));
-        assert!(!take_back(&dir, 2), "read notes can't be taken back");
+        assert!(!take_back(&dir, 2).unwrap(), "read notes can't be taken back");
         assert!(claim(&dir).is_empty(), "each note is handed over once");
         forget(&dir, 2);
         assert!(!was_read(&dir, 2));
@@ -343,6 +597,18 @@ mod tests {
             assert!(claim(&dir).is_empty(), "a prepared prompt cannot also be read by the hook");
             assert!(take_for_prompt(&dir, 7).unwrap(), "a refused prompt can be prepared again");
             if accepted {
+                begin_prompt(
+                    &dir,
+                    &super::super::Note {
+                        id: 7,
+                        text: note.text.clone(),
+                        shown: note.shown.clone(),
+                        pictures: note.pictures.clone(),
+                        questions: Vec::new(),
+                        added: note.added.unwrap(),
+                    },
+                )
+                .unwrap();
                 accept_prompt(&dir, 7).unwrap();
                 assert!(take_left(&dir, true).is_empty(), "accepted prompts never replay after a restart");
             } else {
@@ -351,15 +617,57 @@ mod tests {
         }
         hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
         assert!(take_for_prompt(&dir, 7).unwrap());
-        assert!(take_back(&dir, 7));
+        assert!(take_back(&dir, 7).unwrap());
         assert!(take_left(&dir, true).is_empty(), "taking back a refused prompt removes its durable copy too");
         hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
         assert!(take_for_prompt(&dir, 7).unwrap());
         forget(&dir, 7);
         assert!(take_left(&dir, true).is_empty());
         assert!(take_for_prompt(&dir, 8).unwrap(), "an initially memory-only note remains usable");
+        assert!(accept_prompt(&dir, 8).is_err(), "a missing pre-submission record cannot prove that the acceptance receipt was saved");
+        begin_prompt(
+            &dir,
+            &super::super::Note { id: 8, text: note.text, shown: note.shown, pictures: note.pictures, questions: Vec::new(), added: note.added.unwrap() },
+        )
+        .unwrap();
+        assert!(sending(&dir, 8).is_file(), "memory-only notes also have an uncertainty record before submission");
         accept_prompt(&dir, 8).unwrap();
-        assert!(!dir.exists(), "acceptance does not invent a durable record for a memory-only note");
+        assert!(take_left(&dir, true).is_empty(), "the accepted memory-only note does not become a recovered request");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_obstructed_acceptance_keeps_uncertainty_until_a_confirmed_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let note = super::super::Note {
+            id: 7,
+            text: "Keep the complete request".into(),
+            shown: "Complete request".into(),
+            pictures: vec![PathBuf::from("pictures/request.png")],
+            questions: Vec::new(),
+            added: std::time::SystemTime::now(),
+        };
+        hand_over_note(&dir, &note, &note.text, false).unwrap();
+        assert!(take_for_prompt(&dir, note.id).unwrap());
+        begin_prompt(&dir, &note).unwrap();
+        let submitted = std::fs::read(sending(&dir, note.id)).unwrap();
+        let stored = temp.path().join("blocked-notes");
+        std::fs::rename(&dir, &stored).unwrap();
+        std::fs::write(&dir, b"temporarily obstructed folder").unwrap();
+        assert!(accept_prompt(&dir, note.id).is_err());
+        assert!(std::fs::remove_file(sending(&dir, note.id)).is_err(), "both receipt rename and fallback removal are unavailable");
+        assert!(recover(&dir, &[]).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&stored, &dir).unwrap();
+        assert!(recover(&dir, &[]).is_err(), "restoring storage cannot turn an uncertain acceptance into a new request");
+        assert_eq!(std::fs::read(sending(&dir, note.id)).unwrap(), submitted, "reconciliation retains the original payload");
+        assert!(take_back(&dir, note.id).is_err(), "an uncertain send cannot be reported as withdrawn");
+        refuse_prompt(&dir, note.id).unwrap();
+        let (waiting, read) = recover(&dir, &[]).unwrap();
+        assert!(read.is_empty());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].note, Carried::from(&note).note, "a confirmed refusal still recovers automatically");
     }
 
     #[test]

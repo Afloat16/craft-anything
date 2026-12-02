@@ -10,7 +10,8 @@ is `crates/engine/src/versioned.rs`.
 | `<project>/craft.json` | `engine::workspace` (`Manifest`) | `MANIFEST_VERSION` = 8 (`version`; missing = 0; 3 adds `approvals`, 4 adds the saved builder session's mode `agent_session_deep`, 5 adds the current capture's mode `capture_deep`, 6 adds the toolchain a move to another language was confirmed with, `toolchain`, 7 adds the optional website-language choice `website_language`, 8 adds an optional immutable project `generation` without changing version-7 fields; a version-3 session and a version-4 capture migrate as Deep) | brought forward, saved as current | opened read-only: saving is refused, also by a build that read the file before a newer one brought it forward (builds before version 6 don't check this, so close them before running a newer one on the same project) |
 | `<project>/inbox/project-lifecycle.json` | `engine::workspace::lifecycle` (under the permanent `inbox/project.lock`) | `kind = "craft-anything-project-lifecycle"`, `version = 1`; generation, original creation time, `app_in_root` and `preparing`/`active`/`terminal` state | only a legacy manifest without a generation can initialize a missing record on its first mutation; reads do not create it | unknown, malformed, linked or non-regular records are preserved and writes are refused |
 | `<project>/inbox/build-progress.json` | `engine::workspace::progress` (`BuildProgress`; written only by the rebuild run) | `BUILD_PROGRESS_VERSION` = 2 (`version`; missing = 0; 2 adds `checked`, the round kept while nothing it looked at changes) | brought forward; an absent file starts with no counted turns | the build stops and the record is left unchanged |
-| `<project>/inbox/queued-request.json` | `ai::rebuild::queued_request` (`QueuedRequest`; written before a run joins the queue) | 3 (`version`, required; `message` and original request time `asked`, optional `shown`, `shown_pictures` and `carried_notes` defaulting to empty lists; carried notes record their id and original text, shown text, pictures and known time; schema derived from the record type) | version 1 has no carried-note identities, so separately waiting notes are preserved; versions 1 and 2 have no request time and migrate with the Unix epoch; an absent file means no queued request | the start stops and the record is left unchanged |
+| `<project>/inbox/queued-request.json` | `ai::rebuild::queued_request` (`QueuedRequest`; written before a run joins the queue) | 4 (`version`, required; `message` and original request time `asked`, optional `shown`, `shown_pictures` and `carried_notes` defaulting to empty lists; carried notes record their id and original text, shown text, pictures and known time; optional `feed_display` distinguishes new feed material from instructions already displayed; schema derived from the record type) | version 1 has no carried-note identities, so separately waiting notes are preserved; versions 1 and 2 have no request time and migrate with the Unix epoch; versions 1–3 display the original `shown` request; an absent file means no queued request | the start stops and the record is left unchanged |
+| `<project>/inbox/notes/<id>*.json` | `ai::rebuild::notes` | 1 (`version`; original `left` request, exact attached `questions` and `delivered` feed flag; the filename records pending, prepared, submitting, accepted or hook-read ownership) | unversioned notes keep their original payload; missing questions and delivery metadata default to empty and false | recovery stops without changing the files; hooks leave them unclaimed |
 | `config.toml` (`settings::config_dir()`) | `engine::settings` (`Settings`) | `SETTINGS_VERSION` = 2 (`version`; missing = 0; 2 moved `[engines.ghidra] enabled` to `deep_mode`) | brought forward | loaded, never saved over |
 | `<name>.cany/project.toml` | `engine::project` (`ProjectMeta`) | `FORMAT_VERSION` = 1 (`format_version`, required) | brought forward | refused, with "update Craft Anything" |
 | `<project>/transcript.json` | `ai::context` (the API builder's conversation) | `TRANSCRIPT_VERSION` = 2 (`{version, deep, history}`; a version-1 transcript counts as Deep) | read as before; one without `deep` is resumed only in Deep | skipped when resuming (see [Newer files](#newer-files)) |
@@ -28,7 +29,7 @@ A saved `User` message with pictures is `{text, pictures: [paths]}`, where the p
 copies in the project's `attachments/`; one without pictures stays the plain string earlier
 versions wrote.
 
-Other JSON in a project (`assets.json`, `inbox/` except `build-progress.json`, `queued-request.json`, `project-lifecycle.json` and `*.delivery.json`, `checks/`,
+Other JSON in a project (`assets.json`, `inbox/` except `build-progress.json`, `queued-request.json`, `project-lifecycle.json`, `notes/` and `*.delivery.json`, `checks/`,
 evidence records) has no version yet; add one the first time its shape changes.
 
 The queued request keeps the person's words, attachment paths and original request time, not a
@@ -40,6 +41,10 @@ request time. The file is capped at 16 MiB; malformed, oversized, unreadable and
 never treated as an absent request or overwritten. Reading does not consume it. Starting a
 worker removes the matching saved record; a failed start or a pause leaves it for retry. This
 backup does not provide exactly-once delivery across a crash after the worker has started.
+Version 4 keeps an optional `feed_display` object with `shown` and `pictures`. An absent object
+uses the original display; an object whose `shown` is null adds no new feed row. Retained notes
+that were already displayed still reach the builder and project-settings logic, while a new
+explicit request keeps its own row even if its words match a prior note.
 
 ## Stand-in cached responses
 
@@ -268,15 +273,24 @@ Preparation, progress-save, preflight errors and local submission refusals resto
 ahead of later arrivals. Two confirmed empty builder attempts return their unreceived notes;
 an empty attempt followed by a locally refused retry also returns them. An accepted retry
 does not duplicate their delivery event.
+The local prompt moves `<id>.json` to `<id>.prompt.json`, then to `<id>.sending.json` before
+calling the adapter. A confirmed local refusal restores the prepared record. Acceptance moves
+the submitting record to `<id>.accepted.json` before cleanup. If its receipt cannot be written,
+the submitting record remains, and recovery stops for reconciliation rather than replaying a
+possibly accepted prompt. Every submission, including one without notes, holds the original
+project's reservation through local acceptance and releases it before polling the turn.
 An existing regular `*.read.json` marker means the hook already claimed the note; delayed
 bookkeeping does not put it back into the unsent queue or a finished run's next message.
 The final no-prompt check still acknowledges claimed notes, including request settings and
 Just-ask answers, before removing their markers. Busy acknowledgements remain separate from
-unsent requests and can retry without repeating the prompt.
-An explicitly lost conversation may return its claimed notes through the existing recovery
-path. If the original project or its read markers cannot be verified at finished-run handoff,
-the queue stays in that run's memory and the error is logged. This is not durable recovery
-for memory-only notes after process exit.
+unsent requests and can retry without repeating the prompt. A paused run keeps those receipts
+and their exact answer identities; a later run finishes them before applying a newer request.
+An explicitly lost or confirmed empty conversation saves returned notes as prepared records
+with `delivered: true`, so they survive restart without a second feed row. They remain prepared,
+outside the hook's pending-file scan. A failed withdrawal retains the in-memory note and reports
+the storage error. If the original project or its read markers cannot be verified at finished-run
+handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
+failure is reported. Unsaved memory-only notes do not survive process exit.
 
 ## Newer files
 

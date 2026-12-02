@@ -2349,7 +2349,7 @@ mod picking_up_a_build {
 
     #[test]
     fn a_restored_queued_request_keeps_separate_waiting_notes() {
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 4] {
             let b = bench();
             let ws = worked_on(&b);
             let picture = ws.root.join("attachments/colors.png");
@@ -2362,6 +2362,12 @@ mod picking_up_a_build {
                 std::fs::write(
                     ws.inbox_dir().join("queued-request.json"),
                     r#"{"version":2,"message":"Add a search box","shown":null,"shown_pictures":[],"carried_notes":[]}"#,
+                )
+                .unwrap();
+            } else if version == 3 {
+                std::fs::write(
+                    ws.inbox_dir().join("queued-request.json"),
+                    r#"{"version":3,"message":"Add a search box","shown":null,"shown_pictures":[],"carried_notes":[],"asked":{"secs_since_epoch":1,"nanos_since_epoch":0}}"#,
                 )
                 .unwrap();
             } else {
