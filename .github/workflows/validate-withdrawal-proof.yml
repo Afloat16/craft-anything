@@ -1,4 +1,4 @@
-name: Validate persistent note withdrawal
+name: Validate matching pending note submission
 
 'on':
   push:
@@ -21,22 +21,10 @@ jobs:
       - name: Format only the source follow-up
         id: source
         env:
-          SOURCE_SHA: 3f38400a9dcb3074b2d555017e5a8b08a2347ea6
+          SOURCE_SHA: 40ed4eb8706e84772c96a78e6667fe3a548eb19a
           SOURCE_BRANCH: validation/20261202-withdrawal-proof-source
           SOURCE_FILES: |
-            apps/craft-anything-cli/src/main.rs
-            apps/craft-anything-cli/tests/cli.rs
-            crates/ai/src/rebuild/lifecycle_followup_tests.rs
-            crates/ai/src/rebuild/mod.rs
-            crates/ai/src/rebuild/note_progress_tests.rs
-            crates/ai/src/rebuild/note_size_tests.rs
             crates/ai/src/rebuild/notes.rs
-            crates/ai/src/rebuild/notes_ownership_tests.rs
-            crates/ai/src/rebuild/queued_request.rs
-            crates/ai/src/rebuild/runs.rs
-            crates/ai/src/rebuild/tests.rs
-            crates/ai/src/rebuild/website_language_tests.rs
-            docs/file-formats.md
         run: |
           git show HEAD:.github/lifecycle-withdrawal-proof/format.py > "$RUNNER_TEMP/lifecycle-format.py"
           python "$RUNNER_TEMP/lifecycle-format.py"
@@ -72,6 +60,7 @@ jobs:
         git show HEAD:.github/lifecycle-withdrawal-proof/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         export LIFECYCLE_NEGATIVE_SCRIPT="$RUNNER_TEMP/lifecycle-review-negative.py"
         git show HEAD:.github/lifecycle-withdrawal-proof/negative.py > "$LIFECYCLE_NEGATIVE_SCRIPT"
+        git fetch --no-tags --depth=1 origin 3f38400a9dcb3074b2d555017e5a8b08a2347ea6
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$RUNNER_TEMP/lifecycle-review-runner.py" linux

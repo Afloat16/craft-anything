@@ -15,12 +15,10 @@ import time
 TOOLCHAIN = "1.100.1"
 FONTS_PIN = "b076417b5880bd4154bd22f00695b1d28c6bea83"
 GATE_PIN = "b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9"
-ENGINE = "craft-anything-engine"
 AI = "craft-anything-ai"
-CLI = "craft-anything-cli"
-UI = "craft-anything-ui-egui"
 TEST_SUMMARY = re.compile(r"test result: ok\. ([1-9]\d*) passed;")
 REQUIRED_REGRESSIONS = [
+    "rebuild::notes::tests::starting_a_prepared_note_claims_its_matching_pending_copy",
     'rebuild::notes::ownership_tests::a_withdrawn_prepared_note_cannot_be_recreated_from_a_cached_copy',
     'rebuild::notes::ownership_tests::a_fresh_memory_only_note_can_be_submitted_or_withdrawn',
     'rebuild::notes::ownership_tests::a_withdrawal_does_not_block_a_different_note_reusing_the_numeric_id',
@@ -47,7 +45,6 @@ REQUIRED_REGRESSIONS = [
     'rebuild::tests::note_size::a_large_unversioned_note_can_be_recovered_and_withdrawn',
     'rebuild::tests::note_size::a_return_that_grows_past_the_old_read_limit_can_finish_cleanup_and_be_withdrawn',
 ]
-REQUIRED_CLI_REGRESSIONS = ["builder_notes_reports_a_busy_submission_lock_and_can_retry"]
 
 
 def capture(*args, cwd=None):
@@ -98,10 +95,8 @@ def prepare_fonts(root, runner_temp):
 def command_plan(mode):
     return [
         ("format", ["cargo", "xtask", "fmt", "--check"], False),
-        ("cli-build", ["cargo", "build", "--locked", "-p", "craft-anything-cli"], False),
         ("ai-full-crate", ["cargo", "test", "--locked", "--no-fail-fast", "-p", AI], True),
-        ("cli-full-crate", ["cargo", "test", "--locked", "--no-fail-fast", "-p", CLI], True),
-        ("ai-cli-clippy", ["cargo", "clippy", "--locked", "-p", AI, "-p", CLI, "--all-targets", "--", "-D", "warnings"], False),
+        ("ai-clippy", ["cargo", "clippy", "--locked", "-p", AI, "--all-targets", "--", "-D", "warnings"], False),
         ("status", ["cargo", "xtask", "status"], False),
         ("layers", ["cargo", "xtask", "layers"], False),
         ("locks", ["cargo", "xtask", "locks"], False),
@@ -134,7 +129,7 @@ def run_command(label, args, needs_tests, logs, source, tree):
         returncode = process.wait()
     source_guard(source, tree, "after-" + label)
     passed = returncode == 0 and (not needs_tests or bool(passing_summaries))
-    required = {"ai-full-crate": REQUIRED_REGRESSIONS, "cli-full-crate": REQUIRED_CLI_REGRESSIONS}.get(label, [])
+    required = REQUIRED_REGRESSIONS if label == "ai-full-crate" else []
     missing = sorted(set(required) - passed_tests)
     passed = passed and not missing
     result = {
@@ -192,7 +187,7 @@ def main():
         if mode == "linux":
             negative = Path(os.environ["LIFECYCLE_NEGATIVE_SCRIPT"]).resolve()
             require(negative.is_relative_to(runner_temp) and not negative.is_relative_to(root), "negative harness must be outside source")
-            for group in ("ai", "cli"):
+            for group in ("ai",):
                 if positive_tests.get(group + "-full-crate", False):
                     report["commands"].append(run_command("scoped-" + group + "-negative-controls", [sys.executable, str(negative), group], False, logs, source, tree))
         if all(result["passed"] for result in report["commands"]):
