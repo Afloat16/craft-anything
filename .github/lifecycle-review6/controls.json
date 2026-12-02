@@ -1,0 +1,189 @@
+{
+  "source_sha": "52e56811bae0257ee2ff84aad1cb9d1b10fbcae2",
+  "source_tree": "eb035adaa3c28f7332061d083f44550b4b10a215",
+  "baseline_source": "1708698fd43c1d339e838224ca781891e29114c3",
+  "baseline_tree": "d585ccb1232141e61b4d370dc107f2ca824595d0",
+  "scope": "Scoped behavioral regressions in the candidate; not a whole baseline-source build.",
+  "files": {
+    "crates/ai/src/rebuild/notes.rs": "8f9ea680e236259025a0e58d5aaf11fd596afa9bf049a081aff0bf4ce034b587",
+    "crates/ai/src/rebuild/runs.rs": "7a908195c662fee69c4619f5346997e548271663ccf9c50ae0e6b3adb2074d5a"
+  },
+  "mutations": [
+    {
+      "name": "prompt-claim-uses-numeric-slot",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "before": "fn take_note_for_prompt_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<bool, ToolError> {\n    let identity = note_identity(note, origin)?;\n    check_slot_owner(dir, &identity, origin)?;\n",
+      "after": "fn take_note_for_prompt_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<bool, ToolError> {\n    let identity = note_identity(note, origin)?;\n",
+      "purpose": "Remove only the added full-slot owner check shared by prepare/restage. Keep the submission lock, receipts, and uncertain-send guard."
+    },
+    {
+      "name": "ordinary-restage-ignores-acceptance",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "before": "pub(super) fn hand_over_note_with_origin(dir: &Path, note: &super::Note, text: &str, delivered: bool, origin: Option<&Carried>) -> Result<(), ToolError> {\n    with_submission_lock(dir, || {\n        let identity = note_identity(note, origin)?;\n        check_slot_owner(dir, &identity, origin)?;\n        if was_accepted(dir, &identity)? || origin.map(|original| was_accepted(dir, original)).transpose()?.unwrap_or(false) {\n            return Err(accepted_carried());\n        }\n",
+      "after": "pub(super) fn hand_over_note_with_origin(dir: &Path, note: &super::Note, text: &str, delivered: bool, origin: Option<&Carried>) -> Result<(), ToolError> {\n    with_submission_lock(dir, || {\n        let identity = note_identity(note, origin)?;\n        check_slot_owner(dir, &identity, origin)?;\n",
+      "purpose": "Restore the old absence of an acceptance-receipt check during ordinary handover, without changing other writers or formats."
+    },
+    {
+      "name": "begin-does-not-reclaim-pending-copy",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "before": "        // Preparation and submission are separate calls. Reclaim a matching pending copy\n        // and recheck its owner here, before the adapter can accept the in-memory text.\n        if !take_note_for_prompt_locked(dir, note, origin)? {\n            return Err(ToolError::new(ErrorCode::FileChanged, \"The note was already read by the builder and cannot be submitted again.\"));\n        }\n",
+      "after": "        if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {\n            return Err(accepted_carried());\n        }\n        if regular_note_file(&sending(dir, note.id))? {\n            return Err(ToolError::new(ErrorCode::FileChanged, \"The note already has an unfinished submission.\"));\n        }\n",
+      "purpose": "Restore exactly the old receipt/sending guards at begin, omitting the new repeated claim while preserving locking and adapter boundary."
+    },
+    {
+      "name": "display-origin-becomes-return-authority",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "before": "        save_note(&path, note.id, &note.text, Some(left), &note.questions, true, returned.as_ref())\n",
+      "after": "        save_note(&path, note.id, &note.text, Some(left), &note.questions, true, origin)\n",
+      "purpose": "Restore the old propagation of supplied origin into returned metadata, retaining candidate owner and receipt checks."
+    },
+    {
+      "name": "payload-retains-old-sixteen-mib-cap",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "before": "    craft_anything_platform::fs::read_file_capped(path, u64::MAX)\n",
+      "after": "    craft_anything_platform::fs::read_file_capped(path, 16 * 1024 * 1024)\n",
+      "purpose": "Restore only the old arbitrary 16 MiB note-payload identity limit. Preserve the regular-file reader and fallible allocation."
+    },
+    {
+      "name": "hook-lock-error-looks-empty",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "before": "pub fn try_claim(dir: &Path) -> Result<Vec<String>, ToolError> {\n    with_submission_lock(dir, || Ok(claim_locked(dir)))\n}\n",
+      "after": "pub fn try_claim(dir: &Path) -> Result<Vec<String>, ToolError> {\n    Ok(with_submission_lock(dir, || Ok(claim_locked(dir))).unwrap_or_default())\n}\n",
+      "purpose": "Model the old claim API converting lock failure to an empty successful hook while preserving the checked API signature for compilation."
+    },
+    {
+      "name": "continue-immediately-starts-a-replaced-snapshot",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "before": "            let starter = || (self.starter)(hub, ws.clone(), opts);\n            let run =\n                if explicit { queued_request::start(&ws, saved.as_ref(), starter)? } else { queued_request::start_continued(&ws, saved.as_ref(), starter)? };\n",
+      "after": "            let run = queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))?;\n"
+    },
+    {
+      "name": "legacy-handoff-forgets-the-original-accepted-identity",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "before": "            retained.map_or_else(|| notes::Carried::from(note), |run| run.carried_note_identity(note))\n",
+      "after": "            let _ = retained;\n            notes::Carried::from(note)\n"
+    }
+  ],
+  "groups": [
+    {
+      "name": "ai-notes-and-queue",
+      "package": "craft-anything-ai",
+      "target": "lib",
+      "tests": [
+        {
+          "test": "rebuild::tests::lifecycle_followup::a_rejected_note_cannot_claim_another_workers_payload",
+          "expected": "fail",
+          "expected_panic_fragment": "a rejected note cannot claim the other worker's payload during real preparation",
+          "expected_cause": "The worker accepts a failed-save in-memory A during preparation by renaming the numeric slot that belongs to B."
+        },
+        {
+          "test": "rebuild::notes::tests::restaging_a_displayed_note_preserves_the_current_slot_owner",
+          "expected": "fail",
+          "expected_panic_fragment": "restaging must reject a different saved slot owner",
+          "expected_cause": "Restaging unexpectedly succeeds for the first different-text pending owner instead of preserving that slot."
+        },
+        {
+          "test": "rebuild::tests::lifecycle_followup::ordinary_restoration_cannot_replay_an_accepted_note",
+          "expected": "fail",
+          "expected_panic_fragment": "an accepted ordinary note must not be restaged by a stale reader",
+          "expected_cause": "After the first real adapter acceptance and payload cleanup, a stale ordinary reader restores the accepted request."
+        },
+        {
+          "test": "rebuild::notes::tests::starting_a_prepared_note_claims_its_matching_pending_copy",
+          "expected": "fail",
+          "expected_panic_fragment": "submission must claim a matching pending copy before the hook can deliver it too",
+          "expected_cause": "The old begin transition leaves a matching pending copy alongside sending, allowing a second hook delivery."
+        },
+        {
+          "test": "rebuild::notes::tests::a_displayed_legacy_origin_does_not_authorize_a_confirmed_return",
+          "expected": "fail",
+          "expected_panic_fragment": "a displayed-only record cannot acquire confirmed-return authority",
+          "expected_cause": "A legacy delivered-only payload is incorrectly written with returned authority despite no confirmed return."
+        },
+        {
+          "test": "rebuild::tools::tests::an_accepted_large_note_can_be_withdrawn_through_the_registered_tools",
+          "expected": "fail",
+          "expected_panic_fragment": "a note accepted by rebuild_note must remain withdrawable",
+          "expected_cause": "The registered public withdrawal rejects the accepted 6 MiB text's larger repeated JSON payload at the old identity-read limit."
+        },
+        {
+          "test": "rebuild::notes::tests::a_hook_receipt_still_prevents_withdrawal_after_its_read_marker_is_retired",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::notes::tests::an_obstructed_acceptance_keeps_uncertainty_until_a_confirmed_refusal",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::notes::tests::overlapping_shared_reservations_cannot_claim_one_carried_note_twice",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::tests::lifecycle_followup::a_failed_durable_withdrawal_keeps_the_request_and_reports_the_error",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::notes::tests::a_matching_note_or_an_empty_slot_can_still_be_prepared",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::runs::tests::continuing_rejects_a_request_changed_between_restore_and_start",
+          "expected": "fail",
+          "expected_panic_fragment": "Continue must reject a different committed snapshot",
+          "expected_cause": "Only restore the immediate RunSet call to the exact 170 implementation; keep candidate tests, strict helper, queued path, mod wiring and every other fix. This is not a full-base build."
+        },
+        {
+          "test": "rebuild::runs::tests::an_explicit_request_keeps_its_intent_after_a_backup_is_saved",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::runs::tests::continuing_can_add_retained_notes_to_its_unchanged_backup",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::runs::tests::the_default_starter_keeps_a_request_saved_after_queueing",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::queued_request::tests::continuing_treats_an_already_started_backup_as_absent",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::queued_request::tests::a_confirmed_start_failure_restores_its_snapshot_or_reports_the_retained_marker",
+          "expected": "pass"
+        },
+        {
+          "test": "rebuild::runs::tests::a_queued_legacy_handoff_retains_acceptance_identity_after_another_window_finishes",
+          "expected": "fail",
+          "expected_panic_fragment": "a queued legacy handoff must not start after another window accepted its original identity",
+          "expected_cause": "Change only RunSet handoff identity resolution back to runtime Carried::from(note); retain original identity tracking, strict Continue checks, candidate tests, and all remaining notes fixes."
+        },
+        {
+          "test": "rebuild::runs::tests::retained_original_identities_do_not_duplicate_or_redate_queued_instructions",
+          "expected": "pass"
+        }
+      ]
+    },
+    {
+      "name": "cli-notes",
+      "package": "craft-anything-cli",
+      "target": "test:cli",
+      "tests": [
+        {
+          "test": "builder_notes_reports_a_busy_submission_without_consuming_notes",
+          "expected": "fail",
+          "expected_panic_fragment": "a busy submission must not look like a successful empty hook",
+          "expected_cause": "A real CLI process exits zero instead of one while another handle still holds the submission lock."
+        },
+        {
+          "test": "builder_notes_delivers_waiting_notes_once",
+          "expected": "pass"
+        }
+      ]
+    }
+  ],
+  "controlled_hashes": {
+    "crates/ai/src/rebuild/notes.rs": "d84d6dd3f6c4ec06fcc67ff0c0fe4e5d7dd8e363625b505d3db201297e28d255",
+    "crates/ai/src/rebuild/runs.rs": "8bb0c9f2778d6e3606df59157a575794f5f4ddb0094261be62fe144e354628be"
+  }
+}
