@@ -21,7 +21,7 @@ jobs:
       - name: Format only the source follow-up
         id: source
         env:
-          SOURCE_SHA: ed18252de2b4c635d93f8e1863255d69a9119116
+          SOURCE_SHA: c7763a05ad27b9842477757d1e1e7b8b2ce77b21
           SOURCE_BRANCH: validation/20261202-review6150485344-source
           SOURCE_FILES: |
             crates/ai/src/rebuild/lifecycle_followup_tests.rs

@@ -3849,8 +3849,12 @@ mod tests {
         app.state.project_input = "Beta's draft".into();
         app.state.project_attachments = vec![b_picture.clone()];
         let prefs = app.prefs();
-        assert_eq!(prefs.unsent.get(&a.root).map(String::as_str), Some("Alpha's draft"), "Alpha's displaced draft is saved at its captured root");
-        assert_eq!(prefs.unsent_identities.get(&a.root), crate::SavedDraftIdentity::capture(a.identity().unwrap()).as_ref());
+        assert_eq!(
+            prefs.unsent.get(a.identity().unwrap().root()).map(String::as_str),
+            Some("Alpha's draft"),
+            "Alpha's displaced draft is saved at its captured root"
+        );
+        assert_eq!(prefs.unsent_identities.get(a.identity().unwrap().root()), crate::SavedDraftIdentity::capture(a.identity().unwrap()).as_ref());
         let storage = save_draft_preferences(&mut app);
 
         app.open_workspace(a.clone());
@@ -4827,7 +4831,11 @@ mod tests {
             ];
             pictures.sort();
             assert_eq!(pictures, [b"first picture".to_vec(), b"second picture".to_vec()]);
-            assert_eq!(std::fs::read_dir(current.root.join("attachments")).unwrap().count(), 2, "the stale picker's picture is never copied into the replacement");
+            assert_eq!(
+                std::fs::read_dir(current.root.join("attachments")).unwrap().count(),
+                2,
+                "the stale picker's picture is never copied into the replacement"
+            );
             assert!(app.pending_attach_checks.is_empty(), "all three completions release only their own counters");
             assert!(app.restored_project_drafts.iter().any(|draft| draft.belongs_to(old.identity().unwrap()) && draft.text == "Old draft"));
             app.runs.stop_all();

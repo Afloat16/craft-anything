@@ -990,12 +990,14 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let ready = std::sync::Barrier::new(8);
             let accepted = std::thread::scope(|threads| {
-                let workers: Vec<_> = (0..8).map(|_| {
-                    threads.spawn(|| {
-                        ready.wait();
-                        begin_prompt(&dir, &note, Some(&Carried::from(&note))).is_ok()
+                let workers: Vec<_> = (0..8)
+                    .map(|_| {
+                        threads.spawn(|| {
+                            ready.wait();
+                            begin_prompt(&dir, &note, Some(&Carried::from(&note))).is_ok()
+                        })
                     })
-                }).collect();
+                    .collect();
                 workers.into_iter().map(|worker| usize::from(worker.join().unwrap())).sum::<usize>()
             });
             assert_eq!(accepted, 1, "only one overlapping worker may own this submission");

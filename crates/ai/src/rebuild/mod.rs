@@ -506,7 +506,19 @@ impl RebuildRun {
         };
         let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
         let run = RebuildRun {
-            rx, stop, inbox, running: running.clone(), preview, notes, returned_notes, note_returns, clean_room, feed, root, started: Instant::now(), activity,
+            rx,
+            stop,
+            inbox,
+            running: running.clone(),
+            preview,
+            notes,
+            returned_notes,
+            note_returns,
+            clean_room,
+            feed,
+            root,
+            started: Instant::now(),
+            activity,
         };
         run.restore_waiting(left)?;
         ctx.hold_carried_notes(carried);
@@ -839,11 +851,7 @@ fn retry_note_returns(inbox: &Inbox, returns: &Mutex<NoteReturns>) -> Result<(),
         for id in saved {
             returns.pending.remove(&id);
         }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(ToolError::new(ErrorCode::FileError, failures.join(" ")))
-        }
+        if failures.is_empty() { Ok(()) } else { Err(ToolError::new(ErrorCode::FileError, failures.join(" "))) }
     })
 }
 
@@ -2209,7 +2217,8 @@ impl Worker {
     }
 
     fn note_origin(&self, note: &Note) -> Option<notes::Carried> {
-        let returned = self.note_returns.lock().unwrap_or_else(PoisonError::into_inner).origins.get(&note.id).filter(|origin| origin.matches_note(note)).cloned();
+        let returned =
+            self.note_returns.lock().unwrap_or_else(PoisonError::into_inner).origins.get(&note.id).filter(|origin| origin.matches_note(note)).cloned();
         returned.or_else(|| self.carried_in_prompt.iter().find(|carried| carried.matches_note(note)).cloned())
     }
 
