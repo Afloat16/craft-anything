@@ -1,0 +1,36 @@
+name: Unchanged main Windows Engine baseline
+
+'on':
+  push:
+    branches: [validation/20261202-main-windows-engine-6c7d]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["windows-2022"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 90
+      gate-timeout-minutes: 80
+      command: |
+        set -euo pipefail
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/main-windows-engine-baseline-20261202/runner.py > "$RUNNER_TEMP/main-windows-engine-baseline-runner.py"
+        git fetch --no-tags --depth=1 origin 6c7d1f07f9f33643714bd203e1e004f04481f28e
+        git checkout --detach 6c7d1f07f9f33643714bd203e1e004f04481f28e
+        python "$RUNNER_TEMP/main-windows-engine-baseline-runner.py"
