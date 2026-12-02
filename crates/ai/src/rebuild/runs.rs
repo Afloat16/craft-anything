@@ -849,7 +849,13 @@ mod tests {
 
     #[test]
     fn continuing_rejects_a_request_changed_between_restore_and_queue() {
-        for change in ["different words", "same words with a new date", "created after an absent backup", "already started"] {
+        for change in [
+            "different words",
+            "same words with a new date",
+            "created after an absent backup",
+            "already started",
+            "created after an empty Continue",
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let blocker = Workspace::create(directory.path(), "Blocker", "A game", TargetRef::None).unwrap();
             let blocker_root = blocker.identity().unwrap().root().to_path_buf();
@@ -860,15 +866,16 @@ mod tests {
             set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
             let original =
                 RunOptions { message: Some("Original request".into()), asked: std::time::UNIX_EPOCH + Duration::from_secs(10), ..Default::default() };
-            if change != "created after an absent backup" {
+            if !matches!(change, "created after an absent backup" | "created after an empty Continue") {
                 queued_request::save(&ws, &original).unwrap();
             }
             let note = retained_note(7, 20, "Keep the header blue");
+            let pending: &[Note] = if change == "created after an empty Continue" { &[] } else { std::slice::from_ref(&note) };
             let record = ws.root.join("inbox/queued-request.json");
             let mut expected_bytes = None;
             let mut expected_manifest = Vec::new();
             let error = set
-                .start_with_notes_after_restore(&hub, ws.clone(), RunOptions::default(), std::slice::from_ref(&note), || {
+                .start_with_notes_after_restore(&hub, ws.clone(), RunOptions::default(), pending, || {
                     if change == "already started" {
                         let snapshot = queued_request::QueuedRequest::from_options(&original).unwrap();
                         queued_request::start(&ws, Some(&snapshot), || Ok(())).unwrap();

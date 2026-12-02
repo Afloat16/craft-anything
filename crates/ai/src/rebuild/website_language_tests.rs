@@ -25,8 +25,9 @@ fn website_language_follows_delivered_notes_and_survives_restart() {
     assert!(worker.notes.lock().unwrap().is_empty());
     // A following turn consumes these together, in delivery order; the final explicit request wins.
     for (id, text) in [(72, "Translate the site into Italian"), (73, "Restore the original language"), (74, "Make the header blue")] {
-        worker.notes.lock().unwrap().push(note(id, text));
-        notes::hand_over(&inbox, id, text, None).unwrap();
+        let waiting = note(id, text);
+        notes::hand_over_note(&inbox, &waiting, text, false).unwrap();
+        worker.notes.lock().unwrap().push(waiting);
     }
     let added = worker.added(&mut ws, false, true).unwrap().unwrap();
     assert!(added.prompt.contains("Restore the original language"));
@@ -48,8 +49,9 @@ fn website_language_write_failure_keeps_notes_and_refuses_the_check() {
         let mut worker = check_worker(&ws, false);
         worker.self_check = Some((website, 90.0));
         let inbox = notes::notes_dir(&ws.inbox_dir());
-        worker.notes.lock().unwrap().push(note(71, "Translate the site into German"));
-        notes::hand_over(&inbox, 71, "Translate the site into German", None).unwrap();
+        let waiting = note(71, "Translate the site into German");
+        notes::hand_over_note(&inbox, &waiting, &waiting.text, false).unwrap();
+        worker.notes.lock().unwrap().push(waiting);
         if claimed {
             notes::claim(&inbox);
         }

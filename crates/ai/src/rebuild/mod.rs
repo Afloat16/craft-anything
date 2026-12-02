@@ -548,6 +548,8 @@ impl RebuildRun {
 
     fn restore_waiting(&self, left: Vec<notes::Waiting>) -> Result<(), ToolError> {
         for saved in left {
+            let origin =
+                saved.original.or(saved.returned).or_else(|| saved.note.added.is_none().then(|| notes::Carried { id: saved.id, note: saved.note.clone() }));
             let n = saved.note;
             let note = Note {
                 id: saved.id,
@@ -557,7 +559,7 @@ impl RebuildRun {
                 questions: Vec::new(),
                 added: n.added.unwrap_or_else(std::time::SystemTime::now),
             };
-            self.add_waiting_note(note, saved.delivered, saved.returned)?;
+            self.add_waiting_note(note, saved.delivered, origin)?;
         }
         Ok(())
     }
@@ -600,11 +602,17 @@ impl RebuildRun {
         // answers by its own mode instead of inheriting this run's.
         let saved = self.inbox.with_reservation(|inbox| {
             let dir = notes::notes_dir(inbox);
-            if delivered { notes::restage_note(&dir, &note, origin.as_ref()) } else { notes::hand_over_note(&dir, &note, &file_text, false) }
+            if delivered {
+                notes::restage_note(&dir, &note, origin.as_ref())
+            } else {
+                notes::hand_over_note_from(&dir, &note, &file_text, false, origin.as_ref())
+            }
         });
-        if delivered {
+        if delivered || origin.is_some() {
             let mut returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
-            returned.displayed.insert(note.id);
+            if delivered {
+                returned.displayed.insert(note.id);
+            }
             if let Some(origin) = origin {
                 returned.origins.insert(note.id, origin);
             }
@@ -636,6 +644,7 @@ impl RebuildRun {
     pub fn try_unsend(&self, id: u64) -> Result<Option<Note>, ToolError> {
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(i) = notes.iter().position(|n| n.id == id) else { return Ok(None) };
+        retry_confirmed_returns(&self.inbox, std::slice::from_ref(&notes[i]), &self.returned_notes)?;
         let origin = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner).origin(&notes[i]).cloned();
         // Taking its file back first means the agent can't claim it after this.
         let taken = self.inbox.with_reservation(|inbox| {
@@ -1233,7 +1242,7 @@ impl Worker {
                 if returned.displayed.contains(&note.id) {
                     notes::restage_note(&dir, note, returned.origin(note))?;
                 }
-                if !notes::take_for_prompt(&dir, note.id)? {
+                if !notes::take_for_prompt_note(&dir, note, returned.origin(note))? {
                     read.push(note.clone());
                 }
             }

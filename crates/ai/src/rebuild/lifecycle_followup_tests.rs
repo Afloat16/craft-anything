@@ -2055,12 +2055,15 @@ fn a_restarted_return_keeps_the_original_undated_identity_until_acceptance() {
     let temp = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(temp.path(), "Legacy returned note", "Build it", TargetRef::None).unwrap();
     let run = bare_run(&ws);
-    let id = run.add_note("Keep this old request once".into(), "The old request".into(), Vec::new());
-    let mut original = notes::Carried::from(&run.waiting()[0]);
-    original.note.added = None;
+    let id = 7;
+    let original = notes::Carried {
+        id,
+        note: notes::Left { text: "Keep this old request once".into(), shown: "The old request".into(), pictures: Vec::new(), added: None },
+    };
     let dir = notes::notes_dir(&ws.inbox_dir());
     notes::hand_over(&dir, id, &original.note.text, Some(&original.note)).unwrap();
-    notes::recover(&dir, std::slice::from_ref(&original)).unwrap();
+    let (waiting, _) = notes::recover(&dir, std::slice::from_ref(&original)).unwrap();
+    run.restore_waiting(waiting).unwrap();
     let mut worker = notes_worker(&ws, &run);
     worker.hold_carried_notes(std::slice::from_ref(&original));
     let (mut agent, sent, output) = mailbox_conversation();
@@ -2179,13 +2182,19 @@ fn a_second_saved_request_cannot_replay_a_workers_accepted_carried_note() {
         let temp = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(temp.path(), "Saved carried request", "Build it", TargetRef::None).unwrap();
         let run = bare_run(&ws);
-        let id = run.add_note("The instructions carried by both snapshots".into(), "Shared instructions".into(), Vec::new());
-        let mut carried = notes::Carried::from(&run.waiting()[0]);
         let dir = notes::notes_dir(&ws.inbox_dir());
-        if missing_time {
-            carried.note.added = None;
-            notes::hand_over(&dir, id, &carried.note.text, Some(&carried.note)).unwrap();
-        }
+        let carried = if missing_time {
+            let carried = notes::Carried {
+                id: 7,
+                note: notes::Left { text: "The instructions carried by both snapshots".into(), shown: "Shared instructions".into(), pictures: Vec::new(), added: None },
+            };
+            notes::hand_over(&dir, carried.id, &carried.note.text, Some(&carried.note)).unwrap();
+            carried
+        } else {
+            run.add_note("The instructions carried by both snapshots".into(), "Shared instructions".into(), Vec::new());
+            notes::Carried::from(&run.waiting()[0])
+        };
+        let id = carried.id;
         let (waiting, _) = notes::recover(&dir, std::slice::from_ref(&carried)).unwrap();
         run.notes.lock().unwrap().clear();
         run.restore_waiting(waiting).unwrap();

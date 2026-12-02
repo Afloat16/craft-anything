@@ -462,8 +462,8 @@ impl Conversation for LostAfterTakingANote {
                 questions: self.note_questions.clone(),
                 added: std::time::SystemTime::now(),
             };
+            notes::hand_over_note(&self.notes_dir, &note, text, false).unwrap();
             self.notes.lock().unwrap().push(note);
-            notes::hand_over(&self.notes_dir, 81, text, None).unwrap();
             assert_eq!(notes::claim(&self.notes_dir).len(), 1);
             return Vec::new();
         }
