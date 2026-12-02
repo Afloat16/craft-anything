@@ -1196,6 +1196,37 @@ mod tests {
     }
 
     #[test]
+    fn text_only_hook_records_do_not_authorize_prompt_ownership() {
+        for left in ["null", "missing", "malformed"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = accepted_note_fixture();
+            hand_over(&dir, note.id, &note.text, None).unwrap();
+            let path = pending(&dir, note.id);
+            let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            match left {
+                "missing" => {
+                    assert!(value.as_object_mut().unwrap().remove("left").is_some());
+                }
+                "malformed" => value["left"] = serde_json::json!("not a saved request identity"),
+                _ => assert_eq!(left, "null"),
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = take_note_for_prompt(&dir, &note, None).expect_err("matching text and a numeric id do not establish complete prompt ownership");
+            assert_eq!(error.code, ErrorCode::BadInput);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "an unidentified hook record stays intact");
+            assert!(!prompt(&dir, note.id).exists() && !sending(&dir, note.id).exists() && !read(&dir, note.id).exists());
+            assert!(!accepted(&dir, note.id).exists() && !dir.join(ACCEPTANCES).exists(), "a rejected claim cannot create acceptance evidence");
+            if left != "malformed" {
+                assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text), "the public hook still consumes its top-level text");
+                assert_eq!(std::fs::read(read(&dir, note.id)).unwrap(), bytes);
+                assert!(claim(&dir).is_empty(), "the legacy hook payload is delivered only once");
+            }
+        }
+    }
+
+    #[test]
     fn restaging_a_displayed_note_preserves_the_current_slot_owner() {
         for suffix in ["json", "prompt.json", "read.json", "sending.json"] {
             for field in ["text", "shown", "pictures", "added"] {

@@ -15,8 +15,9 @@ fn website_language_follows_delivered_notes_and_survives_restart() {
     worker.self_check = Some((website.clone(), 90.0));
     let inbox = notes::notes_dir(&ws.inbox_dir());
     let german = "Set the page language to de";
-    worker.notes.lock().unwrap().push(note(71, german));
-    notes::hand_over(&inbox, 71, german, None).unwrap();
+    let waiting = note(71, german);
+    worker.notes.lock().unwrap().push(waiting.clone());
+    notes::hand_over_note(&inbox, &waiting, german, false).unwrap();
     worker.relay_read_notes(&mut ws).unwrap();
     assert_eq!(ws.manifest.website_language, Some(WebsiteLanguage::Requested { tag: "fr".into() }), "queued notes are still retractable");
     assert_eq!(notes::claim(&inbox), [german]);
@@ -25,8 +26,9 @@ fn website_language_follows_delivered_notes_and_survives_restart() {
     assert!(worker.notes.lock().unwrap().is_empty());
     // A following turn consumes these together, in delivery order; the final explicit request wins.
     for (id, text) in [(72, "Translate the site into Italian"), (73, "Restore the original language"), (74, "Make the header blue")] {
-        worker.notes.lock().unwrap().push(note(id, text));
-        notes::hand_over(&inbox, id, text, None).unwrap();
+        let waiting = note(id, text);
+        worker.notes.lock().unwrap().push(waiting.clone());
+        notes::hand_over_note(&inbox, &waiting, text, false).unwrap();
     }
     let added = worker.added(&mut ws, false, true).unwrap().unwrap();
     assert!(added.prompt.contains("Restore the original language"));
@@ -48,8 +50,9 @@ fn website_language_write_failure_keeps_notes_and_refuses_the_check() {
         let mut worker = check_worker(&ws, false);
         worker.self_check = Some((website, 90.0));
         let inbox = notes::notes_dir(&ws.inbox_dir());
-        worker.notes.lock().unwrap().push(note(71, "Translate the site into German"));
-        notes::hand_over(&inbox, 71, "Translate the site into German", None).unwrap();
+        let waiting = note(71, "Translate the site into German");
+        worker.notes.lock().unwrap().push(waiting.clone());
+        notes::hand_over_note(&inbox, &waiting, "Translate the site into German", false).unwrap();
         if claimed {
             notes::claim(&inbox);
         }
