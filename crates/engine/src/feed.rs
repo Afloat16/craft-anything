@@ -272,8 +272,7 @@ pub fn for_display_with(ws: &Workspace, notice: impl FnMut(DeliveryNotice<'_>) -
         return blocked_read(ws, error).items;
     }
     let mut items = load(ws);
-    project_deliveries_with(&ws.root, &mut items, notice);
-    match ws.identity().and_then(|identity| identity.check_read(&ws.root)) {
+    match project_deliveries_for(ws, &mut items, notice).and_then(|()| ws.identity().and_then(|identity| identity.check_read(&ws.root))) {
         Ok(()) => items,
         Err(error) => blocked_read(ws, error).items,
     }
@@ -305,8 +304,28 @@ pub fn project_deliveries(root: &Path, items: &mut Vec<FeedItem>) {
 
 /// Delivery projection with translated display-only notices, using the same publication
 /// evidence and waiting-request decisions as the English default.
-pub fn project_deliveries_with(root: &Path, items: &mut Vec<FeedItem>, mut notice: impl FnMut(DeliveryNotice<'_>) -> String) {
+pub fn project_deliveries_with(root: &Path, items: &mut Vec<FeedItem>, notice: impl FnMut(DeliveryNotice<'_>) -> String) {
     let inbox = Inbox::new(root.join("inbox"));
+    project_deliveries_from_inbox(&inbox, items, notice);
+}
+
+/// Project a live conversation using the workspace captured when its run began. A display
+/// alias may disappear or point elsewhere without rebinding this read to another project.
+/// If the captured project changes during the read, leave the caller's items unchanged.
+/// Like the path-based projection, this filesystem work belongs on a worker.
+pub fn project_deliveries_for(ws: &Workspace, items: &mut Vec<FeedItem>, notice: impl FnMut(DeliveryNotice<'_>) -> String) -> Result<(), ToolError> {
+    let project = ws.identity()?.workspace()?;
+    let identity = project.identity()?;
+    identity.check_read(&project.root)?;
+    let inbox = Inbox::for_project(&project, project.inbox_dir());
+    let mut projected = items.clone();
+    project_deliveries_from_inbox(&inbox, &mut projected, notice);
+    identity.check_read(&project.root)?;
+    *items = projected;
+    Ok(())
+}
+
+fn project_deliveries_from_inbox(inbox: &Inbox, items: &mut Vec<FeedItem>, mut notice: impl FnMut(DeliveryNotice<'_>) -> String) {
     let mut notices = Vec::new();
     let mut withdrawn_rows = Vec::new();
     for (index, item) in items.iter_mut().enumerate() {
@@ -765,6 +784,79 @@ mod tests {
                 assert_eq!(std::fs::read(ws.inbox_dir().join(format!("{id}.delivery.json"))).unwrap(), b"malformed receipt");
             }
             assert!(translated.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: None, .. } if request.id == id)));
+        }
+    }
+
+    #[test]
+    fn a_live_delivery_projection_never_reads_a_replacement_project() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the original conversation", TargetRef::None).unwrap();
+        let mut items = load(&ws);
+        let before = items.clone();
+        Workspace::open(&ws.root).unwrap().delete().unwrap();
+        let replacement = Workspace::create(d.path(), "x", "Replacement conversation", TargetRef::None).unwrap();
+        Inbox::for_project(&replacement, replacement.inbox_dir()).post(RequestKind::Question, "Replacement question", "", Vec::new(), true, None).unwrap();
+
+        assert!(project_deliveries_for(&ws, &mut items, |notice| notice.english()).is_err());
+        assert_eq!(items, before, "an old live feed must not acquire the replacement's questions");
+    }
+
+    #[test]
+    fn a_project_replaced_during_delivery_projection_keeps_the_original_items() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the original reply", TargetRef::None).unwrap();
+        let inbox = Inbox::for_project(&ws, ws.inbox_dir());
+        let id = inbox.post(RequestKind::Question, "Original question", "", Vec::new(), true, None).unwrap();
+        let answer = crate::inbox::Answer { text: Some("Original reply".into()), ..Default::default() };
+        assert!(
+            inbox
+                .answer_with(&id, &answer, "Original reply", |request, submission, guard| {
+                    record_submission(&ws, request, "Original reply", submission, guard.unwrap())?;
+                    Err(ToolError::invalid("Publication was interrupted."))
+                })
+                .is_err()
+        );
+        let mut items = load(&ws);
+        let before = items.clone();
+        let mut replaced = false;
+        let projected = project_deliveries_for(&ws, &mut items, |notice| {
+            if !replaced {
+                replaced = true;
+                Workspace::open(&ws.root).unwrap().delete().unwrap();
+                let replacement = Workspace::create(d.path(), "x", "Replacement conversation", TargetRef::None).unwrap();
+                Inbox::for_project(&replacement, replacement.inbox_dir())
+                    .post(RequestKind::Question, "Replacement question", "", Vec::new(), true, None)
+                    .unwrap();
+            }
+            notice.english()
+        });
+        assert!(replaced, "the project changed after reading the original staged reply");
+        assert!(projected.is_err());
+        assert_eq!(items, before, "a failed projection must not partly rewrite the live feed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_delivery_projection_follows_its_owner_after_an_alias_changes_or_disappears() {
+        let d = tempfile::tempdir().unwrap();
+        let original = Workspace::create(d.path(), "original", "Original conversation", TargetRef::None).unwrap();
+        let replacement = Workspace::create(d.path(), "replacement", "Replacement conversation", TargetRef::None).unwrap();
+        let original_question =
+            Inbox::for_project(&original, original.inbox_dir()).post(RequestKind::Question, "Original question", "", Vec::new(), true, None).unwrap();
+        Inbox::for_project(&replacement, replacement.inbox_dir()).post(RequestKind::Question, "Replacement question", "", Vec::new(), true, None).unwrap();
+        let alias = d.path().join("selected");
+        std::os::unix::fs::symlink(&original.root, &alias).unwrap();
+        let selected = Workspace::open(&alias).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+
+        for retargeted in [false, true] {
+            if retargeted {
+                std::os::unix::fs::symlink(&replacement.root, &alias).unwrap();
+            }
+            let mut items = Vec::new();
+            project_deliveries_for(&selected, &mut items, |notice| notice.english()).unwrap();
+            assert!(items.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == original_question)));
+            assert!(!items.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.title == "Replacement question")));
         }
     }
 

@@ -4,6 +4,7 @@
 //! which project is on screen.
 
 use super::*;
+use craft_anything_engine::workspace::ProjectIdentity;
 use std::collections::{HashMap, VecDeque};
 
 /// How a prepared run is started; the built-in worker unless a fork or a test swaps it.
@@ -35,6 +36,11 @@ pub enum Stopped {
 pub struct ProjectEvent {
     pub root: PathBuf,
     pub project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    /// The originating run, or the retained run whose display a queued failure belongs to.
+    /// An absent prior run is a distinct context from any run started later.
+    pub run_started: Option<Instant>,
+    /// A queued start failed; this is not the retained run completing again.
+    pub from_queue: bool,
     pub event: RunEvent,
 }
 
@@ -42,7 +48,11 @@ pub struct RunSet {
     limit: usize,
     /// Running and finished runs (a finished one keeps its preview and unsent notes).
     runs: HashMap<PathBuf, RebuildRun>,
+    /// Displaced owners keep their notes, previews and final events while a new generation
+    /// uses the same path. A stopped worker still occupies its slot until it finishes.
+    retiring_runs: Vec<(PathBuf, RebuildRun)>,
     queue: VecDeque<(Workspace, RunOptions)>,
+    deferred_events: Vec<ProjectEvent>,
     starter: Starter,
     /// A [`keep_queue_moving`] thread is looking after the queue.
     watched: bool,
@@ -57,7 +67,15 @@ impl std::fmt::Debug for RunSet {
 impl RunSet {
     /// At most `limit` runs work at once (at least one).
     pub fn new(limit: usize) -> RunSet {
-        RunSet { limit: limit.max(1), runs: HashMap::new(), queue: VecDeque::new(), starter: Box::new(RebuildRun::start_prepared), watched: false }
+        RunSet {
+            limit: limit.max(1),
+            runs: HashMap::new(),
+            retiring_runs: Vec::new(),
+            queue: VecDeque::new(),
+            deferred_events: Vec::new(),
+            starter: Box::new(RebuildRun::start_prepared),
+            watched: false,
+        }
     }
 
     /// Start runs another way (a fork's runner, or a test's).
@@ -90,21 +108,28 @@ impl RunSet {
         mut opts: RunOptions,
         pending: &[Note],
     ) -> Result<(Started, Option<feed::UserItem>), ToolError> {
-        let root = ws.identity()?.root().to_path_buf();
-        if self.is_running(&root) || self.position(&root).is_some() {
+        // Validate the incoming owner before retiring anything at its path. Queueing also
+        // needs its latest session and builder choices, not the caller's older manifest.
+        ws.reload()?;
+        let project = ws.identity()?.clone();
+        let root = project.root().to_path_buf();
+        let running = self
+            .runs
+            .values()
+            .chain(self.retiring_runs.iter().map(|(_, run)| run))
+            .any(|run| run.is_running() && run.project_identity().is_ok_and(|owner| owner == &project));
+        if running || self.queue.iter().any(|(waiting, _)| waiting.identity().is_ok_and(|owner| owner == &project)) {
             return Err(
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
         }
-        // Queueing saves its waiting status too. Keep the last run's final session and builder
-        // choices, rather than writing them back from the caller's older project snapshot.
-        ws.reload()?;
+        self.retire_other_owners(&project);
         ws.root = root.clone();
         let explicit = opts.message.is_some();
         let saved = queued_request::restore(&ws, &mut opts)?;
         let mut displayed = Vec::new();
         if !pending.is_empty() {
-            if let Some(run) = self.get(&root).filter(|run| run.project_identity().ok() == ws.identity().ok()) {
+            if let Some(run) = self.get_for_project(&project) {
                 displayed = run.displayed_notes();
             }
             let _project = ws.reserve()?;
@@ -125,6 +150,40 @@ impl RunSet {
         Ok((Started::Queued { position: self.queue.len() }, adopted))
     }
 
+    fn retire_other_owners(&mut self, project: &ProjectIdentity) {
+        let root = project.root();
+        if self.runs.get(root).is_some_and(|run| run.project_identity().ok() != Some(project))
+            && let Some(run) = self.runs.remove(root)
+        {
+            run.stop();
+            self.retiring_runs.push((root.to_path_buf(), run));
+        }
+        let mut position = 0;
+        while position < self.queue.len() {
+            let (waiting, _) = &self.queue[position];
+            if waiting.root != root || waiting.identity().ok() == Some(project) {
+                position += 1;
+                continue;
+            }
+            let Some((mut waiting, _)) = self.queue.remove(position) else { break };
+            let owner = waiting.identity().ok().cloned();
+            let error = waiting.reload().err().unwrap_or_else(|| {
+                ToolError::new(ErrorCode::FileChanged, "This queued project's path was replaced. Its saved request was kept without starting it.")
+                    .with_remediation("Reopen the original project before continuing its request.")
+            });
+            // The original backup may now be in a renamed directory. Never consume it or
+            // write status through this path, which belongs to the incoming owner.
+            let run_started = owner.as_ref().and_then(|owner| self.get_for_project(owner)).map(RebuildRun::started);
+            self.deferred_events.push(ProjectEvent {
+                root: root.to_path_buf(),
+                project: owner,
+                run_started,
+                from_queue: true,
+                event: RunEvent::Finished { ok: false, message: error.for_people(), paused: false },
+            });
+        }
+    }
+
     /// Every run's new events, by project folder, then start queued runs in the places that came
     /// free. A queued run that can't start gives a `Finished { ok: false }` with the reason.
     pub fn poll(&mut self, hub: &AiHub) -> Vec<(PathBuf, RunEvent)> {
@@ -134,10 +193,28 @@ impl RunSet {
     /// Like [`Self::poll`], retaining the original owner even when a failed queued start has
     /// already left the queue and another project now occupies its folder.
     pub fn poll_with_identity(&mut self, hub: &AiHub) -> Vec<ProjectEvent> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.deferred_events);
         for (root, run) in &mut self.runs {
             let project = run.project_identity().ok().cloned();
-            out.extend(run.poll().into_iter().map(|event| ProjectEvent { root: root.clone(), project: project.clone(), event }));
+            let run_started = Some(run.started());
+            out.extend(run.poll().into_iter().map(|event| ProjectEvent {
+                root: root.clone(),
+                project: project.clone(),
+                run_started,
+                from_queue: false,
+                event,
+            }));
+        }
+        for (root, run) in &mut self.retiring_runs {
+            let project = run.project_identity().ok().cloned();
+            let run_started = Some(run.started());
+            out.extend(run.poll().into_iter().map(|event| ProjectEvent {
+                root: root.clone(),
+                project: project.clone(),
+                run_started,
+                from_queue: false,
+                event,
+            }));
         }
         while self.active() < self.limit {
             let Some((mut ws, opts)) = self.queue.pop_front() else { break };
@@ -158,7 +235,8 @@ impl RunSet {
                 Err(e) => {
                     let message = e.for_people();
                     let _ = keep.set_status(Status::NeedsYou, message.clone());
-                    out.push(ProjectEvent { root, project, event: RunEvent::Finished { ok: false, message, paused: false } });
+                    let run_started = project.as_ref().and_then(|owner| self.get_for_project(owner)).map(RebuildRun::started);
+                    out.push(ProjectEvent { root, project, run_started, from_queue: true, event: RunEvent::Finished { ok: false, message, paused: false } });
                 }
             }
         }
@@ -173,6 +251,22 @@ impl RunSet {
     pub fn get_mut(&mut self, root: &Path) -> Option<&mut RebuildRun> {
         let key = if self.runs.contains_key(root) { root.to_path_buf() } else { run_key(root) };
         self.runs.get_mut(&key)
+    }
+
+    /// Read the captured owner's run, including its retained state after another generation
+    /// took the same path. This never reopens the path to choose a different owner.
+    pub fn get_for_project(&self, project: &ProjectIdentity) -> Option<&RebuildRun> {
+        self.runs
+            .get(project.root())
+            .filter(|run| run.project_identity().ok() == Some(project))
+            .or_else(|| self.retiring_runs.iter().rev().map(|(_, run)| run).find(|run| run.project_identity().ok() == Some(project)))
+    }
+
+    pub fn get_mut_for_project(&mut self, project: &ProjectIdentity) -> Option<&mut RebuildRun> {
+        if self.runs.get(project.root()).is_some_and(|run| run.project_identity().ok() == Some(project)) {
+            return self.runs.get_mut(project.root());
+        }
+        self.retiring_runs.iter_mut().rev().map(|(_, run)| run).find(|run| run.project_identity().ok() == Some(project))
     }
 
     /// The project's run is working.
@@ -216,7 +310,7 @@ impl RunSet {
 
     /// How many are working.
     pub fn active(&self) -> usize {
-        self.runs.values().filter(|r| r.is_running()).count()
+        self.runs.values().chain(self.retiring_runs.iter().map(|(_, run)| run)).filter(|r| r.is_running()).count()
     }
 
     /// Any project is working or waiting.
@@ -224,7 +318,8 @@ impl RunSet {
         self.active() > 0 || !self.queue.is_empty()
     }
 
-    /// The projects working or waiting.
+    /// The current projects working or waiting. Displaced owners still occupy slots until
+    /// they finish, but no longer identify the project currently at their old path.
     pub fn busy(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self.runs.iter().filter(|(_, r)| r.is_running()).map(|(p, _)| p.clone()).collect();
         v.extend(self.queue.iter().map(|(ws, _)| ws.root.clone()));
@@ -249,7 +344,7 @@ impl RunSet {
     /// Empty the queue and stop every run (closing the app).
     pub fn stop_all(&mut self) {
         self.queue.clear();
-        for r in self.runs.values() {
+        for r in self.runs.values().chain(self.retiring_runs.iter().map(|(_, run)| run)) {
             r.stop();
         }
     }
@@ -261,59 +356,68 @@ fn run_key(root: &Path) -> PathBuf {
 }
 
 fn include_pending_notes(opts: &mut RunOptions, pending: &[Note], explicit: bool, displayed: &[notes::Carried]) -> Option<feed::UserItem> {
+    use queued_request::{PartKind, RequestPart};
+
     let mut pending: Vec<_> = pending.iter().filter(|note| !opts.carried_notes.contains(&notes::Carried::from(*note))).collect();
     if pending.is_empty() {
         return None;
     }
-    // Continue can combine an older queued request with newer notes, or a request saved by
-    // another window after those notes. Preserve that chronology; a new explicit request wins.
     pending.sort_by_key(|note| note.added);
-    let request_position = if explicit { pending.len() } else { pending.partition_point(|note| note.added <= opts.asked) };
-    if !explicit {
-        let saved_time = opts.message.as_ref().map(|_| opts.asked);
-        opts.asked = pending.iter().map(|note| note.added).chain(saved_time).max().unwrap_or(opts.asked);
-    }
-    let message = opts.message.take();
-    let shown = opts.shown.take();
-    let pictures = std::mem::take(&mut opts.shown_pictures);
-    let display = opts.feed_display.take().unwrap_or_else(|| RequestDisplay { shown: shown.clone(), pictures: pictures.clone() });
-    // Settings normally use the message when it has no separate shown text. Keep that
-    // fallback without making a deliberately hidden request appear in the feed.
-    let settings = shown.or_else(|| message.clone());
-    let mut ordered: Vec<_> = pending.into_iter().map(Some).collect();
-    ordered.insert(request_position, None);
-    let join = |part: fn(&Note) -> &str, original: Option<&str>| {
-        ordered
-            .iter()
-            .filter_map(|note| match note {
-                Some(note) => Some(part(note)),
-                None => original,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    let mut incoming: VecDeque<_> = pending
+        .iter()
+        .map(|note| {
+            let visible = !displayed.contains(&notes::Carried::from(*note));
+            RequestPart {
+                kind: PartKind::Note,
+                asked: note.added,
+                message: Some(note.text.clone()),
+                shown: Some(note.shown.clone()),
+                shown_pictures: note.pictures.clone(),
+                feed_display: Some(RequestDisplay {
+                    shown: visible.then(|| note.shown.clone()),
+                    pictures: if visible { note.pictures.clone() } else { Vec::new() },
+                }),
+            }
+        })
+        .collect();
+    let existing = if !explicit && !opts.request_parts.is_empty() {
+        opts.request_parts.clone()
+    } else if opts.message.is_some() || opts.shown.is_some() || !opts.shown_pictures.is_empty() || opts.feed_display.is_some() {
+        vec![RequestPart::from_options(opts)]
+    } else {
+        Vec::new()
     };
-    opts.message = Some(join(|note| &note.text, message.as_deref()));
-    opts.shown = Some(join(|note| &note.shown, settings.as_deref()));
-    opts.shown_pictures = ordered.iter().flat_map(|note| note.map_or_else(|| pictures.clone(), |note| note.pictures.clone())).collect();
-    let visible = |note: &Note| !displayed.contains(&notes::Carried::from(note));
-    let shown: Vec<_> = ordered
-        .iter()
-        .filter_map(|note| match note {
-            Some(note) if visible(note) => Some(note.shown.as_str()),
-            None => display.shown.as_deref(),
-            _ => None,
-        })
-        .collect();
-    let pictures = ordered
-        .iter()
-        .flat_map(|note| match note {
-            Some(note) if visible(note) => note.pictures.clone(),
-            None if display.shown.is_some() => display.pictures.clone(),
-            _ => Vec::new(),
-        })
-        .collect();
-    opts.feed_display = Some(RequestDisplay { shown: (!shown.is_empty()).then(|| shown.join("\n\n")), pictures });
-    opts.carried_notes.extend(ordered.into_iter().flatten().map(notes::Carried::from));
+    let mut parts = Vec::with_capacity(existing.len() + incoming.len());
+    if explicit {
+        // A new explicit request wins over every retained note, even if clocks disagree.
+        parts.extend(incoming);
+        parts.extend(existing);
+    } else {
+        let mut boundary = None;
+        for part in existing {
+            // Retain earlier explicit precedence instead of sorting a saved request back
+            // before notes it overrode. Each piece still keeps its actual original time.
+            let at = boundary.map_or(part.asked, |previous: std::time::SystemTime| previous.max(part.asked));
+            boundary = Some(at);
+            while incoming.front().is_some_and(|note| note.asked < at || (note.asked == at && part.kind != PartKind::Note)) {
+                if let Some(note) = incoming.pop_front() {
+                    parts.push(note);
+                }
+            }
+            parts.push(part);
+        }
+        parts.extend(incoming);
+    }
+    let combined = RequestPart::combined(&parts)?;
+    if !explicit {
+        opts.asked = combined.asked;
+    }
+    opts.message = combined.message;
+    opts.shown = combined.shown;
+    opts.shown_pictures = combined.shown_pictures;
+    opts.feed_display = combined.feed_display;
+    opts.request_parts = parts;
+    opts.carried_notes.extend(pending.into_iter().map(notes::Carried::from));
     opts.feed_user()
 }
 
@@ -451,6 +555,104 @@ mod tests {
     }
 
     #[test]
+    fn repeated_queue_merges_keep_each_original_instruction_time_and_display() {
+        use craft_anything_engine::workspace::WebsiteLanguage;
+
+        for hidden in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Queued", "Build this website", TargetRef::None).unwrap();
+            let original = "Rebuild this website in French";
+            let layout = retained_note(7, 30, "Keep the header blue");
+            let german = retained_note(8, 20, "Translate the site into German");
+            let displayed = if hidden { vec![notes::Carried::from(&layout)] } else { Vec::new() };
+            let mut first = RunOptions {
+                message: Some(original.into()),
+                shown: (!hidden).then(|| original.into()),
+                shown_pictures: vec![PathBuf::from("attachments/note-9.png")],
+                asked: std::time::UNIX_EPOCH + Duration::from_secs(10),
+                ..Default::default()
+            };
+            let first_visible = include_pending_notes(&mut first, std::slice::from_ref(&layout), false, &displayed);
+            assert_eq!(first_visible.is_none(), hidden);
+            queued_request::save(&ws, &first).unwrap();
+
+            let reopened = Workspace::open(&ws.root).unwrap();
+            let mut continued = RunOptions::default();
+            queued_request::restore(&reopened, &mut continued).unwrap();
+            let visible = include_pending_notes(&mut continued, &[layout.clone(), german.clone()], false, &displayed).unwrap();
+            let ordered = format!("{original}\n\n{}\n\n{}", german.text, layout.text);
+            assert_eq!(continued.message.as_deref(), Some(ordered.as_str()), "a later note cannot move the earlier French request after German");
+            assert_eq!(continued.shown, continued.message, "settings retain hidden instructions as well as visible ones");
+            assert_eq!(recorded_language(&continued), Some(WebsiteLanguage::Requested { tag: "de".into() }));
+            let pictures = [9, 8, 7].map(|id| PathBuf::from(format!("attachments/note-{id}.png")));
+            assert_eq!(continued.shown_pictures, pictures);
+            if hidden {
+                assert_eq!(visible.text(), german.shown);
+                assert_eq!(visible.pictures(), german.pictures, "neither the hidden request nor the displayed layout note reappears");
+            } else {
+                assert_eq!(visible.text(), ordered);
+                assert_eq!(visible.pictures(), pictures);
+            }
+            assert_eq!(continued.asked, layout.added, "merging again does not redate any instruction");
+            assert_eq!(continued.carried_notes.len(), 2, "the layout note was already included before restart");
+            assert_eq!(
+                continued.request_parts.iter().map(|part| part.asked).collect::<Vec<_>>(),
+                [10, 20, 30].map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            );
+            queued_request::save(&reopened, &continued).unwrap();
+            let mut restored = RunOptions::default();
+            queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut restored).unwrap();
+            assert_eq!(restored.message, continued.message);
+            assert_eq!(restored.shown, continued.shown);
+            assert_eq!(restored.shown_pictures, continued.shown_pictures);
+            assert_eq!(restored.feed_display, continued.feed_display);
+            assert_eq!(restored.carried_notes, continued.carried_notes);
+            assert_eq!(restored.request_parts, continued.request_parts);
+
+            let later = retained_note(10, 40, "Make the search box wider");
+            include_pending_notes(&mut restored, &[layout, german, later.clone()], false, &displayed);
+            assert_eq!(restored.message.as_deref(), Some(format!("{ordered}\n\n{}", later.text).as_str()));
+            assert_eq!(recorded_language(&restored), Some(WebsiteLanguage::Requested { tag: "de".into() }));
+            assert_eq!(restored.carried_notes.len(), 3);
+        }
+    }
+
+    #[test]
+    fn an_explicit_request_keeps_its_precedence_after_another_queue_merge() {
+        use craft_anything_engine::workspace::WebsiteLanguage;
+
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Queued", "Build this website", TargetRef::None).unwrap();
+        queued_request::save(&ws, &RunOptions { message: Some("Old request in French".into()), ..Default::default() }).unwrap();
+        let german = retained_note(7, 20, "Translate the site into German");
+        let layout = retained_note(8, 30, "Keep the header blue");
+        let original = "Translate the site into Italian";
+        let asked = std::time::UNIX_EPOCH + Duration::from_secs(5);
+        let mut fresh = RunOptions { message: Some(original.into()), shown: Some(original.into()), asked, ..Default::default() };
+        queued_request::restore(&ws, &mut fresh).unwrap();
+        include_pending_notes(&mut fresh, &[german.clone(), layout.clone()], true, &[]);
+        assert_eq!(fresh.asked, asked, "a new explicit request keeps its own original time even when clocks disagree");
+        assert_eq!(recorded_language(&fresh), Some(WebsiteLanguage::Requested { tag: "it".into() }));
+        queued_request::save(&ws, &fresh).unwrap();
+
+        let mut continued = RunOptions::default();
+        queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut continued).unwrap();
+        let between = retained_note(9, 25, "Make the search box wider");
+        include_pending_notes(&mut continued, std::slice::from_ref(&between), false, &[]);
+        assert_eq!(continued.message.as_deref(), Some(format!("{}\n\n{}\n\n{}\n\n{original}", german.text, between.text, layout.text).as_str()));
+        assert_eq!(recorded_language(&continued), Some(WebsiteLanguage::Requested { tag: "it".into() }), "requeueing must not undo explicit precedence");
+        assert!(!continued.message.as_deref().unwrap().contains("Old request"));
+        queued_request::save(&ws, &continued).unwrap();
+
+        let mut latest = RunOptions::default();
+        queued_request::restore(&Workspace::open(&ws.root).unwrap(), &mut latest).unwrap();
+        let french = retained_note(10, 40, "Translate the site into French");
+        include_pending_notes(&mut latest, std::slice::from_ref(&french), false, &[]);
+        assert!(latest.message.as_deref().unwrap().ends_with(&french.text));
+        assert_eq!(recorded_language(&latest), Some(WebsiteLanguage::Requested { tag: "fr".into() }), "a genuinely later instruction still takes effect");
+    }
+
+    #[test]
     fn a_new_explicit_request_still_follows_all_retained_notes() {
         use craft_anything_engine::workspace::WebsiteLanguage;
 
@@ -533,9 +735,7 @@ mod tests {
 
     #[test]
     fn a_changed_unreadable_request_stops_its_queued_start_and_leaves_the_next_project_free() {
-        for (case, contents) in
-            [("malformed", Some(b"{broken".as_slice())), ("newer", Some(br#"{"version":4,"message":"A later request"}"#.as_slice())), ("unreadable", None)]
-        {
+        for case in ["malformed", "newer", "unreadable"] {
             let d = tempfile::tempdir().unwrap();
             let blocker = Workspace::create(d.path(), "Blocker", "A game", TargetRef::None).unwrap();
             let queued = Workspace::create(d.path(), "Queued", "A game", TargetRef::None).unwrap();
@@ -551,12 +751,27 @@ mod tests {
             assert_eq!(set.start(&hub, queued.clone(), opts).unwrap(), Started::Queued { position: 1 });
             assert_eq!(set.start(&hub, next.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 2 });
             let record = queued.inbox_dir().join("queued-request.json");
-            if let Some(contents) = contents {
+            let contents = match case {
+                "malformed" => Some(b"{broken".to_vec()),
+                "newer" => {
+                    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+                    doc["version"] = serde_json::Value::from(doc["version"].as_u64().unwrap() + 1);
+                    Some(serde_json::to_vec(&doc).unwrap())
+                }
+                _ => None,
+            };
+            if let Some(contents) = &contents {
                 std::fs::write(&record, contents).unwrap();
             } else {
                 std::fs::remove_file(&record).unwrap();
                 std::fs::create_dir(&record).unwrap();
                 std::fs::write(record.join("keep"), b"leave unchanged").unwrap();
+            }
+            if case == "newer" {
+                assert!(
+                    queued_request::validate(&queued).unwrap_err().message.contains("newer Craft Anything"),
+                    "the complete record must fail its version guard"
+                );
             }
             fake.finish(&blocker.root);
             let events = set.poll(&hub);
@@ -725,7 +940,7 @@ mod tests {
         let mut set = RunSet::new(1).with_starter(fake.starter());
         assert_eq!(set.start(&hub, aliased, RunOptions::default()).unwrap(), Started::Running);
         assert_eq!(set.start(&hub, next.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
-        assert_eq!(fake.started(), [root.clone()]);
+        assert_eq!(fake.started().as_slice(), std::slice::from_ref(&root));
 
         let update = RunEvent::Step { step: Step::Build, text: "An update through the displayed path".into() };
         assert!(fake.send(&alias, update.clone()), "the alias must address the stand-in's canonical key");
@@ -805,6 +1020,249 @@ mod tests {
         ));
         assert_eq!(set.position(&queued.root), None);
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    fn generation_starters(limit: usize, older: &StandIns, newer: &StandIns) -> RunSet {
+        let mut old = older.starter();
+        let mut new = newer.starter();
+        RunSet::new(limit).with_starter(Box::new(move |hub, ws, opts| if ws.manifest.name == "Alpha" { old(hub, ws, opts) } else { new(hub, ws, opts) }))
+    }
+
+    #[test]
+    fn a_replacement_generation_waits_for_the_retiring_owners_slot_and_keeps_its_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+        let a_owner = a.identity().unwrap().clone();
+        let older = StandIns::new();
+        let newer = StandIns::new();
+        let hub = hub();
+        let mut set = generation_starters(1, &older, &newer);
+        set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+        let note = set.get_for_project(&a_owner).unwrap().add_note("Alpha's waiting note".into(), "Alpha's waiting note".into(), Vec::new());
+        let began = set.get_for_project(&a_owner).unwrap().started();
+        std::fs::rename(&root, directory.path().join("parked-alpha")).unwrap();
+        let b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+        let b_owner = b.identity().unwrap().clone();
+        let opts = RunOptions { message: Some("Continue Beta".into()), shown: Some("Continue Beta".into()), ..Default::default() };
+        assert_eq!(set.start(&hub, b.clone(), opts).unwrap(), Started::Queued { position: 1 });
+        let retired = set.get_for_project(&a_owner).unwrap();
+        assert_eq!(retired.started(), began, "retiring retains the actual run, including its feed and preview");
+        assert!(retired.stop.is_cancelled() && retired.is_running(), "requesting stop is not proof the old worker has released its slot");
+        assert_eq!(retired.waiting()[0].id, note);
+        assert_eq!(set.active(), 1);
+        assert!(set.any_busy());
+        assert!(set.get_for_project(&b_owner).is_none());
+        assert_eq!(set.queued_workspace(&root).unwrap().identity().unwrap(), &b_owner);
+        assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap_err().code, ErrorCode::BadInput);
+
+        assert!(older.send(&root, RunEvent::Step { step: Step::Build, text: "Alpha's last update".into() }));
+        assert!(older.finish(&root));
+        let events = set.poll_with_identity(&hub);
+        assert!(events.iter().any(|update| {
+            update.project.as_ref() == Some(&a_owner) && matches!(&update.event, RunEvent::Step { text, .. } if text == "Alpha's last update")
+        }));
+        assert!(events.iter().any(|update| update.project.as_ref() == Some(&a_owner) && matches!(update.event, RunEvent::Finished { .. })));
+        assert_eq!(newer.started().as_slice(), std::slice::from_ref(&b_owner.root().to_path_buf()));
+        assert!(set.get_for_project(&b_owner).unwrap().is_running());
+        assert_eq!(set.active(), 1);
+        assert_eq!(set.position(&root), None);
+        let retired = set.get_mut_for_project(&a_owner).unwrap();
+        assert!(!retired.is_running());
+        assert_eq!(retired.waiting()[0].text, "Alpha's waiting note", "a late completion never transfers or drops the old owner's notes");
+        assert!(retired.feed_now().iter().any(|item| matches!(item, feed::FeedItem::Step { text, .. } if text == "Alpha's last update")));
+        assert!(newer.finish(&root));
+        set.poll_with_identity(&hub);
+        assert!(!set.any_busy());
+    }
+
+    #[test]
+    fn a_replacement_generation_can_use_a_free_slot_without_overwriting_the_old_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let parked_a = directory.path().join("parked-alpha");
+        let parked_b = directory.path().join("parked-beta");
+        let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+        let a_owner = a.identity().unwrap().clone();
+        let older = StandIns::new();
+        let newer = StandIns::new();
+        let hub = hub();
+        let mut set = generation_starters(2, &older, &newer);
+        set.start(&hub, a, RunOptions::default()).unwrap();
+        std::fs::rename(&root, &parked_a).unwrap();
+        let b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+        let b_owner = b.identity().unwrap().clone();
+        assert_eq!(set.start(&hub, b, RunOptions::default()).unwrap(), Started::Running);
+        assert_eq!(set.active(), 2, "the stopped old worker still occupies its own slot until it finishes");
+        assert_eq!(set.get(&root).unwrap().project_identity().unwrap(), &b_owner);
+        assert!(set.get_for_project(&a_owner).unwrap().is_running());
+
+        // Restoring the original directory cannot start the same still-retiring owner twice.
+        std::fs::rename(&root, &parked_b).unwrap();
+        std::fs::rename(&parked_a, &root).unwrap();
+        assert_eq!(set.start(&hub, Workspace::open(&root).unwrap(), RunOptions::default()).unwrap_err().code, ErrorCode::BadInput);
+        assert!(!set.get_for_project(&b_owner).unwrap().stop.is_cancelled(), "a rejected duplicate must not retire the current entry");
+        std::fs::rename(&root, &parked_a).unwrap();
+        std::fs::rename(&parked_b, &root).unwrap();
+
+        assert!(older.send(&root, RunEvent::Step { step: Step::Build, text: "Alpha is winding down".into() }));
+        assert!(newer.send(&root, RunEvent::Step { step: Step::Build, text: "Beta is working".into() }));
+        let events = set.poll_with_identity(&hub);
+        for (owner, text) in [(&a_owner, "Alpha is winding down"), (&b_owner, "Beta is working")] {
+            assert!(
+                events
+                    .iter()
+                    .any(|update| update.project.as_ref() == Some(owner) && matches!(&update.event, RunEvent::Step { text: actual, .. } if actual == text))
+            );
+        }
+        set.stop_all();
+        assert!(set.get_for_project(&a_owner).unwrap().stop.is_cancelled());
+        assert!(set.get_for_project(&b_owner).unwrap().stop.is_cancelled());
+        assert!(older.finish(&root) && newer.finish(&root));
+        let events = set.poll_with_identity(&hub);
+        for owner in [&a_owner, &b_owner] {
+            assert!(events.iter().any(|update| update.project.as_ref() == Some(owner) && matches!(update.event, RunEvent::Finished { .. })));
+        }
+        assert_eq!(set.active(), 0);
+        assert!(set.get_for_project(&a_owner).is_some() && set.get_for_project(&b_owner).is_some());
+    }
+
+    #[test]
+    fn a_retired_runs_late_events_keep_their_context_after_the_same_owner_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let parked_a = directory.path().join("parked-alpha");
+        let parked_b = directory.path().join("parked-beta");
+        let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+        let owner = a.identity().unwrap().clone();
+        let older = StandIns::new();
+        let newer = StandIns::new();
+        let hub = hub();
+        let mut set = generation_starters(2, &older, &newer);
+        set.start(&hub, a, RunOptions::default()).unwrap();
+        let first = set.get_for_project(&owner).unwrap();
+        let first_started = first.started();
+        let old_note = first.add_note("The old turn's waiting note".into(), "The old turn's waiting note".into(), Vec::new());
+        std::fs::rename(&root, &parked_a).unwrap();
+        let b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+        set.start(&hub, b, RunOptions::default()).unwrap();
+        assert!(older.send(
+            &root,
+            RunEvent::Agent(crate::AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 17,
+                output_tokens: 9,
+                tokens_unknown: false,
+                cost_usd: Some(0.25),
+                cost_is_estimate: false,
+            }),
+        ));
+        assert!(older.finish(&root));
+
+        // Its worker ended, but neither its usage event nor Finished has been polled.
+        std::fs::rename(&root, &parked_b).unwrap();
+        std::fs::rename(&parked_a, &root).unwrap();
+        assert_eq!(set.start(&hub, Workspace::open(&root).unwrap(), RunOptions::default()).unwrap(), Started::Running);
+        let current = set.get_for_project(&owner).unwrap();
+        let current_started = current.started();
+        assert_ne!(current_started, first_started);
+        let new_note = current.add_note("The new turn's own note".into(), "The new turn's own note".into(), Vec::new());
+        let events = set.poll_with_identity(&hub);
+        let old_events: Vec<_> = events.iter().filter(|update| update.project.as_ref() == Some(&owner)).collect();
+        assert_eq!(old_events.len(), 2, "both old bookkeeping events survive the restart");
+        assert!(old_events.iter().all(|update| update.run_started == Some(first_started) && !update.from_queue));
+        assert!(old_events.iter().any(|update| matches!(update.event, RunEvent::Agent(crate::AgentEvent::TurnDone { input_tokens: 17, .. }))));
+        assert!(old_events.iter().any(|update| matches!(update.event, RunEvent::Finished { .. })));
+        assert!(old_events.iter().all(|update| update.run_started != Some(current_started)), "an exact context comparison cannot mistake them for the new run");
+        let current = set.get_for_project(&owner).unwrap();
+        assert!(current.is_running());
+        assert_eq!(current.waiting()[0].id, new_note);
+        let first = set.retiring_runs.iter().map(|(_, run)| run).find(|run| run.started() == first_started).unwrap();
+        assert_eq!(first.waiting()[0].id, old_note, "the original run and its unreceived note stay retained");
+        set.stop_all();
+    }
+
+    #[test]
+    fn a_queued_failure_keeps_the_prior_runs_display_context_without_completing_it_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = Workspace::create(directory.path(), "Alpha", "Original project", TargetRef::None).unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let owner = a.identity().unwrap().clone();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+        let prior = set.get_for_project(&owner).unwrap();
+        let started = prior.started();
+        let note = prior.add_note("Keep the retained note".into(), "Keep the retained note".into(), Vec::new());
+        assert!(fake.finish(&a.root));
+        set.poll_with_identity(&hub);
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        assert_eq!(
+            set.start(&hub, a.clone(), RunOptions { message: Some("A new queued attempt".into()), ..Default::default() }).unwrap(),
+            Started::Queued { position: 1 }
+        );
+        let record = a.inbox_dir().join("queued-request.json");
+        std::fs::write(&record, b"{incomplete").unwrap();
+        assert!(fake.finish(&blocker.root));
+        let events = set.poll_with_identity(&hub);
+        let failure = events.iter().find(|update| update.project.as_ref() == Some(&owner)).unwrap();
+        assert!(matches!(failure.event, RunEvent::Finished { ok: false, .. }));
+        assert_eq!(failure.run_started, Some(started), "the failed attempt explains the retained conversation it belonged to");
+        assert!(failure.from_queue, "this cannot trigger the prior run's completed-note handoff a second time");
+        assert_eq!(set.get_for_project(&owner).unwrap().waiting()[0].id, note);
+        assert_eq!(std::fs::read(record).unwrap(), b"{incomplete");
+    }
+
+    #[test]
+    fn a_replacement_generation_retires_only_the_old_queue_entry_and_preserves_its_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let parked_a = directory.path().join("parked-alpha");
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+        let a_owner = a.identity().unwrap().clone();
+        let older = StandIns::new();
+        let newer = StandIns::new();
+        let hub = hub();
+        let mut set = generation_starters(1, &older, &newer);
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        assert_eq!(
+            set.start(&hub, a, RunOptions { message: Some("Alpha's saved request".into()), ..Default::default() }).unwrap(),
+            Started::Queued { position: 1 }
+        );
+        let before = std::fs::read(root.join("inbox/queued-request.json")).unwrap();
+        std::fs::rename(&root, &parked_a).unwrap();
+        let b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+        let b_owner = b.identity().unwrap().clone();
+        let opts = RunOptions { message: Some("Beta's saved request".into()), shown: Some("Beta's saved request".into()), ..Default::default() };
+        assert_eq!(set.start(&hub, b.clone(), opts).unwrap(), Started::Queued { position: 1 });
+        assert_eq!(set.waiting(), 1);
+        assert_eq!(set.queued_workspace(&root).unwrap().identity().unwrap(), &b_owner);
+        assert_eq!(set.queued_user(&root).unwrap().text(), "Beta's saved request");
+        let manifest = std::fs::read(root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+        let b_backup = std::fs::read(root.join("inbox/queued-request.json")).unwrap();
+        let events = set.poll_with_identity(&hub);
+        assert!(events.iter().any(|update| {
+            update.project.as_ref() == Some(&a_owner)
+                && update.run_started.is_none()
+                && update.from_queue
+                && matches!(&update.event, RunEvent::Finished { ok: false, message, paused: false } if message.contains("deleted, replaced"))
+        }));
+        assert!(older.started().is_empty(), "the displaced queue entry cannot reach a starter");
+        assert_eq!(std::fs::read(parked_a.join("inbox/queued-request.json")).unwrap(), before);
+        assert_eq!(std::fs::read(root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest, "Alpha's failure cannot change Beta's status");
+        assert_eq!(set.stop(&root), Stopped::Unqueued, "path-based cancellation must now select only Beta");
+        assert_eq!(set.waiting(), 0);
+        assert_eq!(std::fs::read(root.join("inbox/queued-request.json")).unwrap(), b_backup);
+        assert_eq!(set.start(&hub, b, RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        assert!(newer.finish(&blocker.root));
+        set.poll_with_identity(&hub);
+        assert!(set.get_for_project(&b_owner).unwrap().is_running());
+        assert_eq!(set.position(&root), None);
+        assert_eq!(std::fs::read(parked_a.join("inbox/queued-request.json")).unwrap(), before);
+        assert!(older.started().is_empty());
+        set.stop_all();
     }
 
     #[test]

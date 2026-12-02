@@ -188,15 +188,16 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
     impl ChatModel for InterruptedNote {
         fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.notes.lock().unwrap().push(Note {
+            let note = Note {
                 id: 73,
                 text: self.text.into(),
                 shown: self.text.into(),
                 pictures: Vec::new(),
                 questions: Vec::new(),
                 added: std::time::SystemTime::now(),
-            });
-            notes::hand_over(&self.notes_dir, 73, self.text, None).unwrap();
+            };
+            notes::hand_over_note(&self.notes_dir, &note, self.text, false).unwrap();
+            self.notes.lock().unwrap().push(note);
             assert_eq!(notes::claim(&self.notes_dir), [self.text]);
             if !self.record.is_empty() {
                 std::fs::write(&self.progress, self.record).unwrap();

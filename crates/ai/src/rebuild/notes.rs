@@ -11,10 +11,13 @@
 //! `<id>.sending.json`, so a crash or failed receipt cannot replay a possibly accepted prompt.
 //! Confirmed refusals return to the prepared state; hook receipts survive until acknowledged.
 
+use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const NOTE_VERSION: u32 = 1;
+const ACCEPTANCES: &str = "accepted";
+const ACCEPTANCE_VERSION: u32 = 1;
 
 fn check_version(file: &serde_json::Value) -> Result<(), craft_anything_evidence::ToolError> {
     match file.get("version") {
@@ -79,9 +82,149 @@ impl From<&super::Note> for Carried {
     }
 }
 
+impl Carried {
+    /// Older records did not save a request time; restoring one gives its runtime note a
+    /// time without changing the identity of the original serialized request.
+    pub(super) fn matches_note(&self, note: &super::Note) -> bool {
+        self.id == note.id
+            && self.note.text == note.text
+            && self.note.shown == note.shown
+            && self.note.pictures == note.pictures
+            && self.note.added.is_none_or(|added| added == note.added)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceReceipt {
+    version: u32,
+    identity: String,
+}
+
+fn acceptance_fingerprint(note: &Carried) -> Result<String, ToolError> {
+    let value = serde_json::to_value(note).map_err(|error| ToolError::internal(error.to_string()))?;
+    Ok(craft_anything_evidence::sha256_hex(craft_anything_evidence::canonical_json(&value).as_bytes()))
+}
+
+fn regular_note_directory(path: &Path) -> Result<bool, ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(ToolError::invalid(format!("The note receipt folder is not a regular directory: {}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ToolError::io(path.display(), error)),
+    }
+}
+
+fn regular_note_file(path: &Path) -> Result<bool, ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(ToolError::invalid(format!("The note receipt is not a regular file: {}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ToolError::io(path.display(), error)),
+    }
+}
+
+fn acceptance_path(dir: &Path, note: &Carried) -> Result<PathBuf, ToolError> {
+    Ok(dir.join(ACCEPTANCES).join(format!("{}.json", acceptance_fingerprint(note)?)))
+}
+
+fn has_receipt(dir: &Path, note: &Carried) -> Result<bool, ToolError> {
+    if !regular_note_directory(dir)? || !regular_note_directory(&dir.join(ACCEPTANCES))? {
+        return Ok(false);
+    }
+    let path = acceptance_path(dir, note)?;
+    if !regular_note_file(&path)? {
+        return Ok(false);
+    }
+    let bytes = craft_anything_platform::fs::read_file_capped(&path, 4096)?;
+    if !regular_note_file(&path)? {
+        return Err(ToolError::new(ErrorCode::FileChanged, "The note acceptance receipt changed while it was read."));
+    }
+    let receipt: AcceptanceReceipt = serde_json::from_slice(&bytes).map_err(|error| ToolError::invalid(error.to_string()))?;
+    if receipt.version != ACCEPTANCE_VERSION {
+        return Err(ToolError::unsupported("The note acceptance receipt has an unsupported format and is left unchanged."));
+    }
+    if receipt.identity != acceptance_fingerprint(note)? {
+        return Err(ToolError::invalid("The note acceptance receipt names a different saved identity."));
+    }
+    Ok(true)
+}
+
+/// Earlier versions could leave this full-payload acceptance marker after cleanup failed.
+/// Preserve that evidence too; malformed or linked records cannot mean "never accepted".
+fn legacy_acceptance(dir: &Path, id: u64) -> Result<Option<Carried>, ToolError> {
+    recorded_identity(dir, &accepted(dir, id), id, true)
+}
+
+fn recorded_identity(dir: &Path, path: &Path, id: u64, require_left: bool) -> Result<Option<Carried>, ToolError> {
+    if !regular_note_directory(dir)? {
+        return Ok(None);
+    }
+    if !regular_note_file(path)? {
+        return Ok(None);
+    }
+    let bytes = craft_anything_platform::fs::read_file_capped(path, 16 * 1024 * 1024)?;
+    if !regular_note_file(path)? {
+        return Err(ToolError::new(ErrorCode::FileChanged, "The note delivery receipt changed while it was read."));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| ToolError::invalid(error.to_string()))?;
+    check_version(&value)?;
+    if value.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
+        return Err(ToolError::invalid("The note delivery receipt names a different note."));
+    }
+    let left = value.get("left").cloned().unwrap_or(serde_json::Value::Null);
+    if left.is_null() && !require_left {
+        return Ok(None);
+    }
+    let note = serde_json::from_value(left).map_err(|error| ToolError::invalid(format!("The note delivery receipt cannot identify its request: {error}")))?;
+    Ok(Some(Carried { id, note }))
+}
+
+fn was_accepted(dir: &Path, note: &Carried) -> Result<bool, ToolError> {
+    let receipt = has_receipt(dir, note)?;
+    let legacy = legacy_acceptance(dir, note.id)?;
+    Ok(receipt || legacy.as_ref() == Some(note))
+}
+
+fn record_acceptance(dir: &Path, note: &Carried) -> Result<(), ToolError> {
+    if has_receipt(dir, note)? {
+        return Ok(());
+    }
+    let directory = dir.join(ACCEPTANCES);
+    match std::fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(ToolError::io(directory.display(), error)),
+    }
+    regular_note_directory(&directory)?;
+    let receipt = AcceptanceReceipt { version: ACCEPTANCE_VERSION, identity: acceptance_fingerprint(note)? };
+    let bytes = serde_json::to_vec(&receipt).map_err(|error| ToolError::internal(error.to_string()))?;
+    craft_anything_engine::project::write_atomic(&acceptance_path(dir, note)?, &bytes)
+}
+
+fn retire_acceptance(dir: &Path, note: &Carried) -> Result<(), ToolError> {
+    if has_receipt(dir, note)? {
+        let path = acceptance_path(dir, note)?;
+        std::fs::remove_file(&path).map_err(|error| ToolError::io(path.display(), error))?;
+    }
+    if legacy_acceptance(dir, note.id)?.as_ref() == Some(note) {
+        let path = accepted(dir, note.id);
+        std::fs::remove_file(&path).map_err(|error| ToolError::io(path.display(), error))?;
+    }
+    Ok(())
+}
+
+fn accepted_carried() -> ToolError {
+    ToolError::new(
+        ErrorCode::FileChanged,
+        "A note included in this request was already accepted by the builder. The request has been kept without sending it again.",
+    )
+    .with_remediation("Read the builder's conversation and keep any new instructions before retrying.")
+}
+
 /// Leave a note for the builder's next step: `text` is what the agent's hook hands over.
 pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result<(), craft_anything_evidence::ToolError> {
-    save_note(&pending(dir, id), id, text, left, &[], false)
+    save_note(&pending(dir, id), id, text, left, &[], false, None)
 }
 
 fn save_note(
@@ -91,23 +234,25 @@ fn save_note(
     left: Option<&Left>,
     questions: &[craft_anything_engine::questions::AskedQuestion],
     delivered: bool,
+    returned: Option<&Carried>,
 ) -> Result<(), craft_anything_evidence::ToolError> {
     let dir = path.parent().ok_or_else(|| craft_anything_evidence::ToolError::invalid("The waiting note has no folder."))?;
     std::fs::create_dir_all(dir).map_err(|e| craft_anything_evidence::ToolError::io(dir.display(), e))?;
     let bytes =
-        serde_json::to_vec(&serde_json::json!({"version": NOTE_VERSION, "id": id, "text": text, "left": left, "questions": questions, "delivered": delivered}))
+        serde_json::to_vec(&serde_json::json!({"version": NOTE_VERSION, "id": id, "text": text, "left": left, "questions": questions, "delivered": delivered, "returned": returned}))
             .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
     craft_anything_engine::project::write_atomic(path, &bytes)
 }
 
 pub(super) fn hand_over_note(dir: &Path, note: &super::Note, text: &str, delivered: bool) -> Result<(), craft_anything_evidence::ToolError> {
-    save_note(&pending(dir, note.id), note.id, text, Some(&Carried::from(note).note), &note.questions, delivered)
+    save_note(&pending(dir, note.id), note.id, text, Some(&Carried::from(note).note), &note.questions, delivered, None)
 }
 
 pub(super) struct Waiting {
     pub id: u64,
     pub note: Left,
     pub delivered: bool,
+    returned: Option<Carried>,
 }
 
 /// The notes an earlier run left waiting (the app closed before the builder took them, #1620),
@@ -144,7 +289,16 @@ fn waiting(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Waiting>> {
             && !note.text.trim().is_empty()
             && !carried.iter().any(|c| c.id == id && c.note == note)
         {
-            notes.push(Waiting { id, note, delivered: file.get("delivered").and_then(serde_json::Value::as_bool).unwrap_or(false) });
+            let returned: Option<Carried> = serde_json::from_value(file.get("returned").cloned().unwrap_or(serde_json::Value::Null))
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            if let Some(origin) = &returned {
+                let mut restored = note.clone();
+                restored.added = origin.note.added;
+                if origin.id != id || origin.note != restored || (origin.note.added.is_some() && origin.note.added != note.added) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "The returned note names a different saved identity."));
+                }
+            }
+            notes.push(Waiting { id, note, delivered: file.get("delivered").and_then(serde_json::Value::as_bool).unwrap_or(false), returned });
         }
     }
     Ok(notes)
@@ -216,17 +370,34 @@ pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, 
     check_handoffs(dir)?;
     let mut read = pending_acknowledgements(dir)?;
     let mut notes = waiting(dir, &[]).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
+    // A confirmed lost/empty turn writes this explicit return before retiring acceptance.
+    // Its durable payload authorizes recovery even if that cleanup was interrupted.
+    for note in notes.iter().filter(|note| note.returned.is_some()) {
+        retire_acceptance(dir, &Carried { id: note.id, note: note.note.clone() })?;
+        if let Some(origin) = &note.returned {
+            retire_acceptance(dir, origin)?;
+        }
+    }
     // A return may have published its prepared record just before interruption prevented
     // retiring the old hook receipt. It supersedes that receipt even when a new request
     // already carries the returned note.
-    for note in notes.iter().filter(|note| note.delivered) {
-        if read.iter().any(|ack| ack.id == note.id && Carried::from(ack).note == note.note) {
-            finish_acknowledgement(dir, note.id)?;
+    for note in notes.iter().filter(|note| note.returned.is_some()) {
+        let runtime_match = read.iter().any(|ack| ack.id == note.id && Carried::from(ack).note == note.note);
+        let original_match = if !runtime_match && read.iter().any(|ack| ack.id == note.id) {
+            recorded_identity(dir, &self::read(dir, note.id), note.id, false)?.as_ref() == note.returned.as_ref()
+        } else {
+            false
+        };
+        if runtime_match || original_match {
+            retire_read(dir, note.id)?;
             read.retain(|ack| ack.id != note.id);
         }
     }
     for carried in carried {
-        if notes.iter().any(|note| note.id == carried.id && note.note != carried.note) {
+        if was_accepted(dir, carried)? {
+            return Err(accepted_carried());
+        }
+        if notes.iter().any(|note| note.id == carried.id && note.note != carried.note && note.returned.as_ref() != Some(carried)) {
             return Err(craft_anything_evidence::ToolError::new(
                 craft_anything_evidence::ErrorCode::FileChanged,
                 "A carried note's saved identity changed before this run could start.",
@@ -247,7 +418,7 @@ pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, 
         } else {
             // A retained run may have kept this note only in memory after a failed save.
             // Restage that payload too before the successor can start its worker.
-            notes.push(Waiting { id: carried.id, note: carried.note.clone(), delivered: true });
+            notes.push(Waiting { id: carried.id, note: carried.note.clone(), delivered: true, returned: None });
         }
     }
     // The next run restages each waiting note under its original id before starting its
@@ -266,7 +437,11 @@ pub(super) fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_
 fn clear_unclaimed(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(|name| name.ends_with(".read.json") || name.ends_with(".sending.json")) {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name == ACCEPTANCES || name.ends_with(".read.json") || name.ends_with(".sending.json") || name.ends_with(".accepted.json"))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -301,6 +476,16 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
             Vec::new()
         }
         Err(e) => {
+            // Moving acceptance evidence out of the active folder would let a stale queued
+            // request mistake its accepted note for a memory-only handoff.
+            let has_receipts = std::fs::symlink_metadata(dir.join(ACCEPTANCES)).is_ok()
+                || std::fs::read_dir(dir).map_or(true, |entries| {
+                    entries.into_iter().any(|entry| entry.map_or(true, |entry| entry.file_name().to_str().is_some_and(|name| name.ends_with(".accepted.json"))))
+                });
+            if has_receipts {
+                log::warn!("Couldn't read the notes waiting in {} ({e}); their delivery evidence is left in place.", dir.display());
+                return Vec::new();
+            }
             let aside = dir
                 .with_file_name(format!("notes-unread-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
             match std::fs::rename(dir, &aside) {
@@ -356,12 +541,15 @@ pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anythin
 
 /// Publish uncertainty before invoking the adapter. Memory-only notes need a record too:
 /// the adapter may accept them just before the process or filesystem fails.
-pub(super) fn begin_prompt(dir: &Path, note: &super::Note) -> Result<(), craft_anything_evidence::ToolError> {
+pub(super) fn begin_prompt(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), craft_anything_evidence::ToolError> {
+    if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {
+        return Err(accepted_carried());
+    }
     if sending(dir, note.id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
         return Err(craft_anything_evidence::ToolError::invalid("The note already has an unfinished submission."));
     }
     if !prompt(dir, note.id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
-        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, false)?;
+        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, false, None)?;
     }
     std::fs::rename(prompt(dir, note.id), sending(dir, note.id)).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))
 }
@@ -372,7 +560,19 @@ pub(super) fn refuse_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_ev
 
 /// Record local acceptance while the same project reservation still covers the send. A
 /// failed rename leaves the pre-submission uncertainty record, never a recoverable prompt.
-pub(super) fn accept_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+pub(super) fn accept_prompt(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), craft_anything_evidence::ToolError> {
+    let id = note.id;
+    if !regular_note_file(&sending(dir, id))? {
+        return Err(ToolError::invalid("The note has no pre-submission record to acknowledge."));
+    }
+    // Retain any earlier incarnation of this numeric id before replacing its legacy marker.
+    if let Some(previous) = legacy_acceptance(dir, id)? {
+        record_acceptance(dir, &previous)?;
+    }
+    record_acceptance(dir, &Carried::from(note))?;
+    if let Some(origin) = origin {
+        record_acceptance(dir, origin)?;
+    }
     match std::fs::rename(sending(dir, id), accepted(dir, id)) {
         Ok(()) => {
             let _ = std::fs::remove_file(accepted(dir, id));
@@ -385,9 +585,16 @@ pub(super) fn accept_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_ev
 /// An empty or lost turn did not receive these instructions. Publish a recoverable prepared
 /// record before retiring its old marker. It cannot race the old builder's hook for a second
 /// delivery, and retains the fact that its feed row already exists.
-pub(super) fn return_note(dir: &Path, note: &super::Note) -> Result<(), craft_anything_evidence::ToolError> {
-    save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, true)?;
-    for path in [read(dir, note.id), pending(dir, note.id), sending(dir, note.id), accepted(dir, note.id)] {
+pub(super) fn return_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), craft_anything_evidence::ToolError> {
+    let identity = Carried::from(note);
+    let original = origin.unwrap_or(&identity);
+    if !original.matches_note(note) {
+        return Err(ToolError::invalid("The returned note names a different saved identity."));
+    }
+    save_note(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, true, Some(original))?;
+    retire_acceptance(dir, &identity)?;
+    retire_acceptance(dir, original)?;
+    for path in [read(dir, note.id), pending(dir, note.id), sending(dir, note.id)] {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -395,6 +602,18 @@ pub(super) fn return_note(dir: &Path, note: &super::Note) -> Result<(), craft_an
         }
     }
     Ok(())
+}
+
+/// Restoring already displayed instructions is not proof of a lost turn. In particular it
+/// cannot retire an acceptance recorded by another queued request in the meantime.
+pub(super) fn restage_note(dir: &Path, note: &super::Note) -> Result<(), ToolError> {
+    if was_accepted(dir, &Carried::from(note))? {
+        return Err(accepted_carried());
+    }
+    if !take_for_prompt(dir, note.id)? {
+        return Err(ToolError::new(ErrorCode::FileChanged, "The displayed note was already read by the builder and cannot be restaged."));
+    }
+    save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, true, None)
 }
 
 /// The builder has read the note (it was claimed).
@@ -420,6 +639,14 @@ pub fn forget(dir: &Path, id: u64) {
 }
 
 pub(super) fn finish_acknowledgement(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
+    // Retain the exact serialized identity, including a missing time from an older note.
+    // A marker without Left cannot produce that proof and remains as the older receipt.
+    let Some(identity) = recorded_identity(dir, &read(dir, id), id, false)? else { return Ok(()) };
+    record_acceptance(dir, &identity)?;
+    retire_read(dir, id)
+}
+
+fn retire_read(dir: &Path, id: u64) -> Result<(), ToolError> {
     match std::fs::remove_file(read(dir, id)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -429,7 +656,7 @@ pub(super) fn finish_acknowledgement(dir: &Path, id: u64) -> Result<(), craft_an
 
 /// Start a run with no notes left over from an earlier one (ids restart with the process).
 pub fn clear(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
+    clear_unclaimed(dir);
 }
 
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
@@ -490,30 +717,36 @@ mod tests {
     #[test]
     fn a_returned_note_supersedes_its_old_hook_receipt_even_when_carried() {
         for carried in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let dir = notes_dir(temp.path());
-            let note = super::super::Note {
-                id: 7,
-                text: "Return the lost instructions".into(),
-                shown: "The original request".into(),
-                pictures: Vec::new(),
-                questions: Vec::new(),
-                added: std::time::UNIX_EPOCH,
-            };
-            hand_over_note(&dir, &note, &note.text, false).unwrap();
-            assert_eq!(claim(&dir), std::slice::from_ref(&note.text));
-            // Simulate interruption after return_note publishes the recoverable payload but
-            // before it retires the earlier hook receipt.
-            let identity = Carried::from(&note);
-            save_note(&prompt(&dir, note.id), note.id, &note.text, Some(&identity.note), &[], true).unwrap();
-            let carried_notes = if carried { std::slice::from_ref(&identity) } else { &[] };
-            let (waiting, read) = recover(&dir, carried_notes).unwrap();
-            assert!(read.is_empty(), "a lost conversation's old hook receipt is no longer an acknowledgement to resume");
-            assert!(!was_read(&dir, note.id));
-            assert_eq!(waiting.len(), 1, "carrying the note in a prompt does not prove the adapter accepted it");
-            assert_eq!(waiting[0].note, identity.note);
-            assert!(waiting[0].delivered, "the earlier feed row is already recorded in either recovery path");
-            assert!(prompt(&dir, note.id).is_file(), "retain the payload until submission is accepted");
+            for missing_time in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = notes_dir(temp.path());
+                let note = super::super::Note {
+                    id: 7,
+                    text: "Return the lost instructions".into(),
+                    shown: "The original request".into(),
+                    pictures: Vec::new(),
+                    questions: Vec::new(),
+                    added: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
+                };
+                let identity = Carried::from(&note);
+                let mut original = identity.clone();
+                if missing_time {
+                    original.note.added = None;
+                }
+                hand_over(&dir, note.id, &note.text, Some(&original.note)).unwrap();
+                assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text));
+                // Simulate interruption after return_note publishes the recoverable payload
+                // but before it retires the original hook receipt, whose time may be unknown.
+                save_note(&prompt(&dir, note.id), note.id, &note.text, Some(&identity.note), &[], true, Some(&original)).unwrap();
+                let carried_notes = if carried { std::slice::from_ref(&original) } else { &[] };
+                let (waiting, read) = recover(&dir, carried_notes).unwrap();
+                assert!(read.is_empty(), "a lost conversation's old hook receipt is no longer an acknowledgement to resume");
+                assert!(!was_read(&dir, note.id));
+                assert_eq!(waiting.len(), 1, "carrying the note in a prompt does not prove the adapter accepted it");
+                assert_eq!(waiting[0].note, identity.note);
+                assert!(waiting[0].delivered, "the earlier feed row is already recorded in either recovery path");
+                assert!(prompt(&dir, note.id).is_file(), "retain the payload until submission is accepted");
+            }
         }
     }
 
@@ -523,7 +756,7 @@ mod tests {
         let dir = notes_dir(temp.path());
         let note = Left { text: "Already delivered by the hook".into(), shown: "Keep this request".into(), pictures: Vec::new(), added: None };
         hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
-        assert_eq!(claim(&dir), [note.text.clone()]);
+        assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text));
         let receipt = std::fs::read(read(&dir, 7)).unwrap();
         let error = recover(&dir, &[Carried { id: 7, note }]).err().expect("a stale carried snapshot cannot replay the hook's request");
         assert_eq!(error.code, craft_anything_evidence::ErrorCode::FileChanged);
@@ -547,6 +780,9 @@ mod tests {
         assert!(claim(&dir).is_empty(), "each note is handed over once");
         forget(&dir, 2);
         assert!(!was_read(&dir, 2));
+        clear(&dir);
+        assert!(was_read(&dir, 10), "clearing waiting notes retains unfinished acknowledgement evidence");
+        forget(&dir, 10);
         clear(&dir);
         assert!(!dir.exists());
     }
@@ -633,19 +869,16 @@ mod tests {
             assert!(claim(&dir).is_empty(), "a prepared prompt cannot also be read by the hook");
             assert!(take_for_prompt(&dir, 7).unwrap(), "a refused prompt can be prepared again");
             if accepted {
-                begin_prompt(
-                    &dir,
-                    &super::super::Note {
-                        id: 7,
-                        text: note.text.clone(),
-                        shown: note.shown.clone(),
-                        pictures: note.pictures.clone(),
-                        questions: Vec::new(),
-                        added: note.added.unwrap(),
-                    },
-                )
-                .unwrap();
-                accept_prompt(&dir, 7).unwrap();
+                let runtime = super::super::Note {
+                    id: 7,
+                    text: note.text.clone(),
+                    shown: note.shown.clone(),
+                    pictures: note.pictures.clone(),
+                    questions: Vec::new(),
+                    added: note.added.unwrap(),
+                };
+                begin_prompt(&dir, &runtime, None).unwrap();
+                accept_prompt(&dir, &runtime, None).unwrap();
                 assert!(take_left(&dir, true).is_empty(), "accepted prompts never replay after a restart");
             } else {
                 assert_eq!(take_left(&dir, true), std::slice::from_ref(&note), "a restart retains the exact unaccepted request");
@@ -660,16 +893,14 @@ mod tests {
         forget(&dir, 7);
         assert!(take_left(&dir, true).is_empty());
         assert!(take_for_prompt(&dir, 8).unwrap(), "an initially memory-only note remains usable");
-        assert!(accept_prompt(&dir, 8).is_err(), "a missing pre-submission record cannot prove that the acceptance receipt was saved");
-        begin_prompt(
-            &dir,
-            &super::super::Note { id: 8, text: note.text, shown: note.shown, pictures: note.pictures, questions: Vec::new(), added: note.added.unwrap() },
-        )
-        .unwrap();
+        let memory =
+            super::super::Note { id: 8, text: note.text, shown: note.shown, pictures: note.pictures, questions: Vec::new(), added: note.added.unwrap() };
+        assert!(accept_prompt(&dir, &memory, None).is_err(), "a missing pre-submission record cannot prove that the acceptance receipt was saved");
+        begin_prompt(&dir, &memory, None).unwrap();
         assert!(sending(&dir, 8).is_file(), "memory-only notes also have an uncertainty record before submission");
-        accept_prompt(&dir, 8).unwrap();
+        accept_prompt(&dir, &memory, None).unwrap();
         assert!(take_left(&dir, true).is_empty(), "the accepted memory-only note does not become a recovered request");
-        assert!(!dir.exists());
+        assert!(was_accepted(&dir, &Carried::from(&memory)).unwrap(), "clearing waiting records retains the durable acceptance evidence");
     }
 
     #[test]
@@ -686,12 +917,12 @@ mod tests {
         };
         hand_over_note(&dir, &note, &note.text, false).unwrap();
         assert!(take_for_prompt(&dir, note.id).unwrap());
-        begin_prompt(&dir, &note).unwrap();
+        begin_prompt(&dir, &note, None).unwrap();
         let submitted = std::fs::read(sending(&dir, note.id)).unwrap();
         let stored = temp.path().join("blocked-notes");
         std::fs::rename(&dir, &stored).unwrap();
         std::fs::write(&dir, b"temporarily obstructed folder").unwrap();
-        assert!(accept_prompt(&dir, note.id).is_err());
+        assert!(accept_prompt(&dir, &note, None).is_err());
         assert!(std::fs::remove_file(sending(&dir, note.id)).is_err(), "both receipt rename and fallback removal are unavailable");
         assert!(recover(&dir, &[]).is_err());
         std::fs::remove_file(&dir).unwrap();
@@ -704,6 +935,216 @@ mod tests {
         assert!(read.is_empty());
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].note, Carried::from(&note).note, "a confirmed refusal still recovers automatically");
+    }
+
+    fn accepted_note_fixture() -> super::super::Note {
+        super::super::Note {
+            id: 7,
+            text: "Keep the original instructions".into(),
+            shown: "Original request".into(),
+            pictures: vec![PathBuf::from("pictures/original.png")],
+            questions: Vec::new(),
+            added: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
+        }
+    }
+
+    #[test]
+    fn acceptance_keeps_the_exact_identity_after_cleanup_and_id_reuse() {
+        for missing_time in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = accepted_note_fixture();
+            let mut origin = Carried::from(&note);
+            if missing_time {
+                origin.note.added = None;
+            }
+            hand_over(&dir, note.id, &note.text, Some(&origin.note)).unwrap();
+            take_for_prompt(&dir, note.id).unwrap();
+            begin_prompt(&dir, &note, Some(&origin)).unwrap();
+            accept_prompt(&dir, &note, Some(&origin)).unwrap();
+            assert!(!sending(&dir, note.id).exists() && !accepted(&dir, note.id).exists());
+            let receipt = acceptance_path(&dir, &origin).unwrap();
+            let bytes = std::fs::read(&receipt).unwrap();
+            assert!(take_uncarried(&dir, std::slice::from_ref(&origin)).is_empty());
+            clear(&dir);
+            assert_eq!(std::fs::read(&receipt).unwrap(), bytes, "routine cleanup cannot erase acceptance evidence");
+            let error = recover(&dir, std::slice::from_ref(&origin)).err().expect("a saved copy is not a new memory-only note");
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(error.message.contains("already accepted"));
+            assert!(begin_prompt(&dir, &note, Some(&origin)).is_err(), "a second reader that already restored the old snapshot is rejected too");
+            assert!(!prompt(&dir, note.id).exists());
+
+            for changed_text in [false, true] {
+                let mut newer = note.clone();
+                if changed_text {
+                    newer.text = "Different instructions under a reused id".into();
+                } else {
+                    newer.added += std::time::Duration::from_secs(1);
+                }
+                let identity = Carried::from(&newer);
+                let (waiting, read) = recover(&dir, std::slice::from_ref(&identity)).unwrap();
+                assert!(read.is_empty());
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0].note, identity.note, "id reuse compares the payload and original time");
+                begin_prompt(&dir, &newer, None).unwrap();
+                accept_prompt(&dir, &newer, None).unwrap();
+                assert!(recover(&dir, std::slice::from_ref(&identity)).is_err());
+                assert!(recover(&dir, std::slice::from_ref(&origin)).is_err(), "a later acceptance cannot erase the earlier identity");
+            }
+            // An unreadable unrelated waiting entry must not move the receipt directory aside.
+            std::fs::create_dir(dir.join("8.json")).unwrap();
+            assert!(take_left(&dir, true).is_empty());
+            assert_eq!(std::fs::read(&receipt).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn confirmed_return_is_durable_before_its_acceptance_is_retired() {
+        for interrupted in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = accepted_note_fixture();
+            let mut origin = Carried::from(&note);
+            origin.note.added = None; // The queued request predates saved note times.
+            begin_prompt(&dir, &note, Some(&origin)).unwrap();
+            accept_prompt(&dir, &note, Some(&origin)).unwrap();
+            assert!(restage_note(&dir, &note).is_err(), "a display marker is not a confirmed return");
+            if interrupted {
+                save_note(&prompt(&dir, note.id), note.id, &note.text, Some(&Carried::from(&note).note), &[], true, Some(&origin)).unwrap();
+                assert!(was_accepted(&dir, &origin).unwrap(), "the simulated interruption precedes proof retirement");
+            } else {
+                return_note(&dir, &note, Some(&origin)).unwrap();
+            }
+            let (waiting, read) = recover(&dir, &[]).unwrap();
+            assert!(read.is_empty());
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].note, Carried::from(&note).note);
+            assert!(waiting[0].delivered);
+            assert!(!was_accepted(&dir, &origin).unwrap());
+            assert!(!was_accepted(&dir, &Carried::from(&note)).unwrap());
+            assert_eq!(recover(&dir, std::slice::from_ref(&origin)).unwrap().0.len(), 1, "a confirmed return retains the legacy carried identity too");
+            assert!(claim(&dir).is_empty(), "the prepared return cannot be claimed by the old hook");
+            begin_prompt(&dir, &note, Some(&origin)).unwrap();
+            accept_prompt(&dir, &note, Some(&origin)).unwrap();
+            assert!(recover(&dir, &[origin]).is_err(), "the legitimate resend installs its acceptance again");
+        }
+    }
+
+    #[test]
+    fn legacy_acceptance_and_invalid_receipts_are_never_memory_only() {
+        for versioned in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = accepted_note_fixture();
+            let identity = Carried::from(&note);
+            save_note(&accepted(&dir, note.id), note.id, &note.text, Some(&identity.note), &[], false, None).unwrap();
+            if !versioned {
+                let path = accepted(&dir, note.id);
+                let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                value.as_object_mut().unwrap().remove("version");
+                std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            let original = std::fs::read(accepted(&dir, note.id)).unwrap();
+            assert!(recover(&dir, std::slice::from_ref(&identity)).is_err());
+            clear(&dir);
+            assert_eq!(std::fs::read(accepted(&dir, note.id)).unwrap(), original);
+            let mut reused = note.clone();
+            reused.text = "A different request".into();
+            begin_prompt(&dir, &reused, None).unwrap();
+            accept_prompt(&dir, &reused, None).unwrap();
+            assert!(was_accepted(&dir, &identity).unwrap(), "replacing a legacy marker first preserves its old identity");
+        }
+        for state in ["corrupt", "future", "mismatch", "directory", "parent_file"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let identity = Carried::from(&accepted_note_fixture());
+            std::fs::create_dir_all(&dir).unwrap();
+            record_acceptance(&dir, &identity).unwrap();
+            let path = acceptance_path(&dir, &identity).unwrap();
+            match state {
+                "corrupt" => std::fs::write(&path, b"{broken").unwrap(),
+                "future" => std::fs::write(
+                    &path,
+                    serde_json::to_vec(&serde_json::json!({"version": 2, "identity": acceptance_fingerprint(&identity).unwrap()})).unwrap(),
+                )
+                .unwrap(),
+                "mismatch" => std::fs::write(&path, br#"{"version":1,"identity":"different"}"#).unwrap(),
+                "directory" => {
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+                _ => {
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::remove_dir(dir.join(ACCEPTANCES)).unwrap();
+                    std::fs::write(dir.join(ACCEPTANCES), b"obstructed receipt folder").unwrap();
+                }
+            }
+            let before = std::fs::read(&path).ok();
+            assert!(recover(&dir, std::slice::from_ref(&identity)).is_err(), "{state}");
+            assert!(begin_prompt(&dir, &accepted_note_fixture(), None).is_err(), "{state}");
+            assert!(!pending(&dir, identity.id).exists() && !prompt(&dir, identity.id).exists(), "{state}");
+            assert_eq!(std::fs::read(&path).ok(), before, "{state}: invalid evidence remains unchanged");
+        }
+    }
+
+    #[test]
+    fn finished_hook_acknowledgements_retain_the_original_identity() {
+        for missing_time in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = accepted_note_fixture();
+            let mut identity = Carried::from(&note);
+            if missing_time {
+                identity.note.added = None;
+            }
+            hand_over(&dir, note.id, &note.text, Some(&identity.note)).unwrap();
+            assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text));
+            finish_acknowledgement(&dir, note.id).unwrap();
+            assert!(!was_read(&dir, note.id));
+            assert!(was_accepted(&dir, &identity).unwrap());
+            let error = recover(&dir, std::slice::from_ref(&identity)).err().expect("a finished hook receipt cannot become a memory-only note");
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(error.message.contains("already accepted"));
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        hand_over(&dir, 7, "Older note without its original words", None).unwrap();
+        assert_eq!(claim(&dir).len(), 1);
+        let receipt = std::fs::read(read(&dir, 7)).unwrap();
+        finish_acknowledgement(&dir, 7).unwrap();
+        assert_eq!(std::fs::read(read(&dir, 7)).unwrap(), receipt, "an unidentifiable old receipt is retained instead of inventing an identity");
+        assert!(!dir.join(ACCEPTANCES).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_acceptance_receipts_and_directories_fail_closed() {
+        use std::os::unix::fs::symlink;
+        for parent in [false, true] {
+            for dangling in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = notes_dir(temp.path());
+                let note = accepted_note_fixture();
+                let identity = Carried::from(&note);
+                std::fs::create_dir_all(&dir).unwrap();
+                record_acceptance(&dir, &identity).unwrap();
+                let source = if parent { dir.join(ACCEPTANCES) } else { acceptance_path(&dir, &identity).unwrap() };
+                let target = temp.path().join("receipt-target");
+                std::fs::rename(&source, &target).unwrap();
+                if dangling {
+                    if parent {
+                        std::fs::remove_dir_all(&target).unwrap();
+                    } else {
+                        std::fs::remove_file(&target).unwrap();
+                    }
+                }
+                symlink(&target, &source).unwrap();
+                assert!(recover(&dir, std::slice::from_ref(&identity)).is_err());
+                assert!(begin_prompt(&dir, &note, None).is_err());
+                assert_eq!(std::fs::read_link(&source).unwrap(), target);
+                assert!(!prompt(&dir, note.id).exists());
+            }
+        }
     }
 
     #[test]

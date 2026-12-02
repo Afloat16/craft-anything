@@ -236,9 +236,20 @@ pub enum Done {
         path: Option<PathBuf>,
     },
     /// Pictures of the original were chosen (empty when the dialog was cancelled).
-    Pictures(Vec<PathBuf>),
+    Pictures {
+        files: Vec<PathBuf>,
+        target: project::PictureTarget,
+    },
     /// Pictures for the next message were chosen.
-    ToAttach(Vec<PathBuf>),
+    ToAttach {
+        files: Vec<PathBuf>,
+        target: project::PictureTarget,
+    },
+    /// A confirmed deletion keeps its original owner through the delayed UI completion.
+    ProjectDeleted {
+        project: craft_anything_engine::workspace::ProjectIdentity,
+        result: Result<Value, ToolError>,
+    },
     /// Pictures were pasted: for the project open then (`Some`), or for Make (`None`).
     Pasted {
         project: Option<craft_anything_engine::workspace::ProjectIdentity>,
@@ -496,9 +507,57 @@ impl SavedDraftIdentity {
     }
 }
 
-struct SavedProjectDraft {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedProjectDraft {
+    root: PathBuf,
     text: String,
     identity: Option<SavedDraftIdentity>,
+    /// A live directory handle remains stronger than serialized generation metadata.
+    #[serde(skip)]
+    owner: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    /// Project attachments keep their existing same-session lifetime.
+    #[serde(skip)]
+    pictures: Vec<PathBuf>,
+}
+
+impl SavedProjectDraft {
+    fn capture(root: PathBuf, owner: Option<&craft_anything_engine::workspace::ProjectIdentity>, text: String, pictures: Vec<PathBuf>) -> Self {
+        Self { root, text, identity: owner.and_then(SavedDraftIdentity::capture), owner: owner.cloned(), pictures }
+    }
+
+    fn belongs_to(&self, project: &craft_anything_engine::workspace::ProjectIdentity) -> bool {
+        self.owner.as_ref().map_or_else(|| self.identity.as_ref().is_some_and(|saved| saved.matches(project)), |owner| owner == project)
+    }
+
+    fn retain(drafts: &mut Vec<Self>, draft: Self) {
+        let previous = drafts.iter_mut().find(|saved| {
+            draft
+                .owner
+                .as_ref()
+                .map_or_else(|| draft.identity.as_ref().is_some_and(|identity| saved.identity.as_ref() == Some(identity)), |owner| saved.belongs_to(owner))
+        });
+        match previous {
+            Some(previous) => *previous = draft,
+            None => drafts.push(draft),
+        }
+    }
+}
+
+/// A cache entry belongs to the captured directory and generation, not a display spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectKey(craft_anything_engine::workspace::ProjectIdentity);
+
+impl From<&craft_anything_engine::workspace::ProjectIdentity> for ProjectKey {
+    fn from(project: &craft_anything_engine::workspace::ProjectIdentity) -> Self {
+        Self(project.clone())
+    }
+}
+
+impl std::hash::Hash for ProjectKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Generations at one root may share a bucket; full identity equality keeps them apart.
+        std::hash::Hash::hash(self.0.root(), state);
+    }
 }
 
 /// UI preferences remembered between launches (through eframe's storage).
@@ -530,6 +589,10 @@ pub struct Prefs {
     /// Older unbound drafts remain saved without being assigned to a project by path alone.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unsent_identities: std::collections::BTreeMap<PathBuf, SavedDraftIdentity>,
+    /// Additional owners at a path already used by `unsent`. Old path maps remain readable;
+    /// displaced records survive without being reassigned to the latest generation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_project_drafts: Vec<SavedProjectDraft>,
 }
 
 pub const PREFS_KEY: &str = "craft-anything-ui";
@@ -638,7 +701,7 @@ pub struct CraftApp {
     project_draft_roots: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, PathBuf)>,
     /// Preferences loaded from another process stay separate until their generation matches.
     /// Unverified and replaced-project drafts are kept here, never adopted by a later open.
-    restored_project_drafts: std::collections::BTreeMap<PathBuf, SavedProjectDraft>,
+    restored_project_drafts: Vec<SavedProjectDraft>,
     pending_make_checks: usize,
     /// Projects whose Send is waiting for their own picture checks to finish.
     send_after_checks: std::collections::BTreeMap<PathBuf, craft_anything_engine::workspace::ProjectIdentity>,
@@ -648,11 +711,11 @@ pub struct CraftApp {
     /// The Make draft Start was pressed for, while its picture checks finish.
     start_after_pictures: Option<state::MakeDraft>,
     /// Each project's building time and AI use, every build together (read from its usage.json).
-    pub usage: std::collections::HashMap<PathBuf, usage::ProjectClock>,
+    pub usage: std::collections::HashMap<ProjectKey, usage::ProjectClock>,
     /// All AI use since the app opened: builds and chat.
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
-    last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    last_run: std::collections::HashMap<ProjectKey, usage::RunTally>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
@@ -953,9 +1016,10 @@ impl CraftApp {
             .into_iter()
             .map(|(root, text)| {
                 let identity = identities.remove(&root);
-                (root, SavedProjectDraft { text, identity })
+                SavedProjectDraft { root, text, identity, owner: None, pictures: Vec::new() }
             })
             .collect();
+        self.restored_project_drafts.extend(p.retained_project_drafts);
         // Back to the project that was open, with its conversation, if it's still there.
         // Restoring `last_project` must not silently re-add an unlisted folder to `project_folders` (#2340).
         if let Some(ws) = p.last_project.and_then(|root| craft_anything_engine::workspace::Workspace::open(&root).ok()) {
@@ -964,42 +1028,40 @@ impl CraftApp {
     }
 
     pub fn prefs(&self) -> Prefs {
-        let mut unsent: std::collections::BTreeMap<PathBuf, String> =
-            self.restored_project_drafts.iter().map(|(root, draft)| (root.clone(), draft.text.clone())).collect();
-        let mut unsent_identities: std::collections::BTreeMap<PathBuf, SavedDraftIdentity> =
-            self.restored_project_drafts.iter().filter_map(|(root, draft)| draft.identity.clone().map(|identity| (root.clone(), identity))).collect();
-        let draft_root = |root: &Path,
-                          project: Option<&craft_anything_engine::workspace::ProjectIdentity>,
-                          saved: &std::collections::BTreeMap<PathBuf, SavedDraftIdentity>| {
-            if let Some(project) = project
-                && saved.get(root).is_some_and(|owner| owner.root.as_path() != project.root())
-            {
-                project.root().to_path_buf()
-            } else {
-                root.to_path_buf()
-            }
-        };
+        let mut saved = self.restored_project_drafts.clone();
         for (root, (text, _)) in &self.state.unsent {
             if text.trim().is_empty() {
                 continue;
             }
             let project = self.project_draft_roots.values().find(|(_, saved_root)| saved_root == root).map(|(project, _)| project);
-            let saved_root = draft_root(root, project, &unsent_identities);
-            unsent.insert(saved_root.clone(), text.clone());
-            unsent_identities.remove(&saved_root);
-            if let Some(identity) = project.and_then(SavedDraftIdentity::capture) {
-                unsent_identities.insert(saved_root, identity);
-            }
+            SavedProjectDraft::retain(&mut saved, SavedProjectDraft::capture(root.clone(), project, text.clone(), Vec::new()));
         }
         if let Some(ws) = &self.workspace
             && !self.state.project_input.trim().is_empty()
         {
-            let project = ws.identity().ok();
-            let saved_root = draft_root(&ws.root, project, &unsent_identities);
-            unsent.insert(saved_root.clone(), self.state.project_input.clone());
-            unsent_identities.remove(&saved_root);
-            if let Some(identity) = project.and_then(SavedDraftIdentity::capture) {
-                unsent_identities.insert(saved_root, identity);
+            SavedProjectDraft::retain(
+                &mut saved,
+                SavedProjectDraft::capture(ws.root.clone(), ws.identity().ok(), self.state.project_input.clone(), Vec::new()),
+            );
+        }
+        let mut by_path = std::collections::BTreeMap::<PathBuf, SavedProjectDraft>::new();
+        let mut retained_project_drafts = Vec::new();
+        for mut draft in saved.into_iter().filter(|draft| !draft.text.trim().is_empty()) {
+            if let Some(identity) = &draft.identity
+                && by_path.get(&draft.root).is_some_and(|saved| saved.identity.as_ref().is_some_and(|owner| owner.root != identity.root))
+            {
+                draft.root.clone_from(&identity.root);
+            }
+            if let Some(displaced) = by_path.insert(draft.root.clone(), draft) {
+                retained_project_drafts.push(displaced);
+            }
+        }
+        let mut unsent = std::collections::BTreeMap::new();
+        let mut unsent_identities = std::collections::BTreeMap::new();
+        for (root, draft) in by_path {
+            unsent.insert(root.clone(), draft.text);
+            if let Some(identity) = draft.identity {
+                unsent_identities.insert(root, identity);
             }
         }
         let m = &self.state.make;
@@ -1008,6 +1070,7 @@ impl CraftApp {
             make,
             unsent,
             unsent_identities,
+            retained_project_drafts,
             sidebar_folded: self.state.sidebar_folded,
             pins_collapsed: self.state.pins_collapsed,
             purpose: self.state.purpose,
@@ -1404,7 +1467,7 @@ impl CraftApp {
             ("project_pins_list" | "project_pin_create" | "project_pin_open" | "project_pin_stop" | "project_pin_rename" | "project_pin_delete", r) => {
                 self.pin_done(tool, r)
             }
-            ("project_rename" | "project_duplicate" | "project_delete", r) => self.managed(tool, r),
+            ("project_rename" | "project_duplicate" | "project_delete", r) => self.managed(tool, r, None),
             // The tool changed the session's plugin list; take it, so saving settings keeps it.
             ("plugins_add" | "plugins_remove", Ok(_)) => {
                 if let Some(s) = self.engine.try_session() {
@@ -1555,11 +1618,16 @@ impl CraftApp {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        let target = match project::picture_picker_target(self, pick) {
+            Ok(target) => target,
+            Err(error) => return self.toast(error.message, true),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let suggested = game_files::suggested_name(self);
         #[cfg(not(target_arch = "wasm32"))]
         self.jobs.spawn("Choose a file", false, move |_| {
             let d = rfd::AsyncFileDialog::new();
-            if matches!(pick, Pick::Pictures | Pick::Attach) {
+            if let Some(target) = target {
                 const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
                 let d = if pick == Pick::Pictures {
                     d.set_title(tr("Pictures of the original")).add_filter(tr("Pictures"), PICTURES)
@@ -1573,7 +1641,7 @@ impl CraftApp {
                 };
                 let files = pollster::block_on(d.pick_files());
                 let files: Vec<PathBuf> = files.unwrap_or_default().iter().map(|h| h.path().to_path_buf()).collect();
-                return Ok(if pick == Pick::Pictures { Done::Pictures(files) } else { Done::ToAttach(files) });
+                return Ok(if pick == Pick::Pictures { Done::Pictures { files, target } } else { Done::ToAttach { files, target } });
             }
             let handle = match pick {
                 Pick::OpenFile => pollster::block_on(d.set_title(tr("Open an app or file")).pick_file()),
@@ -2189,6 +2257,7 @@ impl CraftApp {
                 }
             }
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
+            Done::ProjectDeleted { project, result } => self.managed("project_delete", result, Some(&project)),
             Done::Opened { path, result, detach_workspace } => match result {
                 Ok(v) => {
                     // Another target: a new conversation, so answers about two things don't mix. The
@@ -2399,8 +2468,7 @@ impl CraftApp {
                     }
                 }
             }
-            Done::Pictures(files) => self.add_pictures(files),
-            Done::ToAttach(files) => self.attach(files),
+            Done::Pictures { files, target } | Done::ToAttach { files, target } => self.check_pictures(files, target),
             Done::Pasted { project, files, refused } => self.pasted(project, files, refused),
             Done::PicturesChecked { files, refused, target } => self.pictures_checked(files, refused, target),
             Done::Attached { ws, text, attachments, files } => self.deliver(*ws, text, attachments, files),

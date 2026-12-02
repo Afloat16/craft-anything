@@ -3775,11 +3775,11 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
 
 #[test]
 fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_title_bar() {
-    use craft_anything_engine::workspace::ProjectUsage;
+    use craft_anything_engine::workspace::{ProjectUsage, TargetRef, Workspace};
     // What earlier builds saved in the project folder: shown after a restart too.
     let d = tempfile::tempdir().unwrap();
-    let root = d.path().to_path_buf();
-    ProjectUsage::update(&root, |u| {
+    let ws = Workspace::create(d.path(), "Example", "A project with saved usage", TargetRef::None).unwrap();
+    ProjectUsage::update(&ws.root, |u| {
         u.work_ms = 725_000;
         u.add_turn(1_180_000, 42_000, Some(3.21), true);
     })
@@ -3787,9 +3787,7 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_project(&mut a);
-        if let Some(ws) = a.workspace.as_mut() {
-            ws.root = root.clone();
-        }
+        a.workspace = Some(ws.clone());
         a.session_usage.add_turn(1_180_000, 42_000, Some(3.21), true);
         a
     });
@@ -3807,10 +3805,10 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
 
 #[test]
 fn a_big_cost_doesnt_paint_over_its_caption() {
-    use craft_anything_engine::workspace::ProjectUsage;
+    use craft_anything_engine::workspace::{ProjectUsage, TargetRef, Workspace};
     let d = tempfile::tempdir().unwrap();
-    let root = d.path().to_path_buf();
-    ProjectUsage::update(&root, |u| {
+    let ws = Workspace::create(d.path(), "Example", "A project with saved usage", TargetRef::None).unwrap();
+    ProjectUsage::update(&ws.root, |u| {
         u.work_ms = 725_000;
         u.add_turn(1_180_000, 42_000, Some(13_021.36), true);
     })
@@ -3818,9 +3816,7 @@ fn a_big_cost_doesnt_paint_over_its_caption() {
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_project(&mut a);
-        if let Some(ws) = a.workspace.as_mut() {
-            ws.root = root.clone();
-        }
+        a.workspace = Some(ws.clone());
         a
     });
     h.run_steps(3);
@@ -3835,21 +3831,20 @@ fn an_unreadable_usage_record_is_set_aside_from_the_project_and_counted_again() 
     use craft_anything_engine::workspace::{TargetRef, USAGE_FILE, USAGE_SET_ASIDE, Workspace};
     let d = tempfile::tempdir().unwrap();
     // A real project folder: the tool opens it.
-    let root = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap().root;
+    let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    let owner = craft_anything_ui_egui::ProjectKey::from(ws.identity().unwrap());
     std::fs::write(root.join(USAGE_FILE), b"{ not json").unwrap();
-    let r = root.clone();
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_project(&mut a);
-        if let Some(ws) = a.workspace.as_mut() {
-            ws.root = r.clone();
-        }
+        a.workspace = Some(ws.clone());
         a
     });
     h.run_steps(3);
     h.get_by_label("Builds aren't counted while this record can't be read.");
     h.get_by_label("Set it aside and count again").click();
-    assert!(wait(&mut h, |a| a.usage.get(&root).is_some_and(|u| !u.unreadable)));
+    assert!(wait(&mut h, |a| a.usage.get(&owner).is_some_and(|u| !u.unreadable)));
     assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json");
     h.run_steps(2);
     assert!(h.query_by_label("Set it aside and count again").is_none());
@@ -4047,7 +4042,7 @@ fn the_build_details_box_keeps_its_height_wraps_and_opens_in_its_own_window() {
     // From its title to the grip under it: ten lines and the card's edges.
     let tall = h.get_by_label("Drag to change the height").rect().top() - h.get_by_label("More detail").rect().bottom();
     assert!(tall >= 10.0 * LINE, "the box is {tall} points tall at the bottom of a long feed");
-    let id = egui::Id::new(("run_details", &ws.root));
+    let id = egui::Id::new(("run_details", ws.identity().unwrap().root()));
     assert_eq!(Look::of(&h.ctx, id), Look::default());
 
     // One line, not cut off: the box scrolls sideways.

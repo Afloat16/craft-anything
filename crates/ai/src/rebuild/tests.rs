@@ -571,6 +571,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -765,6 +766,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: run.returned_notes.clone(),
     }
@@ -1799,6 +1801,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -2015,6 +2018,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -2870,9 +2874,12 @@ mod picking_up_a_build {
         impl ChatModel for NoteModel {
             fn turn(&mut self, req: &TurnRequest<'_>, delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
                 if self.add && self.script.seen.lock().unwrap().len() == 1 {
-                    self.notes.lock().unwrap().push(note(self.text));
+                    let added = note(self.text);
                     if self.claim {
-                        notes::hand_over(&self.dir, 42, self.text, None).unwrap();
+                        notes::hand_over_note(&self.dir, &added, self.text, false).unwrap();
+                    }
+                    self.notes.lock().unwrap().push(added);
+                    if self.claim {
                         assert_eq!(notes::claim(&self.dir), [self.text]);
                     }
                 }
@@ -3561,6 +3568,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
@@ -4171,6 +4179,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4221,6 +4230,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4267,6 +4277,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4449,6 +4460,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4521,6 +4533,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4777,12 +4790,18 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
     let dir = notes::notes_dir(&ws.inbox_dir());
-    notes::hand_over(&dir, 1, "make the header blue", None).unwrap();
-    notes::hand_over(&dir, 2, "add a footer", None).unwrap();
+    let original = {
+        let waiting = w.notes.lock().unwrap();
+        for note in waiting.iter() {
+            notes::hand_over_note(&dir, note, &note.text, false).unwrap();
+        }
+        notes::Carried::from(&waiting[0])
+    };
     // The agent's hook takes the first one at a step; the second comes in after it.
     std::fs::rename(dir.join("2.json"), dir.join("2.wait")).unwrap();
     assert_eq!(notes::claim(&dir), ["make the header blue"]);
@@ -4793,7 +4812,10 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
     assert!(questions::untold(&ws, false).is_empty(), "the answers in a read note are told");
     let shown: Vec<String> = rx.try_iter().filter_map(|e| if let RunEvent::Note { shown, .. } = e { Some(shown) } else { None }).collect();
     assert_eq!(shown, ["make the header blue"], "it joins the feed as soon as the builder took it");
-    assert!(!notes::was_read(&dir, 1), "its files are gone");
+    assert!(!notes::was_read(&dir, 1), "the acknowledged hook payload is retired");
+    let stale = notes::recover(&dir, &[original]).err().expect("durable acceptance evidence survives payload cleanup");
+    assert_eq!(stale.code, ErrorCode::FileChanged);
+    assert!(stale.message.contains("already accepted"));
     // After the turn, only the note nobody took is sent, and no hook can hand it over again.
     let added = w.added(&mut ws, true, true).unwrap().unwrap();
     let follow = &added.prompt;
@@ -5243,6 +5265,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5306,6 +5329,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5380,6 +5404,7 @@ fn the_builders_conversation_travels_with_the_project() {
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5465,6 +5490,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         accepted_in_turn: false,
         sending_notes: None,
         carried_notes: None,
+        carried_in_prompt: Vec::new(),
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5566,6 +5592,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             accepted_in_turn: false,
             sending_notes: None,
             carried_notes: None,
+            carried_in_prompt: Vec::new(),
             pending_read: Vec::new(),
             returned_notes: Arc::default(),
         };
@@ -5835,5 +5862,16 @@ fn pausing_a_turn_keeps_a_failed_note_return_visible() {
             assert!(warnings.is_empty(), "a durable return keeps an ordinary Pause quiet");
         }
         assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [id], "both paths retain the request in the current window");
+        if !copying {
+            drop(worker);
+            drop(run);
+            let restarted = Workspace::open(&ws.root).unwrap();
+            let (recovered, acknowledgements) = notes::recover(&notes::notes_dir(&restarted.inbox_dir()), &[]).unwrap();
+            assert_eq!(recovered.iter().map(|note| note.id).collect::<Vec<_>>(), [id], "the successful return survives a fresh workspace without the old run");
+            assert_eq!(recovered[0].note.text, "Keep the unreceived request");
+            assert_eq!(recovered[0].note.shown, "Keep this request");
+            assert!(recovered[0].delivered, "the returned note retains its existing feed delivery");
+            assert!(acknowledgements.is_empty(), "a returned prompt is distinct from a pending hook acknowledgement");
+        }
     }
 }

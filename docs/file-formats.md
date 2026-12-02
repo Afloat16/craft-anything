@@ -10,9 +10,10 @@ is `crates/engine/src/versioned.rs`.
 | `<project>/craft.json` | `engine::workspace` (`Manifest`) | `MANIFEST_VERSION` = 8 (`version`; missing = 0; 3 adds `approvals`, 4 adds the saved builder session's mode `agent_session_deep`, 5 adds the current capture's mode `capture_deep`, 6 adds the toolchain a move to another language was confirmed with, `toolchain`, 7 adds the optional website-language choice `website_language`, 8 adds an optional immutable project `generation` without changing version-7 fields; a version-3 session and a version-4 capture migrate as Deep) | brought forward, saved as current | opened read-only: saving is refused, also by a build that read the file before a newer one brought it forward (builds before version 6 don't check this, so close them before running a newer one on the same project) |
 | `<project>/inbox/project-lifecycle.json` | `engine::workspace::lifecycle` (under the permanent `inbox/project.lock`) | `kind = "craft-anything-project-lifecycle"`, `version = 1`; generation, original creation time, `app_in_root` and `preparing`/`active`/`terminal` state | only a legacy manifest without a generation can initialize a missing record on its first mutation; reads do not create it | unknown, malformed, linked or non-regular records are preserved and writes are refused |
 | `<project>/inbox/build-progress.json` | `engine::workspace::progress` (`BuildProgress`; written only by the rebuild run) | `BUILD_PROGRESS_VERSION` = 2 (`version`; missing = 0; 2 adds `checked`, the round kept while nothing it looked at changes) | brought forward; an absent file starts with no counted turns | the build stops and the record is left unchanged |
-| `<project>/inbox/queued-request.json` | `ai::rebuild::queued_request` (`QueuedRequest`; written before a run joins the queue) | 4 (`version`, required; `message` and original request time `asked`, optional `shown`, `shown_pictures` and `carried_notes` defaulting to empty lists; carried notes record their id and original text, shown text, pictures and known time; optional `feed_display` distinguishes new feed material from instructions already displayed; schema derived from the record type) | version 1 has no carried-note identities, so separately waiting notes are preserved; versions 1 and 2 have no request time and migrate with the Unix epoch; versions 1–3 display the original `shown` request; an absent file means no queued request | the start stops and the record is left unchanged |
-| `<project>/inbox/queued-request-starts/<snapshot>.json` | `ai::rebuild::queued_request` (under the permanent `inbox/queued-request.lock`) | 1 (`version` and `snapshot`; SHA-256 of the canonical JSON of the normalized version-4 queued request) | absent means the saved snapshot has not been claimed by this protocol | unsupported, malformed, linked, non-regular and oversized receipts are preserved and the start or replacement is refused |
-| `<project>/inbox/notes/<id>*.json` | `ai::rebuild::notes` | 1 (`version`; original `left` request, exact attached `questions` and `delivered` feed flag; the filename records pending, prepared, submitting, accepted or hook-read ownership) | unversioned notes keep their original payload; missing questions and delivery metadata default to empty and false | recovery stops without changing the files; hooks leave them unclaimed |
+| `<project>/inbox/queued-request.json` | `ai::rebuild::queued_request` (`QueuedRequest`; written before a run joins the queue) | 5 (`version`, required; `message` and original request time `asked`, optional `shown`, `shown_pictures` and `carried_notes` defaulting to empty lists; optional `feed_display` distinguishes new feed material from instructions already displayed; required nonempty `request_parts` preserves each request or note's time, words, settings display, pictures and feed display; schema derived from the record type) | version 1 has no carried-note identities, so separately waiting notes are preserved; versions 1 and 2 have no request time and migrate with the Unix epoch; versions 1–3 display the original `shown` request; versions 1–4 migrate as one intact legacy part; an absent file means no queued request | the start stops and the record is left unchanged |
+| `<project>/inbox/queued-request-starts/<snapshot>.json` | `ai::rebuild::queued_request` (under the permanent `inbox/queued-request.lock`) | 1 (`version` and `snapshot`; SHA-256 of canonical queued-request JSON; a single unchanged legacy part retains the normalized version-4 fingerprint, while new version-5 combinations include their dated parts) | absent means the saved snapshot has not been claimed by this protocol | unsupported, malformed, linked, non-regular and oversized receipts are preserved and the start or replacement is refused |
+| `<project>/inbox/notes/<id>*.json` | `ai::rebuild::notes` | 1 (`version`; original `left` request, exact attached `questions` and `delivered` feed flag; optional `returned` carries the original note identity after a confirmed lost or empty turn; the filename records pending, prepared, submitting, accepted or hook-read ownership) | unversioned notes keep their original payload; missing questions and delivery metadata default to empty and false; absent `returned` does not establish a confirmed return | recovery stops without changing the files; hooks leave them unclaimed |
+| `<project>/inbox/notes/accepted/<identity>.json` | `ai::rebuild::notes` | 1 (`version` and `identity`; SHA-256 of canonical JSON for the complete carried note: numeric id, original text, shown text, pictures and optional original time) | absent means no acceptance evidence at this identity; an existing submitting record still prevents automatic replay; full-payload `<id>.accepted.json` records remain readable | an unsupported, malformed, linked, non-regular or oversized referenced receipt is preserved and recovery or submission is refused |
 | `config.toml` (`settings::config_dir()`) | `engine::settings` (`Settings`) | `SETTINGS_VERSION` = 2 (`version`; missing = 0; 2 moved `[engines.ghidra] enabled` to `deep_mode`) | brought forward | loaded, never saved over |
 | `<name>.cany/project.toml` | `engine::project` (`ProjectMeta`) | `FORMAT_VERSION` = 1 (`format_version`, required) | brought forward | refused, with "update Craft Anything" |
 | `<project>/transcript.json` | `ai::context` (the API builder's conversation) | `TRANSCRIPT_VERSION` = 2 (`{version, deep, history}`; a version-1 transcript counts as Deep) | read as before; one without `deep` is resumed only in Deep | skipped when resuming (see [Newer files](#newer-files)) |
@@ -49,15 +50,27 @@ A confirmed starter error removes its receipt so the backup can be retried. If t
 cannot be saved, the error explains that the marker remains and automatic replay is blocked.
 Receipt and backup changes hold the captured project's lifecycle reservation and a separate
 stable queue lock, which serializes cooperating windows; neither lock file is removed or replaced.
-The version-1 receipt fingerprint uses the normalized version-4 record, including its original
-request time. Future queued-request migrations must preserve or migrate that fingerprint mapping,
-so an old residual backup cannot acquire a new identity and replay. This protocol prevents local
+The version-1 receipt fingerprint keeps the normalized version-4 record for a single unchanged
+legacy part, including its original request time. It omits `request_parts` and fixes `version`
+to 4 for that projection, including after the same request is saved in version 5. New version-5
+requests and combinations use their complete normalized version-5 record, so distinct original
+part times and display decisions remain part of their identity. Future queued-request migrations
+must preserve or migrate those fingerprint mappings, so an old residual backup cannot acquire
+a new identity and replay. This protocol prevents local
 restarts of a saved snapshot; it does not establish provider delivery or exactly-once execution
 across a process crash after claiming the snapshot.
 Version 4 keeps an optional `feed_display` object with `shown` and `pictures`. An absent object
 uses the original display; an object whose `shown` is null adds no new feed row. Retained notes
 that were already displayed still reach the builder and project-settings logic, while a new
 explicit request keeps its own row even if its words match a prior note.
+Version 5 retains a nonempty `request_parts` list. Each part has `kind` (`request`, `note` or
+`legacy`), its original `asked`, optional `message` and `shown`, `shown_pictures` (default empty)
+and `feed_display` (default null). Parts render in their saved order. Continue inserts new notes
+using their original times while retaining the precedence of an earlier explicit request;
+a new explicit request follows all notes it adopts. The aggregate message, settings and feed
+metadata must agree with the parts, or loading stops without changing the file. Versions 1–4
+preserve their whole aggregate as one legacy part: already lost boundaries and timestamps are
+not inferred from the text. The 16 MiB limit covers the complete record, including its parts.
 
 ## Stand-in cached responses
 
@@ -260,6 +273,23 @@ Legacy manifests keep `generation = None` on ordinary saves. Their held director
 and original creation time remain bound; a new creation always has a new generation.
 Read/display paths validate the same identity before and after reading and create no
 reservation metadata, including in a legacy folder that can only be read.
+Live conversation delivery projection uses the captured workspace and canonical inbox,
+even when its display alias disappears or changes target. It projects onto a temporary
+copy and replaces the displayed items only after the original identity still checks out;
+a replacement discovered during the read leaves the prior live snapshot intact. Taking a
+builder self-check briefly reserves that same original project for its `.taken` marker,
+then releases the reservation before running the potentially long check.
+Within a run set, a new generation at the same canonical path has its own queue entry.
+An obsolete running owner is asked to stop and retained while it drains; its completion
+events, preview and unsent notes remain attached to that original identity. It continues
+to count toward the parallel limit until it finishes. An obsolete queued owner reports
+a failure under its captured identity without changing the replacement's records or
+consuming the original saved request. Reads for a captured owner can still find its
+retained run after the main path entry belongs to the replacement.
+Live events also retain their run's start identity. A delayed completion from an earlier
+run of the same project cannot stop a newer run's clock or collect its draft and notes.
+Delayed usage still contributes to the window's session total. Queue failures retain the
+displayed run context present when they occurred and are not treated as worker completions.
 
 This coordinates processes implementing this protocol on filesystems that support these OS
 locks. A process without access to the shared reservation fails rather than choosing another
@@ -278,6 +308,11 @@ prompt. Opening a replacement does not relabel an older saved draft with the new
 Drafts from older preferences, and legacy projects without a generation, keep their saved
 text but are not restored automatically across a restart because their identity cannot be
 proved. Same-session legacy drafts continue to use their retained live identity.
+An optional `retained_project_drafts` array preserves additional drafts when different owners
+share the same saved path. Each record keeps the path, text and optional durable identity;
+the existing maps remain readable. Saving a replacement's text cannot displace the prior
+generation's draft from the serialized preferences. Live owner handles and attached pictures
+remain session-only and are not serialized into those retained records.
 
 ### Pending notes during a run
 
@@ -292,9 +327,20 @@ neither duplicate words nor another feed row. A preflight failure or refused fir
 returns that batch before completion is published; an earlier extraction turn cannot consume
 the builder's batch. If a hook already claimed a carried note, startup preserves its receipt and
 refuses the stale combined request instead of recreating the note as a missing payload.
+When a lost session requires a fresh conversation, the initial carried notes already present
+in its message are not appended again. Later notes are appended normally; the complete batch
+still participates in acceptance and recovery. A failed batch submission attempts every
+prepared-note rollback and reports all restoration failures together with the original error.
 The local prompt moves `<id>.json` to `<id>.prompt.json`, then to `<id>.sending.json` before
-calling the adapter. A confirmed local refusal restores the prepared record. Acceptance moves
-the submitting record to `<id>.accepted.json` before cleanup. If its receipt cannot be written,
+calling the adapter. A confirmed local refusal restores the prepared record. Acceptance first
+saves a version-1 receipt under `accepted/`, then moves the submitting record to
+`<id>.accepted.json` before payload cleanup. The retained receipt identifies the complete
+request, so reusing a numeric id for different words does not claim that new note was accepted.
+Legacy carried notes without a time retain evidence for their original identity as well as
+their runtime identity. Future migrations must preserve that canonical fingerprint mapping.
+The receipt is capped at 4 KiB. Ordinary note cleanup retains these receipts. A later saved
+request carrying an accepted identity is kept intact and refused, rather than extracting or
+repeating words from its combined message. If an acceptance receipt cannot be written,
 the submitting record remains, and recovery stops for reconciliation rather than replaying a
 possibly accepted prompt. Every submission, including one without notes, holds the original
 project's reservation through local acceptance and releases it before polling the turn.
@@ -304,12 +350,20 @@ The final no-prompt check still acknowledges claimed notes, including request se
 Just-ask answers, before removing their markers. Busy acknowledgements remain separate from
 unsent requests and can retry without repeating the prompt. A paused run keeps those receipts
 and their exact answer identities; a later run finishes them before applying a newer request.
+Before removing a completed hook acknowledgement, the original `left` identity is recorded
+under `accepted/`; a missing original time stays missing. A legacy read marker without a
+recoverable `left` identity stays in place instead of fabricating one from runtime data.
 An explicitly lost or confirmed empty conversation saves returned notes as prepared records
-with `delivered: true`, so they survive restart without a second feed row. They remain prepared,
-outside the hook's pending-file scan. A failed withdrawal retains the in-memory note and reports
+with `delivered: true` and their original `returned` identity before retiring the corresponding
+acceptance receipts, so they survive restart without a second feed row. Recovery can finish
+that retirement if it was interrupted. The display flag alone never establishes that an
+accepted note was returned. They remain prepared, outside the hook's pending-file scan.
+A failed withdrawal retains the in-memory note and reports
 the storage error. If the original project or its read markers cannot be verified at finished-run
 handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
 failure is reported. Unsaved memory-only notes do not survive process exit.
+After a failed return save, ordinary restaging cannot retire an existing acceptance receipt;
+the request stays retained and the unresolved delivery error remains visible.
 
 ## Newer files
 

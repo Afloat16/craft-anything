@@ -142,6 +142,8 @@ pub struct RunOptions {
     /// Waiting notes already included in `message`, with their saved identities. Other waiting
     /// notes must still be delivered, including after a queued request is restored.
     pub carried_notes: Vec<notes::Carried>,
+    /// Original dated pieces retained across queued-request merges; rendering them must not replace their times.
+    pub request_parts: Vec<queued_request::RequestPart>,
     /// Pick up a build whose last run stopped part-way (paused, the app closed, the computer
     /// stopped): Study isn't repeated when it was done, and an agent with a saved session is
     /// told to carry on rather than given the brief again. A run with no message on a project
@@ -176,6 +178,7 @@ impl Default for RunOptions {
             shown_pictures: Vec::new(),
             feed_display: None,
             carried_notes: Vec::new(),
+            request_parts: Vec::new(),
             continuing: false,
             max_rounds: 6,
             good_enough: 90.0,
@@ -458,7 +461,6 @@ impl RebuildRun {
         // acknowledgement work instead of delivering the same request again.
         let carried = if opts.message.as_ref().is_some_and(|message| !message.trim().is_empty()) { opts.carried_notes.as_slice() } else { &[] };
         let (left, pending_read) = inbox.with_reservation(|dir| notes::recover(&notes::notes_dir(dir), carried))?;
-        let carried_ids: Vec<_> = carried.iter().map(|note| note.id).collect();
         if let Some(last) = pending_read.iter().map(|note| note.id).chain(left.iter().map(|note| note.id)).max() {
             let next = last.checked_add(1).ok_or_else(|| ToolError::new(ErrorCode::OverLimit, "The saved note identity is too large."))?;
             NEXT_NOTE_ID.fetch_max(next, Ordering::Relaxed);
@@ -493,6 +495,7 @@ impl RebuildRun {
             accepted_in_turn: false,
             sending_notes: None,
             carried_notes: None,
+            carried_in_prompt: Vec::new(),
             pending_read,
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
@@ -502,7 +505,7 @@ impl RebuildRun {
         let run =
             RebuildRun { rx, stop, inbox, running: running.clone(), preview, notes, returned_notes, clean_room, feed, root, started: Instant::now(), activity };
         run.restore_waiting(left)?;
-        ctx.hold_carried_notes(&carried_ids);
+        ctx.hold_carried_notes(carried);
         let r2 = running.clone();
         let key_store = hub.keys.clone();
         std::thread::Builder::new()
@@ -598,7 +601,7 @@ impl RebuildRun {
         let saved = self.inbox.with_reservation(|inbox| {
             let dir = notes::notes_dir(inbox);
             if delivered {
-                notes::return_note(&dir, &note)
+                notes::restage_note(&dir, &note)
             } else {
                 notes::hand_over_note(&dir, &note, &file_text, false)?;
                 notes::retire_prepared(&dir, note.id)
@@ -832,6 +835,9 @@ struct Worker {
     /// Already present in the initial prompt: keep their acceptance state, without adding
     /// their words or feed rows a second time. Dropping before acceptance restores waiting.
     carried_notes: Option<PendingNotes>,
+    /// Original identities already rendered in the initial/fresh prompt, retained after
+    /// acceptance so a missing session does not append their words again.
+    carried_in_prompt: Vec<notes::Carried>,
     /// The hook already delivered these; bookkeeping can wait, but they are never unsent.
     pending_read: Vec<Note>,
     /// The backends' stored keys, for an agent CLI that asks the host to authenticate (Devin).
@@ -1010,11 +1016,11 @@ fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {
 }
 
 impl Worker {
-    fn hold_carried_notes(&mut self, ids: &[u64]) {
+    fn hold_carried_notes(&mut self, identities: &[notes::Carried]) {
         let mut waiting = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         let mut carried = Vec::new();
         waiting.retain(|note| {
-            if ids.contains(&note.id) {
+            if identities.iter().any(|identity| identity.matches_note(note)) {
                 carried.push(note.clone());
                 false
             } else {
@@ -1022,6 +1028,7 @@ impl Worker {
             }
         });
         if !carried.is_empty() {
+            self.carried_in_prompt = identities.to_vec();
             self.carried_notes = Some(PendingNotes { notes: Arc::new(Mutex::new(carried)), waiting: self.notes.clone() });
         }
     }
@@ -1150,7 +1157,7 @@ impl Worker {
             let mut read = Vec::new();
             for note in notes.iter() {
                 if returned.contains(&note.id) {
-                    notes::return_note(&dir, note)?;
+                    notes::restage_note(&dir, note)?;
                 }
                 if !notes::take_for_prompt(&dir, note.id)? {
                     read.push(note.clone());
@@ -1910,7 +1917,9 @@ impl Worker {
                         "The builder's earlier conversation isn't on this computer, or has grown too long to continue. Starting a new one from what the project already has…",
                     )
                     .map_err(|e| self.give_back_taken(ws, e))?;
-                    prompt = f + &taken_prompt(&self.taken_in_turn);
+                    let additional: Vec<_> =
+                        self.taken_in_turn.iter().filter(|note| !self.carried_in_prompt.iter().any(|carried| carried.matches_note(note))).cloned().collect();
+                    prompt = f + &taken_prompt(&additional);
                     retry = false;
                     restarting_lost = true;
                 }
@@ -2002,25 +2011,21 @@ impl Worker {
                 let batches: Vec<_> = batches.iter().map(|pending| pending.lock().unwrap_or_else(PoisonError::into_inner)).collect();
                 let mut begun = Vec::new();
                 for note in batches.iter().flat_map(|notes| notes.iter()) {
-                    if let Err(error) = notes::begin_prompt(&dir, note) {
-                        for id in begun {
-                            notes::refuse_prompt(&dir, id)?;
-                        }
-                        return Err(error);
+                    let origin = self.carried_in_prompt.iter().find(|carried| carried.matches_note(note));
+                    if let Err(error) = notes::begin_prompt(&dir, note, origin) {
+                        return Err(refuse_prompts(&dir, &begun, error));
                     }
                     begun.push(note.id);
                 }
                 let submitted = if retry { agent.try_retry(text) } else { agent.try_send(text) };
                 if let Err(error) = submitted {
-                    for id in begun {
-                        notes::refuse_prompt(&dir, id)?;
-                    }
-                    return Err(error);
+                    return Err(refuse_prompts(&dir, &begun, error));
                 }
                 accepted = true;
                 let mut failed = None;
                 for note in batches.iter().flat_map(|notes| notes.iter()) {
-                    if let Err(error) = notes::accept_prompt(&dir, note.id) {
+                    let origin = self.carried_in_prompt.iter().find(|carried| carried.matches_note(note));
+                    if let Err(error) = notes::accept_prompt(&dir, note, origin) {
                         failed.get_or_insert(error);
                     }
                 }
@@ -2170,7 +2175,8 @@ impl Worker {
         if !taken.is_empty()
             && let Err(error) = self.inbox.with_reservation(|inbox| {
                 for note in &taken {
-                    notes::return_note(&notes::notes_dir(inbox), note)?;
+                    let origin = self.carried_in_prompt.iter().find(|carried| carried.matches_note(note));
+                    notes::return_note(&notes::notes_dir(inbox), note, origin)?;
                 }
                 Ok(())
             })
@@ -2275,6 +2281,27 @@ fn taken_prompt(taken: &[Note]) -> String {
     }
     let questions: Vec<AskedQuestion> = taken.iter().flat_map(|n| n.questions.iter().cloned()).collect();
     format!("\n\n{}{}", just_asked(&questions), added_prompt(&texts))
+}
+
+/// A confirmed local refusal applies to every prepared note. Keep the original error while
+/// reporting each record that still needs reconciliation, rather than abandoning later notes.
+fn refuse_prompts(dir: &Path, ids: &[u64], mut error: ToolError) -> ToolError {
+    let mut failed = Vec::new();
+    for &id in ids {
+        if let Err(restoring) = notes::refuse_prompt(dir, id) {
+            failed.push(format!("Note {id}: {}", restoring.message));
+        }
+    }
+    if !failed.is_empty() {
+        error.message.push_str(&format!(" Some refused notes could not be restored: {}", failed.join("; ")));
+        let previous = error.remediation.take().unwrap_or_default();
+        error.remediation = Some(
+            format!("{previous} Keep the saved notes and resolve the reported storage problems before retrying; the other refused notes were restored.")
+                .trim()
+                .to_string(),
+        );
+    }
+    error
 }
 
 /// Notes an earlier run left are a request the person made, as a message is: they start the counts

@@ -1266,7 +1266,7 @@ fn an_extractor_turn_does_not_accept_the_carried_builder_request() {
     let (waiting, _) = notes::recover(&notes::notes_dir(&ws.inbox_dir()), std::slice::from_ref(&carried)).unwrap();
     run.restore_waiting(waiting).unwrap();
     let mut worker = notes_worker(&ws, &run);
-    worker.hold_carried_notes(&[id]);
+    worker.hold_carried_notes(std::slice::from_ref(&carried));
     let (mut agent, requests, output) = mailbox_conversation();
     let done = || AgentEvent::TurnDone {
         backend: "fixture".into(),
@@ -1715,4 +1715,222 @@ fn an_unsaved_returned_note_keeps_its_feed_identity_in_the_retained_run() {
         "a retained returned note keeps its display identity even after a failed durable return"
     );
     set.stop_all();
+}
+
+#[test]
+fn a_fresh_session_sends_each_carried_identity_once_and_keeps_new_hook_notes() {
+    struct LostThenFresh {
+        dir: PathBuf,
+        sent: Vec<String>,
+        refuse_fresh: bool,
+        lost: bool,
+    }
+    impl Conversation for LostThenFresh {
+        fn send(&mut self, text: &str) {
+            let _ = self.try_send(text);
+        }
+        fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
+            self.sent.push(text.into());
+            self.lost = false;
+            if self.refuse_fresh && self.sent.len() == 2 {
+                return Err(ToolError::invalid("The fresh submission was refused."));
+            }
+            Ok(())
+        }
+        fn session_lost(&self) -> bool {
+            self.lost
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            self.lost = self.sent.len() == 1;
+            let event = if self.lost {
+                assert_eq!(notes::claim(&self.dir).len(), 1, "only the later hook note is still unclaimed");
+                AgentEvent::Error { message: "The saved session is gone.".into(), remediation: None, log: None }
+            } else {
+                AgentEvent::TextDelta { text: "The fresh session received both instructions.".into() }
+            };
+            vec![
+                event,
+                AgentEvent::TurnDone {
+                    backend: "fixture".into(),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    tokens_unknown: false,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                },
+            ]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    for same_words in [false, true] {
+        for refused in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(temp.path(), "Fresh carried request", "Build it", TargetRef::None).unwrap();
+            let run = bare_run(&ws);
+            let carried_text = "Keep the carried instructions exactly once";
+            let hook_text = if same_words { carried_text } else { "Keep the newly read hook instructions too" };
+            let carried_id = run.add_note(carried_text.into(), "Carried request".into(), Vec::new());
+            let carried = notes::Carried::from(&run.waiting()[0]);
+            let dir = notes::notes_dir(&ws.inbox_dir());
+            notes::recover(&dir, std::slice::from_ref(&carried)).unwrap();
+            let mut worker = notes_worker(&ws, &run);
+            worker.hold_carried_notes(std::slice::from_ref(&carried));
+            let hook_id = run.add_note(hook_text.into(), "New hook request".into(), Vec::new());
+            let hook = notes::Carried::from(&run.waiting()[0]);
+            let fresh = format!("Fresh project context\n\n{carried_text}");
+            let mut agent = LostThenFresh { dir: dir.clone(), sent: Vec::new(), refuse_fresh: refused, lost: false };
+            let result = worker.turn_with_wait(&mut ws, &mut agent, carried_text, false, Some(fresh), |_, _| panic!("no provider retry is due"));
+            assert_eq!(agent.sent.len(), 2);
+            assert_eq!(agent.sent[1].matches(carried_text).count(), if same_words { 2 } else { 1 }, "the carried note is already in fresh context");
+            if !same_words {
+                assert_eq!(agent.sent[1].matches(hook_text).count(), 1, "a distinct later hook note still joins the fresh prompt");
+            }
+            if refused {
+                assert_eq!(result.unwrap_err().message, "The fresh submission was refused.");
+                assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [carried_id, hook_id]);
+                drop(worker);
+                drop(run);
+                let fresh_ws = Workspace::open(&ws.root).unwrap();
+                let (waiting, reads) = notes::recover(&notes::notes_dir(&fresh_ws.inbox_dir()), &[]).unwrap();
+                assert!(reads.is_empty());
+                assert_eq!(waiting.iter().map(|note| notes::Carried { id: note.id, note: note.note.clone() }).collect::<Vec<_>>(), [carried, hook]);
+            } else {
+                assert_eq!(result.unwrap(), "The fresh session received both instructions.");
+                assert_eq!(
+                    worker.taken_in_turn.iter().map(|note| note.id).collect::<Vec<_>>(),
+                    [carried_id, hook_id],
+                    "recovery still owns the complete delivery batch"
+                );
+                assert!(run.waiting().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_batch_refusal_restores_later_notes_and_reports_each_failed_rollback() {
+    struct Refused {
+        dir: PathBuf,
+        blocked: Vec<u64>,
+        sends: usize,
+    }
+    impl Conversation for Refused {
+        fn send(&mut self, text: &str) {
+            let _ = self.try_send(text);
+        }
+        fn try_send(&mut self, _: &str) -> Result<(), ToolError> {
+            self.sends += 1;
+            for id in &self.blocked {
+                std::fs::create_dir(self.dir.join(format!("{id}.prompt.json"))).unwrap();
+            }
+            Err(ToolError::invalid("The adapter refused this batch.").with_remediation("Fix the adapter settings."))
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            panic!("a refused turn is never polled")
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(temp.path(), "Refused batch", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let ids: Vec<_> = ["First", "Second", "Third"].into_iter().map(|text| run.add_note(text.into(), text.into(), Vec::new())).collect();
+    let identities: Vec<_> = run.waiting().iter().map(notes::Carried::from).collect();
+    let mut worker = notes_worker(&ws, &run);
+    let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    let mut agent = Refused { dir: dir.clone(), blocked: ids[..2].to_vec(), sends: 0 };
+    let error = worker.converse_turn(&mut ws, &mut agent, &added.prompt, false, false).unwrap_err();
+    assert_eq!(agent.sends, 1);
+    assert_eq!(error.code, ErrorCode::BadInput);
+    assert!(error.message.starts_with("The adapter refused this batch."), "the submission error remains primary");
+    assert!(error.remediation.as_deref().unwrap().contains("Fix the adapter settings."));
+    for id in &ids[..2] {
+        assert!(error.message.contains(&format!("Note {id}:")), "each failed rollback is reported");
+        assert!(dir.join(format!("{id}.sending.json")).is_file());
+    }
+    assert!(!dir.join(format!("{}.sending.json", ids[2])).exists(), "an earlier restore failure cannot skip the third note");
+    assert!(dir.join(format!("{}.prompt.json", ids[2])).is_file());
+    drop(added);
+    assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), ids);
+    for id in &ids[..2] {
+        std::fs::remove_dir(dir.join(format!("{id}.prompt.json"))).unwrap();
+    }
+    let retried = refuse_prompts(&dir, &ids[..2], ToolError::invalid("Confirmed refusal cleanup"));
+    assert_eq!(retried.message, "Confirmed refusal cleanup");
+    drop(worker);
+    drop(run);
+    let fresh_ws = Workspace::open(&ws.root).unwrap();
+    let (waiting, read) = notes::recover(&notes::notes_dir(&fresh_ws.inbox_dir()), &[]).unwrap();
+    assert!(read.is_empty());
+    assert_eq!(waiting.iter().map(|note| notes::Carried { id: note.id, note: note.note.clone() }).collect::<Vec<_>>(), identities);
+}
+
+#[test]
+fn a_second_saved_request_cannot_replay_a_workers_accepted_carried_note() {
+    use crate::agent::tests::mailbox_conversation;
+
+    for missing_time in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(temp.path(), "Saved carried request", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("The instructions carried by both snapshots".into(), "Shared instructions".into(), Vec::new());
+        let mut carried = notes::Carried::from(&run.waiting()[0]);
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        if missing_time {
+            carried.note.added = None;
+            notes::hand_over(&dir, id, &carried.note.text, Some(&carried.note)).unwrap();
+        }
+        let (waiting, _) = notes::recover(&dir, std::slice::from_ref(&carried)).unwrap();
+        run.notes.lock().unwrap().clear();
+        run.restore_waiting(waiting).unwrap();
+        let mut worker = notes_worker(&ws, &run);
+        worker.hold_carried_notes(std::slice::from_ref(&carried));
+        let later = RunOptions {
+            message: Some(format!("{}\n\nKeep this later request intact", carried.note.text)),
+            shown: Some("Shared instructions and a later request".into()),
+            carried_notes: vec![carried.clone()],
+            ..RunOptions::default()
+        };
+        queued_request::save(&ws, &later).unwrap();
+        let backup = ws.root.join("inbox/queued-request.json");
+        let saved = std::fs::read(&backup).unwrap();
+        let (mut agent, requests, output) = mailbox_conversation();
+        output
+            .send(AgentEvent::TurnDone {
+                backend: "fixture".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            })
+            .unwrap();
+        worker.converse_turn(&mut ws, &mut agent, &carried.note.text, false, false).unwrap();
+        assert_eq!(requests.try_recv().unwrap().as_deref(), Some(carried.note.text.as_str()));
+        assert!(run.waiting().is_empty());
+        drop(worker);
+        drop(run);
+        let fresh_ws = Workspace::open(&ws.root).unwrap();
+        let mut restored = RunOptions::default();
+        assert!(queued_request::restore(&fresh_ws, &mut restored).unwrap().is_some());
+        assert_eq!(restored.message, later.message);
+        assert_eq!(restored.carried_notes, later.carried_notes);
+        let error = notes::recover(&notes::notes_dir(&fresh_ws.inbox_dir()), &restored.carried_notes)
+            .err()
+            .expect("acceptance survives deleting the temporary note record");
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert!(error.message.contains("already accepted"));
+        assert_eq!(std::fs::read(&backup).unwrap(), saved, "rejecting a stale carried note keeps all newer request text available");
+        assert!(!dir.join(format!("{id}.prompt.json")).exists());
+        assert!(!dir.join(format!("{id}.json")).exists());
+    }
 }

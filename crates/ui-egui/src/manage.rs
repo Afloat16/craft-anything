@@ -36,14 +36,14 @@ impl CraftApp {
                 .with_consent(Consent::Granted)
                 .with_cancel(j.cancel.clone())
                 .with_progress(&progress)
-                .with_expected_project(project);
+                .with_expected_project(project.clone());
             let result = engine.call("project_delete", params.clone(), opts).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
-            Ok(Done::Acted { tool: "project_delete", params, result })
+            Ok(Done::ProjectDeleted { project, result })
         });
     }
 
     /// A rename, duplicate or delete finished.
-    pub(crate) fn managed(&mut self, tool: &str, result: Result<Value, ToolError>) {
+    pub(crate) fn managed(&mut self, tool: &str, result: Result<Value, ToolError>, deleted: Option<&ProjectIdentity>) {
         let v = match result {
             Ok(v) => v,
             Err(e) => return self.toast(e.for_people(), true),
@@ -60,15 +60,26 @@ impl CraftApp {
                 self.toast(trf("Made a copy: {name}", &[("name", name)]), false);
             }
             _ => {
-                if self.workspace.as_ref().is_some_and(|w| Some(&w.root) == root.as_ref()) {
-                    self.workspace = None;
-                    self.state.feed.clear();
-                    self.state.screen = Screen::Home;
-                }
-                if let Some(r) = &root {
-                    self.usage.remove(r);
-                    self.state.unsent.remove(r);
-                    self.restored_project_drafts.remove(r);
+                if let Some(project) = deleted {
+                    if self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|owner| owner == project)) {
+                        self.workspace = None;
+                        self.state.project_input.clear();
+                        self.state.project_attachments.clear();
+                        self.state.feed.clear();
+                        self.state.screen = Screen::Home;
+                    }
+                    let roots: Vec<_> = self.project_draft_roots.values().filter(|(owner, _)| owner == project).map(|(_, root)| root.clone()).collect();
+                    self.project_draft_roots.retain(|_, (owner, _)| owner != project);
+                    for root in roots {
+                        if !self.project_draft_roots.values().any(|(_, kept)| kept == &root) {
+                            self.state.unsent.remove(&root);
+                        }
+                    }
+                    self.restored_project_drafts.retain(|draft| !draft.belongs_to(project));
+                    self.usage.remove(&crate::ProjectKey::from(project));
+                    self.last_run.remove(&crate::ProjectKey::from(project));
+                    self.pending_attach_checks.retain(|_, (owner, _)| owner != project);
+                    self.send_after_checks.retain(|_, owner| owner != project);
                 }
                 let kept = v.get("your_files_kept").and_then(Value::as_bool).unwrap_or(false);
                 self.toast(tr(if kept { "Deleted. Your own files are still in the folder." } else { "Deleted." }), false);
@@ -131,8 +142,8 @@ fn ask_delete(app: &mut CraftApp, ws: &Workspace) {
     }
 }
 
-fn project_busy(app: &CraftApp, project: &ProjectIdentity) -> bool {
-    app.runs.get(project.root()).is_some_and(|run| run.is_running() && run.project_identity().is_ok_and(|running| running == project))
+pub(crate) fn project_busy(app: &CraftApp, project: &ProjectIdentity) -> bool {
+    app.runs.get_for_project(project).is_some_and(craft_anything_ai::rebuild::RebuildRun::is_running)
         || app.runs.queued_workspace(project.root()).is_some_and(|queued| queued.identity().is_ok_and(|waiting| waiting == project))
 }
 
@@ -206,14 +217,13 @@ mod tests {
     use craft_anything_engine::evidence::ErrorCode;
     use craft_anything_engine::workspace::{MANIFEST, TargetRef};
 
-    fn finish_delete(app: &mut CraftApp, job: u64) -> Result<Value, ToolError> {
+    fn finish_delete(app: &mut CraftApp, job: u64) -> (ProjectIdentity, Result<Value, ToolError>) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             for done in app.jobs.poll() {
                 if done.job == job {
-                    let Done::Acted { tool, result, .. } = done.result.unwrap() else { panic!("the deletion worker completed its registered tool") };
-                    assert_eq!(tool, "project_delete");
-                    return result;
+                    let Done::ProjectDeleted { project, result } = done.result.unwrap() else { panic!("the deletion worker retained its original owner") };
+                    return (project, result);
                 }
                 app.handle_done(done);
             }
@@ -251,7 +261,8 @@ mod tests {
             app.delete_project(&root, &project);
         }
         drop(held);
-        let result = finish_delete(&mut app, job);
+        let (owner, result) = finish_delete(&mut app, job);
+        assert_eq!(owner, project);
         assert_eq!(std::fs::read(&output).unwrap(), b"replacement output", "the old dialog cannot delete the current project");
         assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), manifest);
         assert_eq!(result.unwrap_err().code, ErrorCode::FileChanged);
@@ -292,13 +303,57 @@ mod tests {
             };
             let job = app.jobs.next_id();
             app.delete_project(&root, &project);
-            let result = finish_delete(&mut app, job).unwrap();
+            let (owner, result) = finish_delete(&mut app, job);
+            let result = result.unwrap();
             assert_eq!(result["deleted"], json!(root));
             assert!(!original.root.join(MANIFEST).exists());
             assert!(!original.app_dir().exists());
             assert_eq!(std::fs::read(personal).unwrap(), b"personal notes");
-            app.managed("project_delete", Ok(result));
+            app.managed("project_delete", Ok(result), Some(&owner));
             assert!(app.workspace.is_none(), "the deleted page closes for either spelling of the original path");
+        }
+    }
+
+    #[test]
+    fn deletion_completion_closes_only_the_captured_project() {
+        for replacement in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let original = Workspace::create(directory.path(), "Original", "Selected project", TargetRef::None).unwrap();
+            let bridge = directory.path().join("bridge");
+            std::fs::create_dir(&bridge).unwrap();
+            let alias = Workspace::open(&bridge.join("..").join(original.root.file_name().unwrap())).unwrap();
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.set_workspace(original.clone());
+            app.state.screen = Screen::Project;
+            app.state.project_input = "Original draft".into();
+            let job = app.jobs.next_id();
+            app.delete_project(&original.root, original.identity().unwrap());
+            let (owner, result) = finish_delete(&mut app, job);
+            assert!(result.is_ok(), "the original project was successfully deleted before this UI result is delivered");
+            let selected = if replacement { Workspace::create_at(&original.root, "Replacement", "New project", TargetRef::None, None).unwrap() } else { alias };
+            app.set_workspace(selected.clone());
+            app.state.project_input = "The selected project's own draft".into();
+            let picture = directory.path().join("selected.png");
+            app.state.project_attachments = vec![picture.clone()];
+            app.state.feed = vec![crate::state::FeedItem::User(crate::state::UserItem::Text("Selected history".into()))];
+            let selected_key = crate::ProjectKey::from(selected.identity().unwrap());
+            app.usage.insert(selected_key.clone(), crate::usage::ProjectClock::default());
+            app.handle_done(crate::jobs::Finished { job, result: Ok(Done::ProjectDeleted { project: owner, result }) });
+            if replacement {
+                assert_eq!(app.workspace.as_ref().unwrap().identity().unwrap(), selected.identity().unwrap(), "a late deletion cannot close the replacement");
+                assert_eq!(app.state.screen, Screen::Project);
+                assert_eq!(app.state.project_input, "The selected project's own draft");
+                assert_eq!(app.state.project_attachments, [picture]);
+                assert!(app.state.feed.iter().any(|item| matches!(item, crate::state::FeedItem::User(user) if user.text() == "Selected history")));
+                assert!(app.usage.contains_key(&selected_key), "only the deleted owner's clock is cleared");
+                let prefs = app.prefs();
+                assert_eq!(prefs.unsent.get(&selected.root).map(String::as_str), Some("The selected project's own draft"));
+            } else {
+                assert!(app.workspace.is_none(), "the deleted owner closes even when it was reopened through another path spelling");
+                assert_eq!(app.state.screen, Screen::Home);
+                assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty());
+                assert!(!app.usage.contains_key(&selected_key));
+            }
         }
     }
 
