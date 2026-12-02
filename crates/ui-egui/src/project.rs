@@ -4827,7 +4827,11 @@ mod tests {
             ];
             pictures.sort();
             assert_eq!(pictures, [b"first picture".to_vec(), b"second picture".to_vec()]);
-            assert_eq!(std::fs::read_dir(current.root.join("attachments")).unwrap().count(), 2, "the stale picker's picture is never copied into the replacement");
+            assert_eq!(
+                std::fs::read_dir(current.root.join("attachments")).unwrap().count(),
+                2,
+                "the stale picker's picture is never copied into the replacement"
+            );
             assert!(app.pending_attach_checks.is_empty(), "all three completions release only their own counters");
             assert!(app.restored_project_drafts.iter().any(|draft| draft.belongs_to(old.identity().unwrap()) && draft.text == "Old draft"));
             app.runs.stop_all();

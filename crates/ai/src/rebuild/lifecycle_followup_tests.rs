@@ -1883,9 +1883,16 @@ fn a_returned_legacy_identity_survives_recovery_and_runtime_carried_snapshots() 
         if carried_snapshot {
             worker.hold_carried_notes(&carried);
             let (mut agent, requests, output) = crate::agent::tests::mailbox_conversation();
-            output.send(AgentEvent::TurnDone {
-                backend: "fixture".into(), input_tokens: 1, output_tokens: 1, tokens_unknown: false, cost_usd: None, cost_is_estimate: false,
-            }).unwrap();
+            output
+                .send(AgentEvent::TurnDone {
+                    backend: "fixture".into(),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    tokens_unknown: false,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                })
+                .unwrap();
             worker.converse_turn(&mut ws, &mut agent, &note.text, false, false).unwrap();
             assert_eq!(requests.try_recv().unwrap().as_deref(), Some(note.text.as_str()));
         } else {
@@ -1933,13 +1940,20 @@ fn an_empty_fresh_turn_retries_its_actual_prompt_without_reopening_the_lost_sess
                 events.push(AgentEvent::TextDelta { text: "The retry received the complete fresh prompt.".into() });
             }
             events.push(AgentEvent::TurnDone {
-                backend: "fixture".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false,
+                backend: "fixture".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
             });
             events
         }
         fn answer_consent(&mut self, _: &str, _: bool) {}
         fn stop(&mut self) {}
-        fn is_busy(&self) -> bool { false }
+        fn is_busy(&self) -> bool {
+            false
+        }
     }
     for lose_retry in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -1948,9 +1962,9 @@ fn an_empty_fresh_turn_retries_its_actual_prompt_without_reopening_the_lost_sess
         run.add_note("Keep the hook instructions in every retry".into(), "Hook instructions".into(), Vec::new());
         let mut worker = notes_worker(&ws, &run);
         let mut agent = LostThenEmpty { dir: notes::notes_dir(&ws.inbox_dir()), sent: Vec::new(), lost: false, lose_retry };
-        let result = worker.builder_turn_scanning(
-            &mut ws, &mut agent, "The original follow-up", false, Some("Fresh project context".into()), |_, _| Ok("unchanged app".into()),
-        );
+        let result = worker.builder_turn_scanning(&mut ws, &mut agent, "The original follow-up", false, Some("Fresh project context".into()), |_, _| {
+            Ok("unchanged app".into())
+        });
         assert_eq!(agent.sent.len(), 3, "an empty fresh turn retries once, and a later loss cannot reuse its consumed fresh-start context");
         assert_ne!(agent.sent[0], agent.sent[1]);
         assert_eq!(agent.sent[2], agent.sent[1], "the retry must retain the actual fresh prompt and its hook notes");
