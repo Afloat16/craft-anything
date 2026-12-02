@@ -466,7 +466,7 @@ impl RebuildRun {
         // acknowledgement work instead of delivering the same request again.
         let carried = if opts.message.as_ref().is_some_and(|message| !message.trim().is_empty()) { opts.carried_notes.as_slice() } else { &[] };
         let (left, pending_read) = inbox.with_reservation(|dir| notes::recover(&notes::notes_dir(dir), carried))?;
-        if let Some(last) = pending_read.iter().map(|note| note.id).chain(left.iter().map(|note| note.id)).max() {
+        if let Some(last) = pending_read.iter().map(|note| note.note.id).chain(left.iter().map(|note| note.id)).max() {
             let next = last.checked_add(1).ok_or_else(|| ToolError::new(ErrorCode::OverLimit, "The saved note identity is too large."))?;
             NEXT_NOTE_ID.fetch_max(next, Ordering::Relaxed);
         }
@@ -687,12 +687,12 @@ impl RebuildRun {
         }
         retry_confirmed_returns(&self.inbox, &notes, &self.returned_notes)?;
         let mut returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
-        let read = read_note_ids(&self.inbox, &notes, &returned)?;
+        let read = read_notes(&self.inbox, &notes, &returned)?;
         let notes = std::mem::take(&mut *notes);
         for note in &notes {
             returned.forget(note.id);
         }
-        Ok(notes.into_iter().filter(|note| !read.contains(&note.id)).collect())
+        Ok(notes.into_iter().filter(|note| !read.contains_key(&note.id)).collect())
     }
 
     /// Inspect a finished run's unreceived notes without transferring their ownership.
@@ -704,8 +704,8 @@ impl RebuildRun {
         }
         retry_confirmed_returns(&self.inbox, &notes, &self.returned_notes)?;
         let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
-        let read = read_note_ids(&self.inbox, &notes, &returned)?;
-        Ok(notes.iter().filter(|note| !read.contains(&note.id)).cloned().collect())
+        let read = read_notes(&self.inbox, &notes, &returned)?;
+        Ok(notes.iter().filter(|note| !read.contains_key(&note.id)).cloned().collect())
     }
 
     /// Commit only the inspected notes a following request accepted. Later arrivals stay put.
@@ -860,7 +860,7 @@ struct Worker {
     /// acceptance so a missing session does not append their words again.
     carried_in_prompt: Vec<notes::Carried>,
     /// The hook already delivered these; bookkeeping can wait, but they are never unsent.
-    pending_read: Vec<Note>,
+    pending_read: Vec<notes::ReadNote>,
     /// The backends' stored keys, for an agent CLI that asks the host to authenticate (Devin).
     keys: crate::keys::KeyStore,
     /// The last check round in which everything worked, kept while nothing it looks at changes.
@@ -957,17 +957,20 @@ struct SubmittedTurn {
 
 /// Read markers are evidence of delivery, even while a copy holds the write reservation.
 /// Check the retained identity around this read-only snapshot instead of adopting a fresh
-/// workspace at the path. A known lost conversation is the only reason to ignore its marker.
-fn read_note_ids(inbox: &Inbox, notes: &[Note], returned: &ReturnedNotes) -> Result<HashSet<u64>, ToolError> {
+/// workspace at the path. A lost conversation or a different saved identity cannot acknowledge
+/// this waiting note.
+fn read_notes(inbox: &Inbox, notes: &[Note], returned: &ReturnedNotes) -> Result<HashMap<u64, notes::ReadNote>, ToolError> {
     let owner = inbox.project_identity()?;
     if let Some(owner) = owner {
         owner.check_read(owner.root())?;
     }
     let dir = notes::notes_dir(inbox.dir());
-    let mut read = HashSet::new();
+    let mut read = HashMap::new();
     for note in notes {
-        if !returned.displayed.contains(&note.id) && notes::was_read_checked(&dir, note.id)? {
-            read.insert(note.id);
+        if !returned.displayed.contains(&note.id)
+            && let Some(receipt) = notes::read_note(&dir, note, returned.origin(note))?
+        {
+            read.insert(note.id, receipt);
         }
     }
     if let Some(owner) = owner {
@@ -1247,13 +1250,13 @@ impl Worker {
                 if returned.displayed.contains(&note.id) {
                     notes::restage_note(&dir, note, returned.origin(note))?;
                 }
-                if !notes::take_for_prompt_note(&dir, note, returned.origin(note))? {
-                    read.push(note.clone());
+                if let Some(receipt) = notes::take_for_prompt_note(&dir, note, returned.origin(note))? {
+                    read.push(receipt);
                 }
             }
             Ok(read)
         })?;
-        notes.retain(|note| !read.iter().any(|claimed| claimed.id == note.id));
+        notes.retain(|note| !read.iter().any(|claimed| claimed.note.id == note.id));
         self.remember_read_notes(read);
         if !notes.is_empty() && !self.pending_read.is_empty() {
             // Earlier hook requests must finish their settings update before a newer prompt
@@ -2270,7 +2273,7 @@ impl Worker {
     /// That run is sent their text alone, so the Just-ask answers they carried are untold again.
     fn give_back_taken(&mut self, ws: &Workspace, mut e: ToolError) -> ToolError {
         let taken = std::mem::take(&mut self.taken_in_turn);
-        self.pending_read.retain(|note| !taken.iter().any(|returned| returned.id == note.id));
+        self.pending_read.retain(|note| !taken.iter().any(|returned| returned.id == note.note.id));
         let questions: Vec<AskedQuestion> = taken.iter().flat_map(|n| n.questions.iter().cloned()).collect();
         if !questions.is_empty()
             && let Err(e) = craft_anything_engine::questions::mark_untold(ws, &questions)
@@ -2299,14 +2302,14 @@ impl Worker {
         e
     }
 
-    fn remember_read_notes(&mut self, read: Vec<Note>) {
-        self.reset_progress_after_notes |= read.iter().any(|note| !note.text.trim().is_empty());
+    fn remember_read_notes(&mut self, read: Vec<notes::ReadNote>) {
+        self.reset_progress_after_notes |= read.iter().any(|note| !note.note.text.trim().is_empty());
         // Delivery already happened: keep it in the shared feed even if acknowledgement
         // stays busy until this worker exits. Cleanup must not publish it a second time.
         for note in &read {
-            self.emit(RunEvent::Note { shown: note.shown.clone(), pictures: note.pictures.clone() });
+            self.emit(RunEvent::Note { shown: note.note.shown.clone(), pictures: note.note.pictures.clone() });
         }
-        self.taken_in_turn.extend(read.iter().cloned());
+        self.taken_in_turn.extend(read.iter().map(|note| note.note.clone()));
         self.pending_read.extend(read);
     }
 
@@ -2316,9 +2319,16 @@ impl Worker {
         let read = {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
             let returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
-            let ids = read_note_ids(&self.inbox, &notes, &returned)?;
-            let (read, waiting) = std::mem::take(&mut *notes).into_iter().partition(|note| ids.contains(&note.id));
-            *notes = waiting;
+            let mut receipts = read_notes(&self.inbox, &notes, &returned)?;
+            let mut read = Vec::new();
+            notes.retain(|note| {
+                if let Some(receipt) = receipts.remove(&note.id) {
+                    read.push(receipt);
+                    false
+                } else {
+                    true
+                }
+            });
             read
         };
         // The hook already delivered these notes, even if their language choice cannot be saved.
@@ -2329,7 +2339,7 @@ impl Worker {
     fn acknowledge_read_notes(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
         let dir = notes::notes_dir(&ws.inbox_dir());
         if let Some((kind, _)) = &self.self_check {
-            let requests: Vec<&str> = self.pending_read.iter().map(|n| n.shown.as_str()).collect();
+            let requests: Vec<&str> = self.pending_read.iter().map(|n| n.note.shown.as_str()).collect();
             if !requests.is_empty()
                 && let Err(error) = kind.record_requests(ws, &requests)
             {
@@ -2339,7 +2349,7 @@ impl Worker {
         if self.pending_read.is_empty() {
             return Ok(());
         }
-        let questions: Vec<AskedQuestion> = self.pending_read.iter().flat_map(|note| note.questions.iter().cloned()).collect();
+        let questions: Vec<AskedQuestion> = self.pending_read.iter().flat_map(|note| note.note.questions.iter().cloned()).collect();
         if !questions.is_empty()
             && let Err(error) = craft_anything_engine::questions::mark_told(ws, &questions)
         {
@@ -2347,14 +2357,14 @@ impl Worker {
         }
         if let Err(error) = self.inbox.with_reservation(|_| {
             for note in &self.pending_read {
-                notes::finish_acknowledgement(&dir, note.id)?;
+                notes::finish_acknowledgement(&dir, &note.receipt)?;
             }
             Ok(())
         }) {
             return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
         }
         let read = std::mem::take(&mut self.pending_read);
-        resume_ghidra(ws, &read);
+        resume_ghidra(ws, read.iter().map(|note| &note.note));
         Ok(())
     }
 

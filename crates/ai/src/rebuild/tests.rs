@@ -13,6 +13,9 @@ mod note_progress;
 #[path = "note_size_tests.rs"]
 mod note_size;
 
+#[path = "note_receipt_tests.rs"]
+mod note_receipt;
+
 #[path = "stall_tests.rs"]
 mod stall;
 

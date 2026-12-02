@@ -789,8 +789,8 @@ fn a_paused_hook_acknowledgement_survives_restart_without_resending_its_note() {
     let (waiting, read) = notes::recover(&note_dir, &[]).unwrap();
     assert!(waiting.is_empty(), "the hook already received this request");
     assert_eq!(read.len(), 1);
-    assert_eq!(read[0].id, id);
-    assert_eq!(read[0].questions.len(), 1, "recovery retains the exact attached answer identity");
+    assert_eq!(read[0].note.id, id);
+    assert_eq!(read[0].note.questions.len(), 1, "recovery retains the exact attached answer identity");
     assert!(notes::was_read(&note_dir, id), "loading the acknowledgement does not consume its receipt");
     assert_eq!(questions::untold(&ws, false).len(), 1);
     let mut next = check_worker(&ws, false);
@@ -831,7 +831,7 @@ fn a_failed_durable_withdrawal_keeps_the_request_and_reports_the_error() {
     let delivered = run.add_note("Another worker already received this".into(), "Already received".into(), Vec::new());
     let kept = run.waiting();
     assert_eq!(notes::claim(&note_dir), ["Another worker already received this"]);
-    notes::finish_acknowledgement(&note_dir, delivered).unwrap();
+    notes::finish_acknowledgement(&note_dir, &notes::Carried::from(&kept[0])).unwrap();
     assert!(!notes::was_read_checked(&note_dir, delivered).unwrap(), "the other worker completed its hook acknowledgement");
     assert!(run.try_unsend(delivered).unwrap().is_none(), "a cleaned-up hook receipt cannot be reported as a successful withdrawal");
     assert_eq!(run.waiting(), kept, "a retained window keeps its delivered note until its normal acknowledgement path handles it");

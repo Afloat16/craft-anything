@@ -372,8 +372,13 @@ repeating words from its combined message. If an acceptance receipt cannot be wr
 the submitting record remains, and recovery stops for reconciliation rather than replaying a
 possibly accepted prompt. Every submission, including one without notes, holds the original
 project's reservation through local acceptance and releases it before polling the turn.
-An existing regular `*.read.json` marker means the hook already claimed the note; delayed
-bookkeeping does not put it back into the unsent queue or a finished run's next message.
+A regular `*.read.json` marker proves delivery only when its complete `left` identity matches
+the waiting note's runtime identity or its known original identity. A different note reusing
+the numeric id does not remove the waiting note, publish its feed entry or apply its settings.
+The matching receipt and its exact saved identity remain together through delayed bookkeeping;
+the request does not return to the unsent queue or a finished run's next message.
+Bookkeeping uses the answers stored in that receipt, even if another window attached them
+after this window cached the same request. Only answers actually delivered are marked told.
 The final no-prompt check still acknowledges claimed notes, including request settings and
 Just-ask answers, before removing their markers. Busy acknowledgements remain separate from
 unsent requests and can retry without repeating the prompt. A paused run keeps those receipts
@@ -381,9 +386,11 @@ and their exact answer identities; a later run finishes them before applying a n
 Before removing a completed hook acknowledgement, the original `left` identity is recorded
 under `accepted/`; a missing original time stays missing. A legacy read marker without a
 recoverable `left` identity stays in place instead of fabricating one from runtime data.
-Reading that hook identity, saving its acceptance and retiring the read marker hold the same
-short submission lock as a confirmed return, so a delayed acknowledgement cannot recreate
-acceptance after the return completed.
+Acknowledgement compares the live receipt with the identity captured when delivery was
+observed, under the same short submission lock used by a confirmed return. It records acceptance
+and retires the marker only when those identities still match. A reused slot stays untouched.
+An undated legacy receipt retains its missing time even when its in-memory display note uses
+a runtime time; the display fallback cannot become the receipt's acceptance identity.
 An explicitly lost or confirmed empty conversation saves returned notes as prepared records
 with `delivered: true` and their original `returned` identity before retiring the corresponding
 acceptance receipts, so they survive restart without a second feed row. Recovery can finish
@@ -391,6 +398,11 @@ that retirement if it was interrupted. Restaging preserves the original `returne
 including a missing timestamp, until acceptance records both it and the runtime identity;
 this also applies when no queued request supplied a carried identity. The display flag alone never establishes that an
 accepted note was returned. They remain prepared, outside the hook's pending-file scan.
+Recovery checks the complete carried batch for terminal states before moving any pending note.
+A legitimate confirmed return keeps its existing authority to retire the corresponding
+acceptance. If a later move fails, recovery attempts to restore every earlier pending-only
+note's hook eligibility and reports any restoration failures while retaining their payloads.
+Notes already prepared before that batch keep their prepared ownership.
 A withdrawal checks its complete identity, lasting acceptance receipts and current ownership
 under the same lock. A hook acknowledgement that already removed its read marker still proves
 delivery through its receipt, so an absent payload alone cannot establish a successful withdrawal.
@@ -408,9 +420,20 @@ Note payloads retain the earlier format's lack of a fixed size ceiling, includin
 large records and JSON escape expansion. Each ownership read is bounded by the opened regular
 file's length and refuses a file that changes size while being read; the separate acceptance
 and withdrawal proofs retain their 4 KiB limit.
-A command hook that cannot acquire the submission lock reports the failure on stderr and exits
-with code 2, so its PostToolUse host receives the error. It leaves the waiting payload intact
-for a later hook, instead of reporting an empty successful result.
+Recovery also handles a withdrawal interrupted after the proof was saved but before the matching
+waiting payload was removed. It verifies the slot owner and finishes that withdrawal without
+blocking unrelated waiting notes. A queued snapshot carrying the withdrawn identity is still
+refused, and the lasting withdrawal proof remains.
+A command hook enumerates and validates its candidate notes before claiming any of them. A
+missing notes directory means an empty inbox; directory, payload and ownership errors remain
+errors. A matching prepared copy keeps ownership of the note, so the hook does not claim its
+duplicate pending copy. A note with only a pending copy remains eligible for normal delivery.
+If no note has been claimed, a lock or claim failure is reported on stderr with exit code 2,
+so the PostToolUse host receives the error and the waiting payloads remain available. If a later
+claim fails after earlier claims succeeded, the hook returns those already claimed texts as
+normal context together with an explicit partial-delivery error. It exits successfully so the
+host can consume that context; unclaimed notes remain pending for retry. An error must never
+discard texts whose files have already become read receipts.
 A failed withdrawal retains the in-memory note and reports the storage error. If the original project or its read markers cannot be verified at finished-run
 handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
 failure is reported. Unsaved memory-only notes do not survive process exit.

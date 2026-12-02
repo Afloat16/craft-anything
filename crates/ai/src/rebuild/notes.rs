@@ -78,6 +78,15 @@ pub struct Carried {
     pub note: Left,
 }
 
+/// Delivery bookkeeping keeps the exact receipt observed before a later reservation.
+/// In particular, restoring an undated legacy note must not replace its saved identity
+/// with the timestamp used by its in-memory note.
+#[derive(Debug, Clone)]
+pub(super) struct ReadNote {
+    pub note: super::Note,
+    pub receipt: Carried,
+}
+
 impl From<&super::Note> for Carried {
     fn from(note: &super::Note) -> Self {
         Self { id: note.id, note: Left { text: note.text.clone(), shown: note.shown.clone(), pictures: note.pictures.clone(), added: Some(note.added) } }
@@ -509,7 +518,7 @@ pub(super) fn displayed(dir: &Path) -> Result<Vec<Carried>, craft_anything_evide
 
 /// Keep the hook's original receipts through startup, including its exact attached answers.
 /// A receipt is bookkeeping work, never a request to send to the builder again.
-pub(super) fn pending_acknowledgements(dir: &Path) -> Result<Vec<super::Note>, craft_anything_evidence::ToolError> {
+pub(super) fn pending_acknowledgements(dir: &Path) -> Result<Vec<ReadNote>, craft_anything_evidence::ToolError> {
     let entries = match std::fs::read_dir(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         result => result.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?,
@@ -519,23 +528,11 @@ pub(super) fn pending_acknowledgements(dir: &Path) -> Result<Vec<super::Note>, c
         let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".read.json")).and_then(|id| id.parse::<u64>().ok()) else { continue };
-        let bytes = std::fs::read(entry.path()).map_err(|error| craft_anything_evidence::ToolError::io(entry.path().display(), error))?;
-        let file: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| craft_anything_evidence::ToolError::invalid(error.to_string()))?;
-        check_version(&file)?;
-        let Some(left) = file.get("left").filter(|left| !left.is_null()) else { continue };
-        let left: Left = serde_json::from_value(left.clone()).map_err(|error| craft_anything_evidence::ToolError::invalid(error.to_string()))?;
-        let questions = file.get("questions").cloned().unwrap_or_else(|| serde_json::json!([]));
-        let questions = serde_json::from_value(questions).map_err(|error| craft_anything_evidence::ToolError::invalid(error.to_string()))?;
-        notes.push(super::Note {
-            id,
-            text: left.text,
-            shown: left.shown,
-            pictures: left.pictures,
-            questions,
-            added: left.added.unwrap_or(std::time::UNIX_EPOCH),
-        });
+        if let Some(note) = read_note_record(dir, id)? {
+            notes.push(note);
+        }
     }
-    notes.sort_by_key(|note| note.id);
+    notes.sort_by_key(|note| note.note.id);
     Ok(notes)
 }
 
@@ -559,21 +556,36 @@ pub(super) fn check_handoffs(dir: &Path) -> Result<(), craft_anything_evidence::
     Ok(())
 }
 
-pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<super::Note>), craft_anything_evidence::ToolError> {
+pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<ReadNote>), craft_anything_evidence::ToolError> {
     with_submission_lock(dir, || recover_locked(dir, carried))
 }
 
-fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<super::Note>), ToolError> {
+fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<ReadNote>), ToolError> {
+    recover_locked_with(dir, carried, |_| {})
+}
+
+fn recover_locked_with(dir: &Path, carried: &[Carried], mut prepared: impl FnMut(u64)) -> Result<(Vec<Waiting>, Vec<ReadNote>), ToolError> {
     check_handoffs(dir)?;
     let mut read = pending_acknowledgements(dir)?;
     let mut notes = waiting(dir, &[]).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
+    let mut withdrawn = Vec::new();
     // Validate every occupied slot before any recovery cleanup. A reused numeric id must
     // not let an older return retire another request's payload or ownership evidence.
     for note in &notes {
         let identity = Carried { id: note.id, note: note.note.clone() };
         let origin = note.original.as_ref().or(note.returned.as_ref());
-        check_not_withdrawn(dir, &identity, origin)?;
         check_slot_owner(dir, &identity, origin)?;
+        let current_withdrawn = was_withdrawn(dir, &identity)?;
+        let original_withdrawn = origin.map(|original| was_withdrawn(dir, original)).transpose()?.unwrap_or(false);
+        if current_withdrawn || original_withdrawn {
+            if regular_note_file(&self::read(dir, note.id))?
+                || was_accepted(dir, &identity)?
+                || origin.map(|original| was_accepted(dir, original)).transpose()?.unwrap_or(false)
+            {
+                return Err(ToolError::new(ErrorCode::FileChanged, "The withdrawn note also has delivery evidence; its saved records were left unchanged."));
+            }
+            withdrawn.push((identity, origin.cloned()));
+        }
     }
     for carried in carried {
         check_not_withdrawn(dir, carried, None)?;
@@ -582,10 +594,55 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
                 return Err(ToolError::new(ErrorCode::FileChanged, "A carried note's saved identity changed before this run could start.")
                     .with_remediation("Keep both requests and check the waiting notes before continuing."));
             }
+            check_not_withdrawn(dir, &Carried { id: saved.id, note: saved.note.clone() }, saved.original.as_ref().or(saved.returned.as_ref()))?;
         } else {
             check_slot_owner(dir, carried, None)?;
         }
     }
+    let mut returned_read = Vec::new();
+    for note in notes.iter().filter(|note| note.returned.is_some()) {
+        let runtime_match = read.iter().any(|ack| ack.receipt.id == note.id && ack.receipt.note == note.note);
+        let original_match = read.iter().any(|ack| Some(&ack.receipt) == note.returned.as_ref());
+        if runtime_match || original_match {
+            returned_read.push(note.id);
+        }
+    }
+    let already_read = || {
+        ToolError::new(
+            ErrorCode::FileChanged,
+            "A note included in this request was already read by the builder. The request has been kept without sending it again.",
+        )
+        .with_remediation("Read the builder's conversation and keep any new instructions before retrying.")
+    };
+    // A refused batch must not claim earlier pending notes or retire a confirmed return's
+    // evidence. Validate every carried identity before any cleanup or ownership change.
+    for carried in carried {
+        let saved = notes.iter().find(|note| note.id == carried.id);
+        let identity = saved.map(|note| Carried { id: note.id, note: note.note.clone() }).unwrap_or_else(|| carried.clone());
+        let origin = saved.and_then(|note| note.original.as_ref().or(note.returned.as_ref()));
+        if let Some(returned) = saved.and_then(|note| note.returned.as_ref()) {
+            // This durable return authorizes the receipt cleanup below, but malformed
+            // evidence must still stop the whole batch before another note is changed.
+            was_accepted(dir, &identity)?;
+            was_accepted(dir, returned)?;
+        } else {
+            check_unsubmitted(dir, &identity, origin)?;
+            if was_accepted(dir, carried)? {
+                return Err(accepted_carried());
+            }
+        }
+        if regular_note_file(&self::read(dir, carried.id))? && !returned_read.contains(&carried.id) {
+            return Err(already_read());
+        }
+    }
+    // A crash can leave the payload after its withdrawal proof. Complete both identities'
+    // proof and removal so unrelated waiting notes can recover and the hook can claim them.
+    for (identity, origin) in &withdrawn {
+        if !take_back_locked(dir, identity, origin.as_ref())? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The withdrawn note acquired delivery evidence before its cleanup could finish."));
+        }
+    }
+    notes.retain(|note| !withdrawn.iter().any(|(identity, _)| identity.id == note.id));
     // A confirmed lost/empty turn writes this explicit return before retiring acceptance.
     // Its durable payload authorizes recovery even if that cleanup was interrupted.
     for note in notes.iter().filter(|note| note.returned.is_some()) {
@@ -597,32 +654,31 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
     // A return may have published its prepared record just before interruption prevented
     // retiring the old hook receipt. It supersedes that receipt even when a new request
     // already carries the returned note.
-    for note in notes.iter().filter(|note| note.returned.is_some()) {
-        let runtime_match = read.iter().any(|ack| ack.id == note.id && Carried::from(ack).note == note.note);
-        let original_match = if !runtime_match && read.iter().any(|ack| ack.id == note.id) {
-            recorded_identity(dir, &self::read(dir, note.id), note.id, false)?.as_ref() == note.returned.as_ref()
-        } else {
-            false
-        };
-        if runtime_match || original_match {
-            retire_read(dir, note.id)?;
-            read.retain(|ack| ack.id != note.id);
-        }
+    for id in returned_read {
+        retire_read(dir, id)?;
+        read.retain(|ack| ack.note.id != id);
     }
+    let mut moved = Vec::new();
     for carried in carried {
-        if was_accepted(dir, carried)? {
-            return Err(accepted_carried());
-        }
         let saved = notes.iter().find(|note| note.id == carried.id);
         let identity = saved.map(|note| Carried { id: note.id, note: note.note.clone() }).unwrap_or_else(|| carried.clone());
         let origin = saved.and_then(|note| note.original.as_ref().or(note.returned.as_ref()));
-        if read.iter().any(|note| note.id == carried.id) || !take_for_prompt_locked(dir, &identity, origin)? {
-            return Err(craft_anything_evidence::ToolError::new(
-                craft_anything_evidence::ErrorCode::FileChanged,
-                "A note included in this request was already read by the builder. The request has been kept without sending it again.",
-            )
-            .with_remediation("Read the builder's conversation and keep any new instructions before retrying."));
+        let claimed = (|| {
+            if was_accepted(dir, carried)? {
+                return Err(accepted_carried());
+            }
+            if regular_note_file(&pending(dir, carried.id))? && !regular_note_file(&prompt(dir, carried.id))? {
+                moved.push((identity.clone(), origin.cloned(), read_note_payload(&pending(dir, carried.id))?));
+            }
+            if read.iter().any(|note| note.note.id == carried.id) || !take_for_prompt_locked(dir, &identity, origin)? {
+                return Err(already_read());
+            }
+            Ok(())
+        })();
+        if let Err(error) = claimed {
+            return Err(restore_pending_after_failed_recovery(dir, &moved, error));
         }
+        prepared(carried.id);
         // Its text is already in the successor's initial prompt and display decision, but
         // the adapter has not accepted that prompt. Keep it as acceptance work until then.
         if let Some(note) = notes.iter_mut().find(|note| note.id == carried.id) {
@@ -636,6 +692,40 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
     // The next run restages each waiting note under its original id before starting its
     // worker. Keep the old payload until that write succeeds, including a failed startup.
     Ok((notes, read))
+}
+
+fn restore_pending_after_failed_recovery(dir: &Path, moved: &[(Carried, Option<Carried>, Vec<u8>)], error: ToolError) -> ToolError {
+    let mut failures = Vec::new();
+    for (identity, origin, bytes) in moved.iter().rev() {
+        let restored = (|| {
+            check_slot_owner(dir, identity, origin.as_ref())?;
+            let pending = pending(dir, identity.id);
+            let prompt = prompt(dir, identity.id);
+            let has_pending = regular_note_file(&pending)?;
+            let has_prompt = regular_note_file(&prompt)?;
+            if (has_pending && read_note_payload(&pending)? != *bytes) || (has_prompt && read_note_payload(&prompt)? != *bytes) {
+                return Err(ToolError::new(ErrorCode::FileChanged, "The saved note changed during recovery and was not overwritten."));
+            }
+            match (has_pending, has_prompt) {
+                (true, false) => Ok(()),
+                (true, true) => std::fs::remove_file(&prompt).map_err(|error| ToolError::io(prompt.display(), error)),
+                (false, true) => std::fs::rename(&prompt, &pending).map_err(|error| ToolError::io(prompt.display(), error)),
+                (false, false) => Err(ToolError::new(ErrorCode::FileChanged, "The saved note disappeared during recovery.")),
+            }
+        })();
+        if let Err(failed) = restored {
+            failures.push(format!("note {} ({}): {}", identity.id, prompt(dir, identity.id).display(), failed.for_people()));
+        }
+    }
+    if failures.is_empty() {
+        error
+    } else {
+        ToolError::new(
+            error.code,
+            format!("{} Recovery could not restore hook eligibility for {}. Conflicting saved records were not overwritten.", error.message, failures.join("; ")),
+        )
+        .with_remediation("Keep this request and reconcile those saved note files before retrying recovery.")
+    }
 }
 
 fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
@@ -798,8 +888,14 @@ pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, ToolError> {
 
 /// Claim a particular waiting request against the hook, retaining its durable contents
 /// until acceptance. Only a request without a withdrawal or delivery proof is memory-only.
-pub(super) fn take_for_prompt_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<bool, ToolError> {
-    with_submission_lock(dir, || take_for_prompt_locked(dir, &Carried::from(note), origin))
+/// Return the captured hook receipt when that hook claimed the request first.
+pub(super) fn take_for_prompt_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<Option<ReadNote>, ToolError> {
+    with_submission_lock(dir, || {
+        if take_for_prompt_locked(dir, &Carried::from(note), origin)? {
+            return Ok(None);
+        }
+        read_note(dir, note, origin)?.map(Some).ok_or_else(|| ToolError::new(ErrorCode::FileChanged, "The hook receipt no longer identifies this note."))
+    })
 }
 
 fn take_for_prompt_locked(dir: &Path, identity: &Carried, origin: Option<&Carried>) -> Result<bool, ToolError> {
@@ -1017,6 +1113,41 @@ pub(super) fn was_read_checked(dir: &Path, id: u64) -> Result<bool, craft_anythi
     }
 }
 
+/// A read marker proves delivery only for the full request it records, not every note
+/// occupying the same numeric slot. Keep its saved identity for acknowledgement's CAS.
+pub(super) fn read_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<Option<ReadNote>, ToolError> {
+    let identity = Carried::from(note);
+    check_origin(&identity, origin)?;
+    let Some(mut observed) = read_note_record(dir, note.id)? else { return Ok(None) };
+    if observed.receipt != identity && origin != Some(&observed.receipt) {
+        return Ok(None);
+    }
+    // A second writer can attach newer answers while keeping the same request identity.
+    // Acknowledge the answers actually delivered, retaining only this window's runtime time.
+    observed.note.added = note.added;
+    Ok(Some(observed))
+}
+
+fn read_note_record(dir: &Path, id: u64) -> Result<Option<ReadNote>, ToolError> {
+    let Some(file) = recorded_file(dir, &read(dir, id), id)? else { return Ok(None) };
+    let Some(left) = file.get("left").filter(|left| !left.is_null()) else { return Ok(None) };
+    let left: Left = serde_json::from_value(left.clone()).map_err(|error| ToolError::invalid(error.to_string()))?;
+    let questions = file.get("questions").cloned().unwrap_or_else(|| serde_json::json!([]));
+    let questions = serde_json::from_value(questions).map_err(|error| ToolError::invalid(error.to_string()))?;
+    let receipt = Carried { id, note: left.clone() };
+    Ok(Some(ReadNote {
+        note: super::Note {
+            id,
+            text: left.text,
+            shown: left.shown,
+            pictures: left.pictures,
+            questions,
+            added: left.added.unwrap_or(std::time::UNIX_EPOCH),
+        },
+        receipt,
+    }))
+}
+
 /// Done with a note: its files go.
 pub fn forget(dir: &Path, id: u64) {
     let _ = with_submission_lock(dir, || {
@@ -1027,16 +1158,21 @@ pub fn forget(dir: &Path, id: u64) {
     });
 }
 
-pub(super) fn finish_acknowledgement(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
-    finish_acknowledgement_with(dir, id, || {})
+pub(super) fn finish_acknowledgement(dir: &Path, expected: &Carried) -> Result<(), craft_anything_evidence::ToolError> {
+    finish_acknowledgement_with(dir, expected, || {})
 }
 
-fn finish_acknowledgement_with(dir: &Path, id: u64, recorded: impl FnOnce()) -> Result<(), ToolError> {
+fn finish_acknowledgement_with(dir: &Path, expected: &Carried, recorded: impl FnOnce()) -> Result<(), ToolError> {
     with_submission_lock(dir, || {
-        // Read and retire this exact hook receipt under the same lock as a confirmed return.
+        // Compare with the enumerated identity before retiring this exact hook receipt under
+        // the same lock as a confirmed return. An id reused meanwhile belongs to its new owner.
         // Otherwise an acknowledgement paused after reading could re-accept a returned note.
         // A marker without Left cannot produce proof and remains as the older receipt.
+        let id = expected.id;
         let Some(identity) = recorded_identity(dir, &read(dir, id), id, false)? else { return Ok(()) };
+        if identity != *expected {
+            return Ok(());
+        }
         let file = recorded_file(dir, &read(dir, id), id)?.ok_or_else(|| ToolError::new(ErrorCode::FileChanged, "The hook receipt changed."))?;
         let origin = original_identity(&file, &identity)?;
         check_not_withdrawn(dir, &identity, origin.as_ref())?;
@@ -1069,37 +1205,103 @@ pub fn clear(dir: &Path) {
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
 /// another claimer (or "take back") got first is skipped.
 pub fn claim(dir: &Path) -> Vec<String> {
-    claim_checked(dir).unwrap_or_else(|error| {
-        log::warn!("The builder left the waiting notes unclaimed: {}", error.for_people());
-        Vec::new()
-    })
+    match claim_checked(dir) {
+        Ok(claimed) => {
+            if let Some(error) = &claimed.error {
+                log::warn!("The builder received only some of the waiting notes: {}", error.for_people());
+            }
+            claimed.texts
+        }
+        Err(error) => {
+            log::warn!("The builder left the waiting notes unclaimed: {}", error.for_people());
+            Vec::new()
+        }
+    }
+}
+
+/// Successfully claimed notes, with any later failure that left other notes undelivered.
+/// A partial claim must still reach the builder: those texts already have read receipts.
+#[derive(Debug, Default)]
+pub struct ClaimedNotes {
+    pub texts: Vec<String>,
+    pub error: Option<ToolError>,
+}
+
+impl ClaimedNotes {
+    /// Keep partial delivery and its failure in the hook's normal context. An error exit
+    /// would discard that context even though these notes were already marked read.
+    pub fn hook_output(&self) -> Option<String> {
+        hook_output_with_error(&self.texts, self.error.as_ref())
+    }
 }
 
 /// The command hook must distinguish a failed claim from an empty inbox. In particular,
-/// a lock timeout leaves the notes waiting and must reach the hook's error output.
-pub fn claim_checked(dir: &Path) -> Result<Vec<String>, ToolError> {
+/// preflight failures leave every note waiting. A later rename failure returns any texts
+/// already claimed, together with the failure, so their delivery is not silently lost.
+pub fn claim_checked(dir: &Path) -> Result<ClaimedNotes, ToolError> {
+    claim_checked_with(dir, |_| {})
+}
+
+fn claim_checked_with(dir: &Path, mut claimed: impl FnMut(u64)) -> Result<ClaimedNotes, ToolError> {
     with_submission_lock(dir, || {
-        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
-        let mut ids: Vec<u64> =
-            entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ClaimedNotes::default()),
+            Err(error) => return Err(ToolError::io(dir.display(), error)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| ToolError::io(dir.display(), error))?;
+            if let Some(id) = entry.file_name().to_str().and_then(|name| name.strip_suffix(".json")).and_then(|name| name.parse::<u64>().ok()) {
+                ids.push(id);
+            }
+        }
         ids.sort_unstable();
-        Ok(ids.into_iter().filter_map(|id| claim_locked(dir, id).ok().flatten()).collect())
+        ids.dedup();
+        let mut waiting = Vec::new();
+        for id in ids {
+            if let Some(text) = prepare_claim_locked(dir, id).map_err(|mut error| {
+                error.message = format!("Waiting note {id}: {}", error.message);
+                error
+            })? {
+                waiting.push((id, text));
+            }
+        }
+        let remaining: Vec<_> = waiting.iter().map(|(id, _)| *id).collect();
+        let mut result = ClaimedNotes::default();
+        for (index, (id, text)) in waiting.into_iter().enumerate() {
+            if let Err(error) = std::fs::rename(pending(dir, id), read(dir, id)) {
+                let ids = remaining[index..].iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                let error = ToolError::io(format!("Waiting note {id} ({})", pending(dir, id).display()), error)
+                    .with_remediation(format!("Notes {ids} were not delivered. Resolve this error and retry the hook to deliver the remaining notes."));
+                if result.texts.is_empty() {
+                    return Err(error);
+                }
+                result.error = Some(error);
+                return Ok(result);
+            }
+            result.texts.push(text);
+            claimed(id);
+        }
+        Ok(result)
     })
 }
 
-fn claim_locked(dir: &Path, id: u64) -> Result<Option<String>, ToolError> {
+fn prepare_claim_locked(dir: &Path, id: u64) -> Result<Option<String>, ToolError> {
     let Some(file) = recorded_file(dir, &pending(dir, id), id)? else { return Ok(None) };
-    let Some(text) = file.get("text").and_then(serde_json::Value::as_str) else { return Ok(None) };
+    let text = file.get("text").and_then(serde_json::Value::as_str).ok_or_else(|| ToolError::invalid("The waiting note has no delivery text."))?;
     if let Some(identity) = recorded_identity(dir, &pending(dir, id), id, false)? {
         let origin = original_identity(&file, &identity)?;
         check_unsubmitted(dir, &identity, origin.as_ref())?;
     } else if regular_note_file(&prompt(dir, id))? || regular_note_file(&sending(dir, id))? {
         return Err(ToolError::new(ErrorCode::FileChanged, "This note number already belongs to another submission."));
     }
-    if regular_note_file(&read(dir, id))? {
+    // A writer may have published pending before retiring its matching prepared copy.
+    // Leave both to the prompt path, which consolidates them before submission. Claiming
+    // only pending would strand an accepted prompt after the hook was acknowledged.
+    if regular_note_file(&read(dir, id))? || regular_note_file(&prompt(dir, id))? {
         return Ok(None);
     }
-    std::fs::rename(pending(dir, id), read(dir, id)).map_err(|error| ToolError::io(dir.display(), error))?;
     Ok(Some(text.to_owned()))
 }
 
@@ -1118,13 +1320,29 @@ pub fn context(texts: &[String]) -> Option<String> {
 
 /// What the hook prints for the agent: the notes as context for its next step, or nothing.
 pub fn hook_output(texts: &[String]) -> Option<String> {
-    let context = context(texts)?;
+    hook_output_with_error(texts, None)
+}
+
+fn hook_output_with_error(texts: &[String], error: Option<&ToolError>) -> Option<String> {
+    let mut context = context(texts)?;
+    if let Some(error) = error {
+        context.push_str("\n\nSome waiting notes were not delivered: ");
+        context.push_str(&error.for_people());
+    }
     Some(serde_json::json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}}).to_string())
 }
 
 #[cfg(test)]
+#[path = "note_claim_tests.rs"]
+mod claim_tests;
+
+#[cfg(test)]
 #[path = "notes_ownership_tests.rs"]
 mod ownership_tests;
+
+#[cfg(test)]
+#[path = "notes_recovery_batch_tests.rs"]
+mod recovery_batch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1232,6 +1450,9 @@ mod tests {
         std::fs::write(dir.join("6.json"), b"{not json").unwrap();
         std::fs::rename(dir.join("3.json"), dir.join("3.read.json")).unwrap();
         assert_eq!(left(&dir, &[]).unwrap(), [note("make it blue"), note("add a form")], "oldest first, the person's words without the answers");
+        assert!(claim_checked(&dir).is_err(), "the hook must report the malformed waiting note before claiming any others");
+        assert!(pending(&dir, 2).is_file() && !read(&dir, 2).exists());
+        std::fs::remove_file(dir.join("6.json")).unwrap();
         assert_eq!(claim(&dir)[0], "make it blue", "the hook still reads the hand-over text");
     }
 
@@ -1393,7 +1614,7 @@ mod tests {
         let dir = notes_dir(temp.path());
         let note = accepted_note_fixture();
         hand_over_note(&dir, &note, &note.text, false).unwrap();
-        assert!(take_for_prompt_note(&dir, &note, None).unwrap());
+        assert!(take_for_prompt_note(&dir, &note, None).unwrap().is_none());
         // A second reader restages the same request between local preparation and send.
         hand_over_note(&dir, &note, &note.text, false).unwrap();
         assert!(pending(&dir, note.id).is_file());
@@ -1515,7 +1736,7 @@ mod tests {
             }
             hand_over(&dir, note.id, &note.text, Some(&origin.note)).unwrap();
             assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text));
-            finish_acknowledgement(&dir, note.id).unwrap();
+            finish_acknowledgement(&dir, &origin).unwrap();
             assert!(!was_read_checked(&dir, note.id).unwrap());
             assert!(!pending(&dir, note.id).exists() && !prompt(&dir, note.id).exists());
             let receipt = acceptance_path(&dir, &origin).unwrap();
@@ -1660,10 +1881,10 @@ mod tests {
         let (release, resume) = mpsc::channel();
         std::thread::scope(|scope| {
             let first_owner = owner.clone();
-            let (first_dir, id) = (&dir, note.id);
+            let (first_dir, first_origin) = (&dir, &origin);
             let acknowledgement = scope.spawn(move || {
                 let _project = first_owner.reserve().unwrap();
-                finish_acknowledgement_with(first_dir, id, || {
+                finish_acknowledgement_with(first_dir, first_origin, || {
                     recorded.send(()).unwrap();
                     resume.recv_timeout(Duration::from_secs(10)).unwrap();
                 })
@@ -1846,7 +2067,7 @@ mod tests {
             }
             hand_over(&dir, note.id, &note.text, Some(&identity.note)).unwrap();
             assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text));
-            finish_acknowledgement(&dir, note.id).unwrap();
+            finish_acknowledgement(&dir, &identity).unwrap();
             assert!(!was_read(&dir, note.id));
             assert!(was_accepted(&dir, &identity).unwrap());
             let error = recover(&dir, std::slice::from_ref(&identity)).err().expect("a finished hook receipt cannot become a memory-only note");
@@ -1858,7 +2079,7 @@ mod tests {
         hand_over(&dir, 7, "Older note without its original words", None).unwrap();
         assert_eq!(claim(&dir).len(), 1);
         let receipt = std::fs::read(read(&dir, 7)).unwrap();
-        finish_acknowledgement(&dir, 7).unwrap();
+        finish_acknowledgement(&dir, &Carried { id: 7, note: Left::default() }).unwrap();
         assert_eq!(std::fs::read(read(&dir, 7)).unwrap(), receipt, "an unidentifiable old receipt is retained instead of inventing an identity");
         assert!(!dir.join(ACCEPTANCES).exists());
     }

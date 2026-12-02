@@ -15,8 +15,9 @@ fn website_language_follows_delivered_notes_and_survives_restart() {
     worker.self_check = Some((website.clone(), 90.0));
     let inbox = notes::notes_dir(&ws.inbox_dir());
     let german = "Set the page language to de";
-    worker.notes.lock().unwrap().push(note(71, german));
-    notes::hand_over(&inbox, 71, german, None).unwrap();
+    let waiting = note(71, german);
+    notes::hand_over_note(&inbox, &waiting, german, false).unwrap();
+    worker.notes.lock().unwrap().push(waiting);
     worker.relay_read_notes(&mut ws).unwrap();
     assert_eq!(ws.manifest.website_language, Some(WebsiteLanguage::Requested { tag: "fr".into() }), "queued notes are still retractable");
     assert_eq!(notes::claim(&inbox), [german]);

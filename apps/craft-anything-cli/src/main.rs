@@ -291,7 +291,9 @@ fn run(cli: Cli) -> u8 {
                     return 2;
                 }
             };
-            if let Some(out) = notes::hook_output(&claimed) {
+            // A partial claim has already marked its successful notes read. Keep exit 0
+            // so the builder receives them and the remaining failure in additionalContext.
+            if let Some(out) = claimed.hook_output() {
                 println!("{out}");
             }
             0

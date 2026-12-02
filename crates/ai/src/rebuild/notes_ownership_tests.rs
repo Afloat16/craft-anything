@@ -252,7 +252,7 @@ fn a_confirmed_return_preserves_every_foreign_slot_and_can_retry_after_it_is_rel
                 // the slot. Its retry must preserve that newer owner's independent receipt.
                 let newer_proof = match slot {
                     "read" => {
-                        finish_acknowledgement(&dir, newer.id).unwrap();
+                        finish_acknowledgement(&dir, &Carried::from(&newer)).unwrap();
                         acceptance_path(&dir, &newer_identity).unwrap()
                     }
                     "sending" => {
@@ -399,7 +399,7 @@ fn an_accepted_original_cannot_be_published_again_by_an_ordinary_restore() {
         newer.text = "A genuinely different request under the reused id".into();
         hand_over_note(&dir, &newer, &newer.text, false).unwrap();
         assert_eq!(claim(&dir), [newer.text.clone()]);
-        finish_acknowledgement(&dir, newer.id).unwrap();
+        finish_acknowledgement(&dir, &Carried::from(&newer)).unwrap();
         assert!(was_accepted(&dir, &Carried::from(&newer)).unwrap());
         assert!(was_accepted(&dir, &origin).unwrap(), "the new request cannot erase the older original's acceptance");
     }
