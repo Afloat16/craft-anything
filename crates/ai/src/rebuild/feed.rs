@@ -96,6 +96,14 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
             // An agent error already explains itself; don't say it twice.
             let explained = matches!(feed.last(), Some(FeedItem::Error { .. }));
             if *paused {
+                // Returning a stopped turn's notes can fail. Keep that restart warning
+                // visible alongside Pause, even when an earlier agent error was displayed.
+                if message != "Paused."
+                    && !message.trim().is_empty()
+                    && !matches!(feed.last(), Some(FeedItem::Error { message: previous, .. }) if previous == message)
+                {
+                    feed.push(FeedItem::Error { message: message.clone(), remediation: None, log: None });
+                }
                 feed.push(FeedItem::Paused);
             } else if !ok && !explained {
                 feed.push(FeedItem::Error { message: message.clone(), remediation: None, log: None });

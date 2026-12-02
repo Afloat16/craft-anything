@@ -225,10 +225,31 @@ pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, 
             read.retain(|ack| ack.id != note.id);
         }
     }
-    for note in notes.iter().filter(|note| carried.iter().any(|carried| carried.id == note.id && carried.note == note.note)) {
-        take_back(dir, note.id)?;
+    for carried in carried {
+        if notes.iter().any(|note| note.id == carried.id && note.note != carried.note) {
+            return Err(craft_anything_evidence::ToolError::new(
+                craft_anything_evidence::ErrorCode::FileChanged,
+                "A carried note's saved identity changed before this run could start.",
+            )
+            .with_remediation("Keep both requests and check the waiting notes before continuing."));
+        }
+        if read.iter().any(|note| note.id == carried.id) || !take_for_prompt(dir, carried.id)? {
+            return Err(craft_anything_evidence::ToolError::new(
+                craft_anything_evidence::ErrorCode::FileChanged,
+                "A note included in this request was already read by the builder. The request has been kept without sending it again.",
+            )
+            .with_remediation("Read the builder's conversation and keep any new instructions before retrying."));
+        }
+        // Its text is already in the successor's initial prompt and display decision, but
+        // the adapter has not accepted that prompt. Keep it as acceptance work until then.
+        if let Some(note) = notes.iter_mut().find(|note| note.id == carried.id) {
+            note.delivered = true;
+        } else {
+            // A retained run may have kept this note only in memory after a failed save.
+            // Restage that payload too before the successor can start its worker.
+            notes.push(Waiting { id: carried.id, note: carried.note.clone(), delivered: true });
+        }
     }
-    notes.retain(|note| !carried.iter().any(|carried| carried.id == note.id && carried.note == note.note));
     // The next run restages each waiting note under its original id before starting its
     // worker. Keep the old payload until that write succeeds, including a failed startup.
     Ok((notes, read))
@@ -489,11 +510,26 @@ mod tests {
             let (waiting, read) = recover(&dir, carried_notes).unwrap();
             assert!(read.is_empty(), "a lost conversation's old hook receipt is no longer an acknowledgement to resume");
             assert!(!was_read(&dir, note.id));
-            assert_eq!(waiting.len(), usize::from(!carried));
-            if let Some(saved) = waiting.first() {
-                assert_eq!(saved.note, identity.note);
-            }
+            assert_eq!(waiting.len(), 1, "carrying the note in a prompt does not prove the adapter accepted it");
+            assert_eq!(waiting[0].note, identity.note);
+            assert!(waiting[0].delivered, "the earlier feed row is already recorded in either recovery path");
+            assert!(prompt(&dir, note.id).is_file(), "retain the payload until submission is accepted");
         }
+    }
+
+    #[test]
+    fn a_hook_claimed_carried_note_is_not_recreated_as_memory_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let note = Left { text: "Already delivered by the hook".into(), shown: "Keep this request".into(), pictures: Vec::new(), added: None };
+        hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
+        assert_eq!(claim(&dir), [note.text.clone()]);
+        let receipt = std::fs::read(read(&dir, 7)).unwrap();
+        let error = recover(&dir, &[Carried { id: 7, note }]).err().expect("a stale carried snapshot cannot replay the hook's request");
+        assert_eq!(error.code, craft_anything_evidence::ErrorCode::FileChanged);
+        assert!(error.message.contains("already read"));
+        assert_eq!(std::fs::read(read(&dir, 7)).unwrap(), receipt);
+        assert!(!pending(&dir, 7).exists() && !prompt(&dir, 7).exists());
     }
 
     #[test]

@@ -37,8 +37,9 @@ pub(super) struct BuildingHere(PathBuf);
 
 impl BuildingHere {
     pub(super) fn new(root: &Path) -> BuildingHere {
-        BUILDING_HERE.lock().unwrap_or_else(PoisonError::into_inner).push(root.to_path_buf());
-        BuildingHere(root.to_path_buf())
+        let key = building_key(root);
+        BUILDING_HERE.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone());
+        BuildingHere(key)
     }
 }
 
@@ -53,7 +54,14 @@ impl Drop for BuildingHere {
 
 /// The project builds in this process.
 pub fn building_here(root: &Path) -> bool {
-    BUILDING_HERE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == root)
+    let key = building_key(root);
+    BUILDING_HERE.lock().unwrap_or_else(PoisonError::into_inner).contains(&key)
+}
+
+fn building_key(root: &Path) -> PathBuf {
+    // A caller may still hold the display path while its inbox uses the captured canonical root.
+    // Keep the original spelling when the folder is gone; Drop uses the key captured at entry.
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
 /// The questions the builder recorded (`core_unknown_add`, kept in the project's investigation
@@ -335,5 +343,45 @@ mod tests {
         assert!(building_here(&root));
         drop(mark);
         assert!(!building_here(&root));
+    }
+
+    #[test]
+    fn a_build_is_found_through_different_spellings_of_its_project_path() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("project");
+        let bridge = d.path().join("bridge");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&bridge).unwrap();
+        let alias = bridge.join("..").join("project");
+        let canonical = root.canonicalize().unwrap();
+
+        let mark = BuildingHere::new(&alias);
+        assert!(building_here(&canonical), "a check through the retained identity must see a build started through another spelling");
+        drop(mark);
+        assert!(!building_here(&canonical));
+
+        let mark = BuildingHere::new(&canonical);
+        assert!(building_here(&alias), "a check through the display path must also see the canonical build");
+        drop(mark);
+        assert!(!building_here(&alias));
+    }
+
+    #[test]
+    fn a_build_mark_is_removed_after_its_original_path_stops_resolving() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("project");
+        let bridge = d.path().join("bridge");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&bridge).unwrap();
+        let alias = bridge.join("..").join("project");
+        let canonical = root.canonicalize().unwrap();
+
+        let mark = BuildingHere::new(&alias);
+        std::fs::rename(&root, d.path().join("moved-project")).unwrap();
+        assert_eq!(alias.canonicalize().unwrap_err().kind(), std::io::ErrorKind::NotFound, "the original spelling no longer resolves");
+        assert_eq!(canonical.canonicalize().unwrap_err().kind(), std::io::ErrorKind::NotFound, "the captured path no longer resolves");
+        assert!(building_here(&canonical), "the build still owns its captured mark");
+        drop(mark);
+        assert!(!building_here(&canonical), "ending the build removes the captured mark without resolving the old path again");
     }
 }

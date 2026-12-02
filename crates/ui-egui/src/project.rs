@@ -114,7 +114,11 @@ impl CraftApp {
 
     /// The open project's place in the queue (1 starts next).
     pub fn queue_position(&self) -> Option<usize> {
-        let ws = self.workspace.as_ref()?;
+        self.queue_position_for(self.workspace.as_ref()?)
+    }
+
+    /// The queue belongs to a captured project, including when a sidebar row is not open.
+    pub(crate) fn queue_position_for(&self, ws: &Workspace) -> Option<usize> {
         let key = run_root(ws);
         self.runs.queued_workspace(key).filter(|queued| same_project(queued, ws)).and_then(|_| self.runs.position(key))
     }
@@ -307,6 +311,48 @@ impl CraftApp {
     pub(crate) fn set_workspace(&mut self, ws: Workspace) {
         let identity = ws.identity().ok().cloned();
         let wait_root = identity.as_ref().map_or(ws.root.as_path(), ProjectIdentity::root).to_path_buf();
+        // The alias may have changed while the app was closed. Retain the saved owner's
+        // text before a new draft uses that displayed path, without replacing another record.
+        let restored_root = identity.as_ref().and_then(|current| {
+            self.restored_project_drafts
+                .get(&ws.root)
+                .and_then(|draft| draft.identity.as_ref())
+                .filter(|saved| saved.root.as_path() != current.root())
+                .map(|saved| saved.root.clone())
+        });
+        if let Some(restored_root) = restored_root
+            && !self.restored_project_drafts.contains_key(&restored_root)
+            && let Some(draft) = self.restored_project_drafts.remove(&ws.root)
+        {
+            self.restored_project_drafts.insert(restored_root, draft);
+        }
+        // An alias can now point to another still-existing project. Move its former owner's
+        // saved draft before installing the new owner at the same displayed path.
+        let displaced = identity.as_ref().and_then(|current| {
+            self.project_draft_roots.values_mut().find_map(|(owner, saved_root)| {
+                if *saved_root != ws.root || owner == current || owner.root() == current.root() {
+                    return None;
+                }
+                let canonical = owner.root().to_path_buf();
+                Some((std::mem::replace(saved_root, canonical.clone()), canonical))
+            })
+        });
+        if let Some((old_root, canonical)) = displaced
+            && let Some((text, pictures)) = self.state.unsent.remove(&old_root)
+        {
+            let saved = self.state.unsent.entry(canonical).or_default();
+            if saved.0.is_empty() {
+                saved.0 = text;
+            } else if !text.is_empty() {
+                saved.0.push('\n');
+                saved.0.push_str(&text);
+            }
+            for picture in pictures {
+                if !saved.1.contains(&picture) {
+                    saved.1.push(picture);
+                }
+            }
+        }
         let previous_draft =
             identity.as_ref().and_then(|project| self.project_draft_roots.insert(project.root().to_path_buf(), (project.clone(), ws.root.clone())));
         if !self.workspace.as_ref().is_some_and(|old| same_project(old, &ws)) {
@@ -314,10 +360,19 @@ impl CraftApp {
             // its original project. Reinstalling the same identity keeps it in the prompt.
             let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
             if let Some(old) = &self.workspace
-                && old.root != ws.root
                 && (!typed.0.trim().is_empty() || !typed.1.is_empty())
             {
-                self.state.unsent.insert(old.root.clone(), typed);
+                let saved_root = if old.root != ws.root {
+                    Some(old.root.clone())
+                } else {
+                    old.identity()
+                        .ok()
+                        .filter(|owner| identity.as_ref().is_some_and(|current| owner.root() != current.root()))
+                        .map(|owner| owner.root().to_path_buf())
+                };
+                if let Some(saved_root) = saved_root {
+                    self.state.unsent.insert(saved_root, typed);
+                }
             }
             let saved_root = match previous_draft {
                 Some((project, saved_root)) if identity.as_ref() == Some(&project) => saved_root,
@@ -365,7 +420,7 @@ impl CraftApp {
         }
         match started {
             Ok((Started::Running, _)) => {
-                self.conversation_jobs.queued.remove(&ws.root);
+                self.conversation_jobs.queued.remove(run_root(&ws));
             }
             Ok((Started::Queued { .. }, _)) => {
                 self.remember_queued_user(&ws);
@@ -489,7 +544,7 @@ impl CraftApp {
         };
         match stopped {
             Stopped::Unqueued => {
-                self.conversation_jobs.queued.remove(&root);
+                self.conversation_jobs.queued.remove(&key);
                 apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true });
             }
             Stopped::Stopping => {
@@ -538,13 +593,13 @@ impl CraftApp {
         }
         if !self.workspace.as_ref().is_some_and(|open| same_project(open, ws)) {
             self.state.feed.clear();
-            if let Some(queued) = self.conversation_jobs.queued.get(&ws.root).filter(|queued| project_matches(Some(&queued.project), ws)) {
+            if let Some(queued) = self.conversation_jobs.queued.get(run_root(ws)).filter(|queued| project_matches(Some(&queued.project), ws)) {
                 self.state.feed.push(FeedItem::User(queued.user.clone()));
             }
         }
         // A replacement read (for example, after a language change) still owes the local
         // rows added after the original snapshot began. A different run owns its own feed.
-        let previous = self.conversation_jobs.reading.take().filter(|read| read.root == ws.root && read.project == project && read.run == started);
+        let previous = self.conversation_jobs.reading.take().filter(|read| read.project == project && read.run == started);
         let retained_items = previous.as_ref().map_or(self.state.feed.len(), |read| read.retained_items.min(self.state.feed.len()));
         // Disk reads cannot include synthetic events from a failed queued start. A fresh
         // live snapshot does include its writer's events and must not replay them again.
@@ -557,21 +612,21 @@ impl CraftApp {
     }
 
     fn remember_queued_user(&mut self, ws: &Workspace) {
-        let root = &ws.root;
         let key = run_root(ws);
         let before = self.runs.get(key).map(RebuildRun::started);
         if let Some(queued) = self.runs.queued_workspace(key).filter(|queued| same_project(queued, ws))
             && let Ok(project) = queued.identity()
             && let Some(user) = self.runs.queued_user(key)
         {
-            self.conversation_jobs.queued.insert(root.to_path_buf(), QueuedUser { project: project.clone(), before, user });
-        } else if self.conversation_jobs.queued.get(root).is_some_and(|queued| queued.before != before || !project_matches(Some(&queued.project), ws)) {
-            self.conversation_jobs.queued.remove(root);
+            self.conversation_jobs.queued.insert(key.to_path_buf(), QueuedUser { project: project.clone(), before, user });
+        } else if self.conversation_jobs.queued.get(key).is_some_and(|queued| queued.before != before || !project_matches(Some(&queued.project), ws)) {
+            self.conversation_jobs.queued.remove(key);
         }
     }
 
     fn read_conversation_from(&mut self, ws: Workspace, live: Option<Vec<FeedItem>>) {
         let from_run = live.is_some();
+        let root = ws.root.clone();
         let job = self.jobs.spawn(tr("Read the conversation"), false, move |_| {
             let items = match live {
                 Some(mut items) => {
@@ -584,6 +639,7 @@ impl CraftApp {
         });
         if let Some(read) = self.conversation_jobs.reading.as_mut() {
             read.job = Some(job);
+            read.root = root;
             read.from_run = from_run;
             // An awaited snapshot already contains events polled while its writer was busy.
             if from_run {
@@ -597,10 +653,11 @@ impl CraftApp {
             return;
         }
         let Some(read) = self.conversation_jobs.reading.take() else { return };
-        let Some(ws) = self.workspace.as_ref().filter(|ws| ws.root == root && project_matches(read.project.as_ref(), ws)) else {
+        let Some(ws) = self.workspace.as_ref().filter(|ws| project_matches(read.project.as_ref(), ws)) else {
             return;
         };
-        if let Some(queued) = self.conversation_jobs.queued.get(&root).filter(|queued| project_matches(Some(&queued.project), ws)) {
+        let root = &ws.root;
+        if let Some(queued) = self.conversation_jobs.queued.get(run_root(ws)).filter(|queued| project_matches(Some(&queued.project), ws)) {
             items.push(FeedItem::User(queued.user.clone()));
         }
         for event in read.events {
@@ -611,7 +668,7 @@ impl CraftApp {
         items.extend(self.state.feed.drain(read.retained_items.min(self.state.feed.len())..));
         self.state.feed = items;
         if !self.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { answer: None, .. })) {
-            self.asking.remove(&root);
+            self.asking.remove(root);
         }
     }
 
@@ -619,13 +676,14 @@ impl CraftApp {
         self.conversation_jobs.answers.retain(|_, pending| *pending != job);
         if self.conversation_jobs.reading.as_ref().is_some_and(|read| read.job == Some(job))
             && let Some(mut read) = self.conversation_jobs.reading.take()
-            && let Some(ws) = self.workspace.clone().filter(|ws| ws.root == read.root && project_matches(read.project.as_ref(), ws))
+            && let Some(ws) = self.workspace.clone().filter(|ws| project_matches(read.project.as_ref(), ws))
         {
             if !read.retried {
                 // A failed thread start or receipt projection must not leave an opened
                 // project's history hidden. Retry on a worker once, retaining what is shown.
                 read.retried = true;
                 read.job = None;
+                read.root.clone_from(&ws.root);
                 let from_run = read.from_run;
                 self.conversation_jobs.reading = Some(read);
                 if !from_run {
@@ -691,7 +749,7 @@ impl CraftApp {
         let open = self.workspace.clone();
         let mut refreshed = None;
         if let Some(ws) = self.workspace.clone()
-            && let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| read.root == ws.root && project_matches(read.project.as_ref(), &ws))
+            && let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| project_matches(read.project.as_ref(), &ws))
         {
             let run = self.runs.get(run_root(&ws)).filter(|run| run_belongs_to(run, &ws)).map(RebuildRun::started);
             // A queued run can start and finish before the next frame. Its identity, rather
@@ -730,7 +788,7 @@ impl CraftApp {
             let shown = open.as_ref().is_some_and(|ws| &ws.root == root && project_matches(project.as_ref(), ws));
             if shown {
                 if index >= already_displayed && refreshed.as_ref() != Some(root) {
-                    if let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| &read.root == root) {
+                    if let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| read.project == *project) {
                         read.events.push(e.clone());
                     } else {
                         apply(&mut self.state.feed, e);
@@ -820,7 +878,7 @@ impl CraftApp {
                 if !left.is_empty() {
                     if matches!(self.state.feed.last(), Some(FeedItem::Paused)) {
                         self.state.feed.pop();
-                        if let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| read.root == root) {
+                        if let Some(read) = self.conversation_jobs.reading.as_mut().filter(|read| read.project == project) {
                             read.retained_items = read.retained_items.min(self.state.feed.len());
                         }
                     }
@@ -1814,7 +1872,7 @@ fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) -> bool {
 fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note]) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
-    if app.conversation_jobs.reading.as_ref().is_some_and(|read| read.root == ws.root) {
+    if app.conversation_jobs.reading.as_ref().is_some_and(|read| project_matches(read.project.as_ref(), ws)) {
         widgets::working_since(ui, "Reading the conversation", None, None, None);
     }
     let mut answers: Vec<(String, Answer, String)> = Vec::new();
@@ -3085,6 +3143,252 @@ mod tests {
         app
     }
 
+    fn conversation_read_across_aliases(retry: bool) {
+        for source in ["saved", "live", "queued"] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Notes", "Keep this history", TargetRef::None).unwrap();
+            let bridge = directory.path().join("bridge");
+            std::fs::create_dir(&bridge).unwrap();
+            let alias = bridge.join("..").join(ws.root.strip_prefix(directory.path()).unwrap());
+            let aliased = Workspace::open(&alias).unwrap();
+            assert_ne!(aliased.root, ws.root);
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            if source == "live" {
+                app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+                assert!(runs.send(&ws.root, RunEvent::Agent(AgentEvent::TextDelta { text: "Before".into() })));
+            } else if source == "queued" {
+                let blocker = Workspace::create(directory.path(), "Blocker", "Another project", TargetRef::None).unwrap();
+                app.runs.start(&app.hub, blocker, RunOptions::default()).unwrap();
+                let opts = RunOptions { message: Some("Queued request".into()), shown: Some("Queued request".into()), ..RunOptions::default() };
+                assert!(matches!(app.runs.start(&app.hub, ws.clone(), opts).unwrap(), Started::Queued { .. }));
+            }
+            app.open_workspace(ws.clone());
+            app.poll_run();
+            let job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
+            let snapshot = wait_for_job(&mut app, job);
+            app.open_workspace(aliased);
+            assert_eq!(app.conversation_jobs.reading.as_ref().unwrap().job, Some(job), "the alias keeps the same read");
+            app.asking.insert(alias.clone());
+            if source == "live" {
+                assert!(runs.send(&ws.root, RunEvent::Agent(AgentEvent::TextDelta { text: " after".into() })));
+                app.poll_run();
+            }
+            if retry {
+                app.handle_done(crate::jobs::Finished { job, result: Err("Conversation worker failed.".into()) });
+                app.poll_run();
+                let retried = app.conversation_jobs.reading.as_ref().expect("the same project's read retries through its new path").job.unwrap();
+                assert_ne!(retried, job);
+                app.handle_done(snapshot);
+                assert_eq!(app.conversation_jobs.reading.as_ref().unwrap().job, Some(retried), "the old result cannot replace its retry");
+                let snapshot = wait_for_job(&mut app, retried);
+                app.handle_done(snapshot);
+            } else {
+                app.handle_done(snapshot);
+            }
+            settle_conversation(&mut app);
+            assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Keep this history")).count(), 1, "{source}");
+            assert!(!app.asking.contains(&alias), "the completed read clears the current path's stale question badge");
+            if source == "live" {
+                let messages: Vec<_> = app
+                    .state
+                    .feed
+                    .iter()
+                    .filter_map(|item| match item {
+                        FeedItem::Agent { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(messages, ["Before after"], "live deltas are neither lost nor replayed after changing paths");
+            } else if source == "queued" {
+                assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == "Queued request")).count(), 1);
+            }
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
+    fn conversation_reads_follow_the_same_project_across_aliases() {
+        conversation_read_across_aliases(false);
+    }
+
+    #[test]
+    fn failed_conversation_reads_follow_the_same_project_across_aliases() {
+        conversation_read_across_aliases(true);
+    }
+
+    #[cfg(unix)]
+    fn drafts_after_alias_retarget(active: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let a = Workspace::create(directory.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let b = Workspace::create(directory.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+        let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
+        let alias = directory.path().join("selected-project");
+        let a_picture = directory.path().join("alpha.png");
+        let b_picture = directory.path().join("beta.png");
+        std::fs::write(&a_picture, b"alpha picture").unwrap();
+        std::fs::write(&b_picture, b"beta picture").unwrap();
+        std::os::unix::fs::symlink(&a.root, &alias).unwrap();
+        let new_app = || crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut app = new_app();
+        app.open_workspace(Workspace::open(&alias).unwrap());
+        settle_conversation(&mut app);
+        app.state.project_input = "Alpha's draft".into();
+        app.state.project_attachments = vec![a_picture.clone()];
+        if !active {
+            app.open_workspace(other);
+            settle_conversation(&mut app);
+        }
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&b.root, &alias).unwrap();
+        app.open_workspace(Workspace::open(&alias).unwrap());
+        assert!(app.state.project_input.is_empty(), "the alias now opens Beta, which must not receive Alpha's text");
+        assert!(app.state.project_attachments.is_empty(), "Alpha's pictures also stay with Alpha");
+        app.state.project_input = "Beta's draft".into();
+        app.state.project_attachments = vec![b_picture.clone()];
+        let prefs = app.prefs();
+        assert_eq!(prefs.unsent.get(&a.root).map(String::as_str), Some("Alpha's draft"), "Alpha's displaced draft is saved at its captured root");
+        assert_eq!(prefs.unsent_identities.get(&a.root), crate::SavedDraftIdentity::capture(a.identity().unwrap()).as_ref());
+        let storage = save_draft_preferences(&mut app);
+
+        app.open_workspace(a.clone());
+        assert_eq!(app.state.project_input, "Alpha's draft");
+        assert_eq!(app.state.project_attachments, [a_picture.clone()]);
+        app.open_workspace(b.clone());
+        assert_eq!(app.state.project_input, "Beta's draft");
+        assert_eq!(app.state.project_attachments, [b_picture.clone()]);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&a.root, &alias).unwrap();
+        app.open_workspace(Workspace::open(&alias).unwrap());
+        assert_eq!(app.state.project_input, "Alpha's draft", "retargeting back recovers Alpha's own draft");
+        assert_eq!(app.state.project_attachments, [a_picture]);
+        app.open_workspace(b.clone());
+        assert_eq!(app.state.project_input, "Beta's draft");
+        assert_eq!(app.state.project_attachments, [b_picture]);
+        settle_conversation(&mut app);
+        drop(app);
+
+        // Preferences retain text with SavedDraftIdentity. The last displayed alias now points
+        // to Alpha, so restoring it must select Alpha's record, not Beta's saved alias record.
+        let mut restarted = new_app();
+        restarted.load_prefs(Some(&storage));
+        assert_eq!(restarted.state.project_input, "Alpha's draft");
+        restarted.open_workspace(b.clone());
+        assert_eq!(restarted.state.project_input, "Beta's draft");
+        restarted.open_workspace(a);
+        assert_eq!(restarted.state.project_input, "Alpha's draft");
+        let saved_again = save_draft_preferences(&mut restarted);
+        settle_conversation(&mut restarted);
+        let mut next = new_app();
+        next.load_prefs(Some(&saved_again));
+        assert_eq!(next.state.project_input, "Alpha's draft");
+        next.open_workspace(b);
+        assert_eq!(next.state.project_input, "Beta's draft", "both owners survive another preferences round trip");
+        settle_conversation(&mut next);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_drafts_stay_with_projects_after_alias_retarget() {
+        drafts_after_alias_retarget(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inactive_drafts_stay_with_projects_after_alias_retarget() {
+        drafts_after_alias_retarget(false);
+    }
+
+    #[cfg(unix)]
+    fn drafts_saved_before_alias_retarget(active: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let a = Workspace::create(directory.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let b = Workspace::create(directory.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+        let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
+        let alias = directory.path().join("selected-project");
+        std::os::unix::fs::symlink(&a.root, &alias).unwrap();
+        let new_app = || crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut first = new_app();
+        first.open_workspace(Workspace::open(&alias).unwrap());
+        first.state.project_input = "Alpha's draft saved before exit".into();
+        let saved_a = save_draft_preferences(&mut first);
+        settle_conversation(&mut first);
+        drop(first);
+
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&b.root, &alias).unwrap();
+        let mut second = new_app();
+        second.load_prefs(Some(&saved_a));
+        assert!(same_project(second.workspace.as_ref().unwrap(), &b));
+        assert!(second.state.project_input.is_empty(), "a retargeted startup path cannot adopt Alpha's saved words");
+        second.state.project_input = "Beta's new draft".into();
+        if !active {
+            second.open_workspace(other);
+        }
+        let saved_both = save_draft_preferences(&mut second);
+        settle_conversation(&mut second);
+        drop(second);
+
+        let mut restarted = new_app();
+        restarted.load_prefs(Some(&saved_both));
+        restarted.open_workspace(a.clone());
+        assert_eq!(restarted.state.project_input, "Alpha's draft saved before exit", "saving Beta after restart must not overwrite Alpha's retained draft");
+        restarted.open_workspace(b.clone());
+        assert_eq!(restarted.state.project_input, "Beta's new draft");
+        restarted.open_workspace(Workspace::open(&alias).unwrap());
+        assert_eq!(restarted.state.project_input, "Beta's new draft");
+        let saved_again = save_draft_preferences(&mut restarted);
+        settle_conversation(&mut restarted);
+        drop(restarted);
+
+        let mut next = new_app();
+        next.load_prefs(Some(&saved_again));
+        assert_eq!(next.state.project_input, "Beta's new draft");
+        next.open_workspace(a);
+        assert_eq!(next.state.project_input, "Alpha's draft saved before exit");
+        next.open_workspace(b);
+        assert_eq!(next.state.project_input, "Beta's new draft");
+        settle_conversation(&mut next);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_drafts_saved_before_alias_retarget_survive_another_restart() {
+        drafts_saved_before_alias_retarget(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inactive_drafts_saved_before_alias_retarget_survive_another_restart() {
+        drafts_saved_before_alias_retarget(false);
+    }
+
+    #[test]
+    fn waiting_status_matches_the_sidebar_project_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let queued = Workspace::create(directory.path(), "Queued", "Queued project", TargetRef::None).unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Another project", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, blocker.clone(), RunOptions::default()).unwrap();
+        assert!(matches!(app.runs.start(&app.hub, queued.clone(), RunOptions::default()).unwrap(), Started::Queued { .. }));
+        app.open_workspace(blocker);
+        settle_conversation(&mut app);
+        let t = crate::theme::Tokens::get(&egui::Context::default());
+        assert_eq!(app.queue_position(), None, "the open project is building, not waiting");
+        assert_eq!(crate::make::status_shown(&app, &queued, &t).0, "Waiting", "a noncurrent sidebar row still shows its own queue");
+        let alias = Workspace::open(&queued.root.join(".")).unwrap();
+        assert_eq!(crate::make::status_shown(&app, &alias, &t).0, "Waiting");
+        queued.clone().delete().unwrap();
+        let replacement = Workspace::create_at(&queued.root, "Replacement", "New project", TargetRef::None, None).unwrap();
+        assert!(app.runs.position(&queued.root).is_some(), "the old queue is deliberately retained until polling");
+        assert_ne!(crate::make::status_shown(&app, &replacement, &t).0, "Waiting", "a different generation must not inherit a sidebar badge");
+        app.set_workspace(replacement.clone());
+        assert_eq!(app.queue_position(), None);
+        assert_ne!(crate::make::status_shown(&app, &replacement, &t).0, "Waiting");
+        app.runs.stop_all();
+    }
+
     #[test]
     fn a_project_opened_by_another_path_keeps_its_live_run_and_queue_controls() {
         for queued in [false, true] {
@@ -3138,10 +3442,24 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let ws = Workspace::create(directory.path(), "Notes", "Make notes", TargetRef::None).unwrap();
             let blocker = Workspace::create(directory.path(), "Blocker", "Another project", TargetRef::None).unwrap();
-            let bridge = directory.path().join("bridge");
-            std::fs::create_dir(&bridge).unwrap();
-            let alias = bridge.join("..").join(ws.root.strip_prefix(directory.path()).unwrap());
+            let alias = directory.path().join("opened-notes");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&ws.root, &alias).unwrap();
+            #[cfg(windows)]
+            {
+                // A junction needs no symlink privilege, and removing it leaves the target.
+                // Both arguments are fixed fixture children of this working directory.
+                let made = std::process::Command::new("cmd.exe")
+                    .current_dir(directory.path())
+                    .args(["/D", "/C", "mklink", "/J"])
+                    .arg(alias.file_name().unwrap())
+                    .arg(ws.root.file_name().unwrap())
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "could not create the directory alias: {made:?}");
+            }
             let aliased = Workspace::open(&alias).unwrap();
+            assert!(same_project(&aliased, &ws), "the removable alias initially names the original project");
             let runs = rebuild::StandIns::new();
             let mut app = app_with_runs(&runs);
             if queued {
@@ -3150,7 +3468,10 @@ mod tests {
             app.open_workspace(aliased);
             settle_conversation(&mut app);
             app.follow_up(Some("The original project's request".into()));
-            std::fs::remove_dir(&bridge).unwrap();
+            #[cfg(unix)]
+            std::fs::remove_file(&alias).unwrap();
+            #[cfg(windows)]
+            std::fs::remove_dir(&alias).unwrap();
             assert!(!alias.exists() && ws.root.is_dir(), "only the path alias is gone");
             assert!(app.running(), "the captured project identity still owns its run");
             app.pause();
@@ -3181,7 +3502,7 @@ mod tests {
                 let refusing = reject.clone();
                 let seen = Arc::new(Mutex::new(Vec::<RunOptions>::new()));
                 let accepted = seen.clone();
-                let root = ws.root.clone();
+                let root = ws.identity().unwrap().root().to_path_buf();
                 let mut starter = runs.starter();
                 app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
                     if ws.root == root {
@@ -3422,6 +3743,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let old = Workspace::create(directory.path(), "Alpha", "Original project", TargetRef::None).unwrap();
         let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
+        let started_roots = [old.identity().unwrap().root().to_path_buf(), other.identity().unwrap().root().to_path_buf()];
         let runs = rebuild::StandIns::new();
         let mut app = app_with_runs(&runs);
         app.runs.start(&app.hub, old.clone(), RunOptions::default()).unwrap();
@@ -3446,7 +3768,7 @@ mod tests {
         app.poll_run();
         assert_eq!(app.runs.get(&old.root).unwrap().waiting().len(), 1, "a synthetic failure does not take another generation's notes");
         assert!(!app.state.toasts.iter().any(|(_, error)| *error), "a queued failure does not attempt the retained old run's stale handoff");
-        assert_eq!(runs.started(), [old.root, other.root], "neither stale request starts a new run");
+        assert_eq!(runs.started(), started_roots, "neither stale request starts a new run");
         assert!(same_project(app.workspace.as_ref().unwrap(), &current));
         assert!(!app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { .. } | FeedItem::Paused)));
     }
@@ -3457,6 +3779,7 @@ mod tests {
             for newer_draft in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
                 let ws = Workspace::create_at(&directory.path().join("project"), "Original", "Keep this project", TargetRef::None, None).unwrap();
+                let started_root = ws.identity().unwrap().root().to_path_buf();
                 let picture = directory.path().join("original.png");
                 std::fs::write(&picture, b"\x89PNG\r\n\x1a\n").unwrap();
                 let files = ws.add_attachments(std::slice::from_ref(&picture)).unwrap();
@@ -3487,7 +3810,7 @@ mod tests {
                     assert_eq!(app.state.project_attachments, [picture]);
                     assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { .. })));
                 } else {
-                    assert_eq!(runs.started(), std::slice::from_ref(&ws.root));
+                    assert_eq!(runs.started(), std::slice::from_ref(&started_root));
                     assert_eq!(app.state.project_input, if newer_draft { "Newer draft" } else { "" }, "an accepted start does not restore its request");
                     assert!(app.state.project_attachments.is_empty());
                 }
@@ -3507,6 +3830,7 @@ mod tests {
             let attachments = if with_picture_and_newer_draft { vec![picture.clone()] } else { Vec::new() };
             let shown = [text.to_string(), prompt_box::attached_line(&attachments)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
             let ws = Workspace::create(directory.path(), "Notes", &shown, TargetRef::None).unwrap();
+            let started_root = ws.identity().unwrap().root().to_path_buf();
             let files = ws.add_attachments(&attachments).unwrap();
             let runs = rebuild::StandIns::new();
             let mut app = app_with_runs(&runs);
@@ -3550,7 +3874,7 @@ mod tests {
                 let copied = wait_for_job(&mut app, job);
                 app.handle_done(copied);
             }
-            assert_eq!(runs.started(), std::slice::from_ref(&ws.root));
+            assert_eq!(runs.started(), std::slice::from_ref(&started_root));
             assert_eq!(count(&app), 2, "the historical request and the accepted retry each appear once");
             assert!(
                 app.state.feed.iter().any(|item| matches!(item, FeedItem::Error { message, remediation, .. }
@@ -3568,6 +3892,7 @@ mod tests {
     fn a_finished_runs_notes_cannot_start_in_an_opened_replacement() {
         let directory = tempfile::tempdir().unwrap();
         let old = Workspace::create_at(directory.path(), "Old", "Old project", TargetRef::None, None).unwrap();
+        let started_root = old.identity().unwrap().root().to_path_buf();
         let runs = rebuild::StandIns::new();
         let mut app = app_with_runs(&runs);
         app.open_workspace(old.clone());
@@ -3580,7 +3905,7 @@ mod tests {
         let manifest = std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
         assert!(runs.finish(&old.root));
         app.poll_run();
-        assert_eq!(runs.started(), [old.root], "a finished run's waiting notes must not start in the opened replacement");
+        assert_eq!(runs.started(), [started_root], "a finished run's waiting notes must not start in the opened replacement");
         assert!(same_project(app.workspace.as_ref().unwrap(), &replacement));
         assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("deleted, replaced")));
         assert_eq!(app.runs.get(&replacement.root).unwrap().waiting().len(), 1, "the failed handoff retains the original request");
@@ -3591,11 +3916,12 @@ mod tests {
     fn a_newly_started_projects_inactive_draft_keeps_its_identity_across_restart() {
         let directory = tempfile::tempdir().unwrap();
         let project = Workspace::create(directory.path(), "New", "Initial request", TargetRef::None).unwrap();
+        let started_root = project.identity().unwrap().root().to_path_buf();
         let other = Workspace::create(directory.path(), "Other", "Another project", TargetRef::None).unwrap();
         let runs = rebuild::StandIns::new();
         let mut first = app_with_runs(&runs);
         first.created(project.clone(), "Initial request".into(), "Agent".into(), None, false, Vec::new());
-        assert_eq!(runs.started(), std::slice::from_ref(&project.root), "the new project entered its build without first being opened");
+        assert_eq!(runs.started(), std::slice::from_ref(&started_root), "the new project entered its build without first being opened");
         first.state.project_input = "An unsent change for the new project".into();
         first.open_workspace(other);
         let storage = save_draft_preferences(&mut first);
@@ -3755,6 +4081,7 @@ mod tests {
         let old_checked = wait_for_job(&mut app, old_job);
         old.clone().delete().unwrap();
         let replacement = Workspace::create_at(&old.root, "Current", "New project", TargetRef::None, None).unwrap();
+        let started_root = replacement.identity().unwrap().root().to_path_buf();
         app.open_workspace(replacement.clone());
         assert!(app.state.project_input.is_empty(), "a replacement does not inherit the old deferred draft");
         app.state.project_input = "Current request".into();
@@ -3773,7 +4100,7 @@ mod tests {
             app.take_finished_jobs();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(runs.started(), std::slice::from_ref(&replacement.root), "only the replacement's own check releases its Send");
+        assert_eq!(runs.started(), std::slice::from_ref(&started_root), "only the replacement's own check releases its Send");
         assert_eq!(std::fs::read(replacement.root.join("attachments/picture-1.png")).unwrap(), b"new picture");
     }
 
@@ -3818,6 +4145,7 @@ mod tests {
         for newer in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let ws = Workspace::create_at(&directory.path().join("project"), "Notes", "A notes app", TargetRef::None, None).unwrap();
+            let started_root = ws.identity().unwrap().root().to_path_buf();
             let picture = directory.path().join("picture.png");
             std::fs::write(&picture, b"old picture").unwrap();
             let runs = rebuild::StandIns::new();
@@ -3848,7 +4176,7 @@ mod tests {
                 app.open_workspace(Workspace::open(&ws.root).unwrap());
                 assert_eq!(app.state.project_input, "Newer draft", "reopening the same identity also keeps its newer draft");
                 app.send_message();
-                assert_eq!(runs.started(), std::slice::from_ref(&ws.root), "only the newer request is sent");
+                assert_eq!(runs.started(), std::slice::from_ref(&started_root), "only the newer request is sent");
                 assert!(app.state.feed.iter().any(|item| matches!(item, FeedItem::User(user) if user.text() == "Newer draft")));
             }
             assert_eq!(app.state.project_input, "Please keep this request", "the failed request remains available to retry");
@@ -4460,7 +4788,7 @@ mod tests {
                 let reject = rejected.clone();
                 let seen = Arc::new(Mutex::new(Vec::<RunOptions>::new()));
                 let requests = seen.clone();
-                let root = ws.root.clone();
+                let root = ws.identity().unwrap().root().to_path_buf();
                 app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
                     if ws.root == root && opts.message.is_some() && reject.load(Ordering::SeqCst) {
                         return Err(craft_anything_engine::evidence::ToolError::invalid("Follow-up refused."));
@@ -4620,7 +4948,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let identity = ws.identity().unwrap().clone();
-        let root = ws.root.clone();
+        let root = ws.identity().unwrap().root().to_path_buf();
         let runs = rebuild::StandIns::new();
         let mut app = app_with_runs(&runs);
         app.open_workspace(ws);
@@ -4665,7 +4993,7 @@ mod tests {
     fn a_video_is_attached_up_to_100_mb_and_sent_with_the_message() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let root = ws.root.clone();
+        let root = ws.identity().unwrap().root().to_path_buf();
         let runs = rebuild::StandIns::new();
         let mut app = app_with_runs(&runs);
         app.open_workspace(ws);
@@ -4732,7 +5060,7 @@ mod tests {
     fn sending_while_pictures_are_checked_waits_for_them() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let root = ws.root.clone();
+        let root = ws.identity().unwrap().root().to_path_buf();
         let runs = rebuild::StandIns::new();
         let mut app = app_with_runs(&runs);
         app.open_workspace(ws);
@@ -4767,6 +5095,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(&d.path().join("a"), "Alpha", "A notes app", TargetRef::None).unwrap();
         let b = Workspace::create(&d.path().join("b"), "Beta", "A notes app", TargetRef::None).unwrap();
+        let b_root = b.identity().unwrap().root().to_path_buf();
         let bridge = d.path().join("bridge");
         std::fs::create_dir(&bridge).unwrap();
         let alias = bridge.join("..").join(a.root.strip_prefix(d.path()).unwrap());
@@ -4794,7 +5123,7 @@ mod tests {
         app.state.project_input = "For B".into();
         app.send_message();
         assert_eq!(app.state.project_input, "", "B sends without waiting for A's check");
-        assert_eq!(runs.started(), std::slice::from_ref(&b.root), "B is accepted while A's attachment check is still pending");
+        assert_eq!(runs.started(), std::slice::from_ref(&b_root), "B is accepted while A's attachment check is still pending");
         app.handle_done(checked);
         assert!(app.send_after_checks.contains_key(identity.root()), "A's Send is kept");
         assert_eq!(app.state.unsent.get(&a.root).unwrap().1, [pic], "the checked picture joins the draft under the original UI path");
@@ -4813,7 +5142,7 @@ mod tests {
             "{:?}",
             app.state.feed
         );
-        assert_eq!(runs.started(), [b.root, identity.root().to_path_buf()], "A starts with its picture after reopening its canonical path");
+        assert_eq!(runs.started(), [b_root, identity.root().to_path_buf()], "A starts with its picture after reopening its canonical path");
         app.runs.stop_all();
     }
 

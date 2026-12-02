@@ -570,6 +570,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -763,6 +764,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: run.returned_notes.clone(),
     }
@@ -1796,6 +1798,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -2011,6 +2014,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -3556,6 +3560,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
@@ -4165,6 +4170,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4214,6 +4220,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4259,6 +4266,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4440,6 +4448,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4511,6 +4520,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -4766,6 +4776,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5231,6 +5242,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5293,6 +5305,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5366,6 +5379,7 @@ fn the_builders_conversation_travels_with_the_project() {
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5417,7 +5431,7 @@ fn a_sign_in_that_stopped_working_is_called_that() {
 /// (a fresh lock beside its saved analysis), so the analysis waits until `limit_secs`.
 fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync::mpsc::Receiver<RunEvent>, Workspace, PathBuf) {
     let ws = Workspace::create(d, "Game", "Copy this game", TargetRef::None).unwrap();
-    let launcher = d.join("analyzeHeadless");
+    let launcher = d.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" });
     std::fs::write(&launcher, "").unwrap();
     let program = d.join("game.bin");
     std::fs::write(&program, b"not really a program").unwrap();
@@ -5450,6 +5464,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         taken_in_turn: Vec::new(),
         accepted_in_turn: false,
         sending_notes: None,
+        carried_notes: None,
         pending_read: Vec::new(),
         returned_notes: Arc::default(),
     };
@@ -5550,6 +5565,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             taken_in_turn: Vec::new(),
             accepted_in_turn: false,
             sending_notes: None,
+            carried_notes: None,
             pending_read: Vec::new(),
             returned_notes: Arc::default(),
         };
@@ -5772,4 +5788,52 @@ fn build_detach_and_api_chat_keep_build_investigations_isolated() {
         "chat targeting project B keeps B's investigation attached"
     );
     assert!(journal_text(&ws_b.investigation_dir()).contains("Keep in project B"), "project B chat writes into B's journal");
+}
+
+#[test]
+fn pausing_a_turn_keeps_a_failed_note_return_visible() {
+    for copying in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(directory.path(), "Paused return", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        let id = run.add_note("Keep the unreceived request".into(), "Keep this request".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+        deliver_added(&mut worker, &mut ws, &added);
+        drop(added);
+        assert_eq!(worker.taken_in_turn.iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
+
+        // Pause after an accepted empty turn returns its notes. A copy can prevent that
+        // return from reaching disk, although the current window still owns the notes.
+        let copy = copying.then(|| ws.identity().unwrap().reserve_exclusive().unwrap());
+        let error = worker.give_back_taken(&ws, ToolError::cancelled());
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(error.message.contains("could not be saved for a restart"), copying);
+        drop(copy);
+        let (ok, message, paused) = run_outcome(Ok(Err(error)), &mut ws);
+        assert!(!ok && paused);
+        worker.emit(RunEvent::Finished { ok, message: message.clone(), paused });
+
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert_eq!(saved.manifest.status, Status::Stopped);
+        let feed = run.feed.lock().unwrap().items().to_vec();
+        assert!(matches!(feed.last(), Some(feed::FeedItem::Paused)));
+        let warnings: Vec<_> = feed
+            .iter()
+            .filter_map(|item| match item {
+                feed::FeedItem::Error { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        if copying {
+            assert!(message.contains("could not be saved for a restart") && message.contains("Keep this window open"), "{message}");
+            assert_eq!(saved.manifest.note, message, "the saved paused status keeps the recovery warning");
+            assert_eq!(warnings, [&message], "the completion feed must show the warning as well as Pause");
+        } else {
+            assert_eq!(message, "Paused.");
+            assert_eq!(saved.manifest.note, "Paused. Send a message to continue.");
+            assert!(warnings.is_empty(), "a durable return keeps an ordinary Pause quiet");
+        }
+        assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [id], "both paths retain the request in the current window");
+    }
 }

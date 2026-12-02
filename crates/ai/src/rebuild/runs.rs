@@ -112,8 +112,7 @@ impl RunSet {
         }
         let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
         if self.active() < self.limit && self.queue.is_empty() {
-            let run = (self.starter)(hub, ws.clone(), opts)?;
-            queued_request::finished(&ws, saved.as_ref());
+            let run = queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))?;
             self.runs.insert(root, run);
             return Ok((Started::Running, adopted));
         }
@@ -149,10 +148,11 @@ impl RunSet {
             let root = ws.root.clone();
             let mut keep = ws.clone();
             let saved = queued_request::QueuedRequest::from_options(&opts);
-            let started = refreshed.and_then(|()| queued_request::validate(&ws)).and_then(|()| (self.starter)(hub, ws, opts));
+            let started = refreshed
+                .and_then(|()| queued_request::validate(&ws))
+                .and_then(|()| queued_request::start(&keep, saved.as_ref(), || (self.starter)(hub, ws, opts)));
             match started {
                 Ok(run) => {
-                    queued_request::finished(&keep, saved.as_ref());
                     self.runs.insert(root, run);
                 }
                 Err(e) => {
@@ -261,25 +261,59 @@ fn run_key(root: &Path) -> PathBuf {
 }
 
 fn include_pending_notes(opts: &mut RunOptions, pending: &[Note], explicit: bool, displayed: &[notes::Carried]) -> Option<feed::UserItem> {
-    let pending: Vec<_> = pending.iter().filter(|note| !opts.carried_notes.contains(&notes::Carried::from(*note))).collect();
+    let mut pending: Vec<_> = pending.iter().filter(|note| !opts.carried_notes.contains(&notes::Carried::from(*note))).collect();
     if pending.is_empty() {
         return None;
     }
+    // Continue can combine an older queued request with newer notes, or a request saved by
+    // another window after those notes. Preserve that chronology; a new explicit request wins.
+    pending.sort_by_key(|note| note.added);
+    let request_position = if explicit { pending.len() } else { pending.partition_point(|note| note.added <= opts.asked) };
     if !explicit {
         let saved_time = opts.message.as_ref().map(|_| opts.asked);
         opts.asked = pending.iter().map(|note| note.added).chain(saved_time).max().unwrap_or(opts.asked);
     }
-    let visible: Vec<_> = pending.iter().filter(|note| !displayed.contains(&notes::Carried::from(**note))).collect();
-    let mut display = opts.feed_display.clone().unwrap_or_else(|| RequestDisplay { shown: opts.shown.clone(), pictures: opts.shown_pictures.clone() });
-    let shown: Vec<_> = visible.iter().map(|note| note.shown.clone()).chain(display.shown).collect();
-    display.shown = (!shown.is_empty()).then(|| shown.join("\n\n"));
-    display.pictures = visible.iter().flat_map(|note| note.pictures.clone()).chain(display.pictures).collect();
-    opts.feed_display = Some(display);
-    let join = |part: fn(&Note) -> &str, last: Option<String>| pending.iter().map(|note| part(note).to_owned()).chain(last).collect::<Vec<_>>().join("\n\n");
-    opts.message = Some(join(|note| &note.text, opts.message.take()));
-    opts.shown = Some(join(|note| &note.shown, opts.shown.take()));
-    opts.shown_pictures = pending.iter().flat_map(|note| note.pictures.clone()).chain(std::mem::take(&mut opts.shown_pictures)).collect();
-    opts.carried_notes.extend(pending.into_iter().map(notes::Carried::from));
+    let message = opts.message.take();
+    let shown = opts.shown.take();
+    let pictures = std::mem::take(&mut opts.shown_pictures);
+    let display = opts.feed_display.take().unwrap_or_else(|| RequestDisplay { shown: shown.clone(), pictures: pictures.clone() });
+    // Settings normally use the message when it has no separate shown text. Keep that
+    // fallback without making a deliberately hidden request appear in the feed.
+    let settings = shown.or_else(|| message.clone());
+    let mut ordered: Vec<_> = pending.into_iter().map(Some).collect();
+    ordered.insert(request_position, None);
+    let join = |part: fn(&Note) -> &str, original: Option<&str>| {
+        ordered
+            .iter()
+            .filter_map(|note| match note {
+                Some(note) => Some(part(note)),
+                None => original,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    opts.message = Some(join(|note| &note.text, message.as_deref()));
+    opts.shown = Some(join(|note| &note.shown, settings.as_deref()));
+    opts.shown_pictures = ordered.iter().flat_map(|note| note.map_or_else(|| pictures.clone(), |note| note.pictures.clone())).collect();
+    let visible = |note: &Note| !displayed.contains(&notes::Carried::from(note));
+    let shown: Vec<_> = ordered
+        .iter()
+        .filter_map(|note| match note {
+            Some(note) if visible(note) => Some(note.shown.as_str()),
+            None => display.shown.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let pictures = ordered
+        .iter()
+        .flat_map(|note| match note {
+            Some(note) if visible(note) => note.pictures.clone(),
+            None if display.shown.is_some() => display.pictures.clone(),
+            _ => Vec::new(),
+        })
+        .collect();
+    opts.feed_display = Some(RequestDisplay { shown: (!shown.is_empty()).then(|| shown.join("\n\n")), pictures });
+    opts.carried_notes.extend(ordered.into_iter().flatten().map(notes::Carried::from));
     opts.feed_user()
 }
 
@@ -346,6 +380,88 @@ mod tests {
         })
     }
 
+    fn retained_note(id: u64, seconds: u64, text: &str) -> Note {
+        Note {
+            id,
+            text: text.into(),
+            shown: text.into(),
+            pictures: vec![PathBuf::from(format!("attachments/note-{id}.png"))],
+            questions: Vec::new(),
+            added: std::time::UNIX_EPOCH + Duration::from_secs(seconds),
+        }
+    }
+
+    fn recorded_language(opts: &RunOptions) -> Option<craft_anything_engine::workspace::WebsiteLanguage> {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(directory.path(), "Site", "Build this website", TargetRef::None).unwrap();
+        opts.kinds.get("website").unwrap().record_requests(&mut ws, &[opts.shown.as_deref().unwrap()]).unwrap();
+        Workspace::open(&ws.root).unwrap().manifest.website_language
+    }
+
+    #[test]
+    fn a_hidden_explicit_request_keeps_its_settings_when_retained_notes_are_added() {
+        use craft_anything_engine::workspace::WebsiteLanguage;
+
+        for already_displayed in [false, true] {
+            let note = retained_note(7, 10, "Keep the header blue");
+            let displayed = if already_displayed { vec![notes::Carried::from(&note)] } else { Vec::new() };
+            let mut opts = RunOptions {
+                message: Some("Translate the site into German".into()),
+                shown_pictures: vec![PathBuf::from("attachments/hidden-request.png")],
+                ..Default::default()
+            };
+            let visible = include_pending_notes(&mut opts, std::slice::from_ref(&note), true, &displayed);
+            assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: "de".into() }));
+            assert!(opts.message.as_deref().unwrap().contains("Translate the site into German"));
+            if already_displayed {
+                assert!(visible.is_none(), "an already displayed note cannot reveal a deliberately hidden request");
+            } else {
+                let visible = visible.unwrap();
+                assert_eq!(visible.text(), note.shown);
+                assert_eq!(visible.pictures(), note.pictures, "the hidden request's attachments stay out of the feed too");
+            }
+        }
+    }
+
+    #[test]
+    fn continuing_a_saved_request_applies_the_latest_instruction() {
+        use craft_anything_engine::workspace::WebsiteLanguage;
+
+        let notes = [retained_note(7, 10, "Translate the site into Italian"), retained_note(8, 30, "Translate the site into German")];
+        // A saved request can be older than the retained note, or newer because another window
+        // saved it later. Both prompt and settings follow the original request times.
+        for (seconds, expected, order) in [(20, "de", [7, 9, 8]), (40, "fr", [7, 8, 9])] {
+            let asked = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+            let mut opts = RunOptions {
+                message: Some("Rebuild this website in French".into()),
+                shown: Some("Rebuild this website in French".into()),
+                shown_pictures: vec![PathBuf::from("attachments/note-9.png")],
+                asked,
+                ..Default::default()
+            };
+            let visible = include_pending_notes(&mut opts, &notes, false, &[]).unwrap();
+            assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: expected.into() }));
+            assert_eq!(opts.message.as_deref(), opts.shown.as_deref(), "the builder receives the same instruction order as the settings handler");
+            let pictures: Vec<_> = order.map(|id| PathBuf::from(format!("attachments/note-{id}.png"))).into();
+            assert_eq!(visible.pictures(), pictures);
+            assert_eq!(opts.shown_pictures, pictures);
+            assert_eq!(visible.text(), opts.shown.as_deref().unwrap());
+            assert_eq!(opts.asked, asked.max(notes[1].added), "resuming cannot turn old instructions into a newly dated request");
+        }
+    }
+
+    #[test]
+    fn a_new_explicit_request_still_follows_all_retained_notes() {
+        use craft_anything_engine::workspace::WebsiteLanguage;
+
+        let notes = [retained_note(7, 10, "Translate the site into Italian"), retained_note(8, 30, "Translate the site into German")];
+        let mut opts =
+            RunOptions { message: Some("Rebuild this website in French".into()), shown: Some("Rebuild this website in French".into()), ..Default::default() };
+        include_pending_notes(&mut opts, &notes, true, &[]);
+        assert_eq!(recorded_language(&opts), Some(WebsiteLanguage::Requested { tag: "fr".into() }));
+        assert!(opts.message.as_deref().unwrap().ends_with("Rebuild this website in French"));
+    }
+
     #[test]
     fn a_queued_request_survives_shutdown_and_an_abruptly_lost_queue() {
         for stopped in [false, true] {
@@ -400,13 +516,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
         let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let b_root = b.identity().unwrap().root().to_path_buf();
         let hub = hub();
         let fake = StandIns::new().failing("B");
         let mut set = RunSet::new(1).with_starter(fake.starter());
         set.start(&hub, a.clone(), RunOptions::default()).unwrap();
         set.start(&hub, b.clone(), RunOptions { message: Some("Retry this request".into()), ..RunOptions::default() }).unwrap();
         fake.finish(&a.root);
-        assert!(set.poll(&hub).iter().any(|(root, e)| root == &b.root && matches!(e, RunEvent::Finished { ok: false, .. })));
+        assert!(set.poll(&hub).iter().any(|(root, e)| root == &b_root && matches!(e, RunEvent::Finished { ok: false, .. })));
         drop(set);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut reopened = RunSet::new(1).with_starter(remembering_requests(seen.clone()));
@@ -423,6 +540,9 @@ mod tests {
             let blocker = Workspace::create(d.path(), "Blocker", "A game", TargetRef::None).unwrap();
             let queued = Workspace::create(d.path(), "Queued", "A game", TargetRef::None).unwrap();
             let next = Workspace::create(d.path(), "Next", "A game", TargetRef::None).unwrap();
+            let blocker_root = blocker.identity().unwrap().root().to_path_buf();
+            let queued_root = queued.identity().unwrap().root().to_path_buf();
+            let next_root = next.identity().unwrap().root().to_path_buf();
             let hub = hub();
             let fake = StandIns::new();
             let mut set = RunSet::new(1).with_starter(fake.starter());
@@ -442,11 +562,11 @@ mod tests {
             let events = set.poll(&hub);
             assert!(
                 events.iter().any(|(root, event)| {
-                    root == &queued.root && matches!(event, RunEvent::Finished { ok: false, message, paused: false } if message.contains("queued request"))
+                    root == &queued_root && matches!(event, RunEvent::Finished { ok: false, message, paused: false } if message.contains("queued request"))
                 }),
                 "{case}: the existing failed-start path must report the record error"
             );
-            assert_eq!(fake.started(), [blocker.root.clone(), next.root.clone()], "{case}: the unreadable request must not reach the starter");
+            assert_eq!(fake.started(), [blocker_root, next_root], "{case}: the unreadable request must not reach the starter");
             assert!(set.get(&queued.root).is_none() && set.position(&queued.root).is_none());
             assert_eq!(Workspace::open(&queued.root).unwrap().manifest.status, Status::NeedsYou);
             if let Some(contents) = contents {
@@ -559,6 +679,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
         let (a, b, c) = (ws("A"), ws("B"), ws("C"));
+        let a_root = a.identity().unwrap().root().to_path_buf();
+        let b_root = b.identity().unwrap().root().to_path_buf();
+        let c_root = c.identity().unwrap().root().to_path_buf();
         let fake = StandIns::new();
         let hub = hub();
         let mut set = RunSet::new(2).with_starter(fake.starter());
@@ -572,8 +695,8 @@ mod tests {
         // A finishes: its event is reported under its folder, and C takes its place.
         fake.finish(&a.root);
         let events = set.poll(&hub);
-        assert_eq!(events, [(a.root.clone(), RunEvent::Finished { ok: true, message: "Done.".into(), paused: false })]);
-        assert_eq!(fake.started(), [a.root.clone(), b.root.clone(), c.root.clone()]);
+        assert_eq!(events, [(a_root.clone(), RunEvent::Finished { ok: true, message: "Done.".into(), paused: false })]);
+        assert_eq!(fake.started(), [a_root, b_root, c_root]);
         assert!(set.is_running(&c.root) && !set.is_running(&a.root) && set.get(&a.root).is_some(), "a finished run is kept");
         // A can build again, and waits behind the two working.
         assert_eq!(set.start(&hub, a.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
@@ -584,12 +707,47 @@ mod tests {
         assert!(set.position(&a.root).is_none());
     }
 
+    #[test]
+    fn stand_in_events_through_another_path_keep_canonical_run_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Project", "Make it", TargetRef::None).unwrap();
+        let next = Workspace::create(directory.path(), "Next", "Another project", TargetRef::None).unwrap();
+        let root = ws.identity().unwrap().root().to_path_buf();
+        let next_root = next.identity().unwrap().root().to_path_buf();
+        let bridge = directory.path().join("bridge");
+        std::fs::create_dir(&bridge).unwrap();
+        let alias = bridge.join("..").join(ws.root.strip_prefix(directory.path()).unwrap());
+        assert_ne!(alias, root, "the test must use a distinct path spelling on every platform");
+        assert_eq!(std::fs::canonicalize(&alias).unwrap(), root);
+        let aliased = Workspace::open(&alias).unwrap();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        assert_eq!(set.start(&hub, aliased, RunOptions::default()).unwrap(), Started::Running);
+        assert_eq!(set.start(&hub, next.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        assert_eq!(fake.started(), [root.clone()]);
+
+        let update = RunEvent::Step { step: Step::Build, text: "An update through the displayed path".into() };
+        assert!(fake.send(&alias, update.clone()), "the alias must address the stand-in's canonical key");
+        assert_eq!(set.poll(&hub), [(root.clone(), update)]);
+        assert!(fake.finish(&alias));
+        assert_eq!(set.poll(&hub), [(root.clone(), RunEvent::Finished { ok: true, message: "Done.".into(), paused: false })]);
+        assert_eq!(fake.started(), [root, next_root.clone()], "the queued project starts after the aliased run finishes");
+        assert!(set.is_running(&next.root));
+
+        assert!(fake.finish(&next_root), "the direct canonical lookup still works");
+        assert_eq!(set.poll(&hub), [(next_root, RunEvent::Finished { ok: true, message: "Done.".into(), paused: false })]);
+        assert!(!set.any_busy());
+    }
+
     /// #943 review: a place that came free before the queue moved goes to the run waiting first.
     #[test]
     fn a_new_run_waits_behind_one_already_queued() {
         let d = tempfile::tempdir().unwrap();
         let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
         let (a, c, e) = (ws("A"), ws("C"), ws("E"));
+        let a_root = a.identity().unwrap().root().to_path_buf();
+        let c_root = c.identity().unwrap().root().to_path_buf();
         let fake = StandIns::new();
         let hub = hub();
         let mut set = RunSet::new(1).with_starter(fake.starter());
@@ -599,7 +757,7 @@ mod tests {
         assert_eq!(set.active(), 0, "A's place is free before anyone polls");
         assert_eq!(set.start(&hub, e.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 2 });
         set.poll(&hub);
-        assert_eq!(fake.started(), [a.root.clone(), c.root.clone()], "C goes first");
+        assert_eq!(fake.started(), [a_root, c_root], "C goes first");
         set.stop_all();
     }
 
@@ -608,6 +766,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
         let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let b_root = b.identity().unwrap().root().to_path_buf();
         let fake = StandIns::new().failing("B");
         let hub = hub();
         let mut set = RunSet::new(1).with_starter(fake.starter());
@@ -615,7 +774,7 @@ mod tests {
         assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
         fake.finish(&a.root);
         let events = set.poll(&hub);
-        assert!(events.contains(&(b.root.clone(), RunEvent::Finished { ok: false, message: "No coding agent.".into(), paused: false })), "{events:?}");
+        assert!(events.contains(&(b_root, RunEvent::Finished { ok: false, message: "No coding agent.".into(), paused: false })), "{events:?}");
         assert!(!set.any_busy());
         assert_eq!(Workspace::open(&b.root).unwrap().manifest.status, Status::NeedsYou);
     }
@@ -625,6 +784,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let running = Workspace::create(directory.path(), "Running", "Hold the slot", TargetRef::None).unwrap();
         let queued = Workspace::create(directory.path(), "Queued", "Original project", TargetRef::None).unwrap();
+        let running_root = running.identity().unwrap().root().to_path_buf();
+        let queued_root = queued.identity().unwrap().root().to_path_buf();
         let fake = StandIns::new();
         let hub = hub();
         let mut set = RunSet::new(1).with_starter(fake.starter());
@@ -638,9 +799,9 @@ mod tests {
         let manifest = std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
         fake.finish(&running.root);
         let events = set.poll(&hub);
-        assert_eq!(fake.started(), [running.root], "the old queued task must not reach a starter with a replacement's identity");
+        assert_eq!(fake.started(), [running_root], "the old queued task must not reach a starter with a replacement's identity");
         assert!(events.iter().any(
-            |(root, event)| root == &queued.root && matches!(event, RunEvent::Finished { ok: false, message, .. } if message.contains("deleted, replaced"))
+            |(root, event)| root == &queued_root && matches!(event, RunEvent::Finished { ok: false, message, .. } if message.contains("deleted, replaced"))
         ));
         assert_eq!(set.position(&queued.root), None);
         assert_eq!(std::fs::read(replacement.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
@@ -651,6 +812,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
         let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let a_root = a.identity().unwrap().root().to_path_buf();
+        let b_root = b.identity().unwrap().root().to_path_buf();
         let fake = StandIns::new();
         let hub = hub();
         let settings_path = hub.engine.session().config_dir().join("config.toml");
@@ -668,7 +831,7 @@ mod tests {
         while set.lock().unwrap().watched && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(fake.started(), [a.root.clone(), b.root.clone()], "one thread started B once");
+        assert_eq!(fake.started(), [a_root, b_root], "one thread started B once");
         let s = set.lock().unwrap();
         assert!(s.is_running(&b.root) && s.waiting() == 0 && !s.watched);
     }

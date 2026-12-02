@@ -10,9 +10,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "inbox/queued-request.json";
+const LOCK: &str = "inbox/queued-request.lock";
+const STARTED: &str = "inbox/queued-request-starts";
 const VERSION: u32 = 4;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const STEPS: &[versioned::Step<Value>] = &[v1_to_v2, v2_to_v3, v3_to_v4];
@@ -114,16 +116,114 @@ fn load(ws: &Workspace) -> Result<Option<QueuedRequest>, ToolError> {
     Ok(Some(saved))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartReceipt {
+    version: u32,
+    snapshot: String,
+}
+
+fn snapshot(saved: &QueuedRequest) -> Result<String, ToolError> {
+    let value = serde_json::to_value(saved).map_err(|error| ToolError::internal(error.to_string()))?;
+    Ok(craft_anything_evidence::sha256_hex(craft_anything_evidence::canonical_json(&value).as_bytes()))
+}
+
+fn receipt_path(ws: &Workspace, saved: &QueuedRequest) -> Result<PathBuf, ToolError> {
+    Ok(ws.root.join(STARTED).join(format!("{}.json", snapshot(saved)?)))
+}
+
+fn has_started(ws: &Workspace, saved: &QueuedRequest) -> Result<bool, ToolError> {
+    let identity = ws.identity()?;
+    identity.check_read(&ws.root)?;
+    match std::fs::symlink_metadata(ws.root.join(STARTED)) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(unreadable("its start receipts are not in a regular directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            identity.check_read(&ws.root)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(unreadable(format!("its start receipt directory could not be read: {error}"))),
+    }
+    let path = receipt_path(ws, saved)?;
+    let bytes = match read_file_capped(&path, 4096) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if error.code == ErrorCode::NotFound && std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            identity.check_read(&ws.root)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(unreadable(format!("its start receipt could not be read: {}", error.message))),
+    };
+    identity.check_read(&ws.root)?;
+    let receipt: StartReceipt = serde_json::from_slice(&bytes).map_err(unreadable)?;
+    if receipt.version != 1 {
+        return Err(ToolError::unsupported("The queued request's start receipt uses an unsupported version and is left unchanged.")
+            .with_remediation("Update Craft Anything before continuing this request."));
+    }
+    if receipt.snapshot != snapshot(saved)? {
+        return Err(unreadable("its start receipt names another request"));
+    }
+    Ok(true)
+}
+
+fn regular_directory(path: &std::path::Path) -> Result<(), ToolError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(ToolError::io(path.display(), error)),
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| ToolError::io(path.display(), error))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid(format!("{} is not a regular queued-request directory.", path.display())));
+    }
+    Ok(())
+}
+
+/// A shared lifecycle reservation excludes copy/delete; this stable lock also serializes
+/// queue writers in different windows. Never remove or replace the coordination file.
+fn with_request_lock<T>(ws: &Workspace, action: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    let _project = ws.reserve()?;
+    regular_directory(&ws.inbox_dir())?;
+    let path = ws.root.join(LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let since = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if since.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another window is updating this project's queued request.")
+                    .with_remediation("Keep the request and retry after that update finishes."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+    action()
+}
+
 /// Check the current backup without replacing a queued run's options or cleanup identity.
 /// An absent record is fine; malformed, newer or unreadable records still stop a start.
 pub(super) fn validate(ws: &Workspace) -> Result<(), ToolError> {
-    load(ws).map(|_| ())
+    if let Some(saved) = load(ws)? {
+        has_started(ws, &saved)?;
+    }
+    Ok(())
 }
 
 /// Restore before deciding whether the run needs Study or a queued build slot. A new explicit
 /// message takes precedence, but an unreadable older request is never silently discarded.
 pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<QueuedRequest>, ToolError> {
     let saved = load(ws)?;
+    if let Some(saved) = &saved
+        && has_started(ws, saved)?
+    {
+        // A cleanup delayed by copying does not turn a started request back into a queue.
+        // Do not return this old snapshot to a genuinely new explicit request either.
+        return Ok(None);
+    }
     if opts.message.is_none()
         && let Some(saved) = &saved
     {
@@ -138,26 +238,72 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
 }
 
 pub(super) fn save(ws: &Workspace, opts: &RunOptions) -> Result<(), ToolError> {
-    let _project = ws.reserve()?;
     let Some(saved) = QueuedRequest::from_options(opts) else { return Ok(()) };
-    // A newer or broken record may have appeared since the caller read it.
-    let _ = load(ws)?;
     let bytes = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
             .with_remediation("Shorten the request or attach its material as files."));
     }
-    let path = ws.root.join(FILE);
-    std::fs::create_dir_all(ws.inbox_dir()).map_err(|e| ToolError::io(ws.inbox_dir().display(), e))?;
-    write_atomic(&path, &bytes)
+    with_request_lock(ws, || {
+        // A newer or broken record may have appeared since the caller read it.
+        validate(ws)?;
+        if has_started(ws, &saved)? {
+            return Err(already_started());
+        }
+        write_atomic(&ws.root.join(FILE), &bytes)
+    })
 }
 
-/// The worker has started and owns the request. A later request or an unreadable record stays;
-/// failure to remove this backup is reported, since a later Continue could offer it again.
-pub(super) fn finished(ws: &Workspace, saved: Option<&QueuedRequest>) {
-    let Some(saved) = saved else { return };
-    let remove = || -> Result<(), ToolError> {
-        let _project = ws.reserve()?;
+fn already_started() -> ToolError {
+    ToolError::new(ErrorCode::FileChanged, "This saved request has already started in another run.")
+        .with_remediation("Read that run's conversation before sending a new request.")
+}
+
+/// Claim the exact saved snapshot durably before a starter can launch its worker. A receipt
+/// survives successful cleanup, so a second reader of the old snapshot cannot start it again.
+/// A later snapshot remains independent, including when an older in-memory queue starts first.
+pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    let Some(saved) = saved else { return starter() };
+    with_request_lock(ws, || {
+        validate(ws)?;
+        if has_started(ws, saved)? {
+            return Err(already_started());
+        }
+        regular_directory(&ws.root.join(STARTED))?;
+        let receipt = StartReceipt { version: 1, snapshot: snapshot(saved)? };
+        let bytes = serde_json::to_vec(&receipt).map_err(|error| ToolError::internal(error.to_string()))?;
+        write_atomic(&receipt_path(ws, saved)?, &bytes)
+    })?;
+    match starter() {
+        Ok(run) => {
+            finished(ws, saved);
+            Ok(run)
+        }
+        Err(mut error) => {
+            let restored = with_request_lock(ws, || {
+                if has_started(ws, saved)? {
+                    let path = receipt_path(ws, saved)?;
+                    std::fs::remove_file(&path).map_err(|error| ToolError::io(path.display(), error))?;
+                }
+                Ok(())
+            });
+            if let Err(restore) = restored {
+                error.message = format!(
+                    "{} The saved request's start marker could not be removed, so it will not be offered automatically: {}",
+                    error.message, restore.message
+                );
+                error.remediation =
+                    Some("Keep the saved request and check its start receipt after the project operation or storage problem is resolved.".into());
+            }
+            Err(error)
+        }
+    }
+}
+
+/// The durable start receipt already prevents replay. Cleanup can be delayed without changing
+/// that guarantee, and a comparison under the queue lock cannot remove a later request.
+fn finished(ws: &Workspace, saved: &QueuedRequest) {
+    let remove = with_request_lock(ws, || {
         if load(ws)?.as_ref() == Some(saved) {
             let path = ws.root.join(FILE);
             match std::fs::remove_file(&path) {
@@ -167,9 +313,9 @@ pub(super) fn finished(ws: &Workspace, saved: Option<&QueuedRequest>) {
             }
         }
         Ok(())
-    };
-    if let Err(e) = remove() {
-        log::warn!("The build started, but its queued request couldn't be cleared and may be offered again: {}", e.message);
+    });
+    if let Err(e) = remove {
+        log::warn!("The build started, but its queued backup couldn't be cleared. Its start receipt prevents automatic replay: {}", e.message);
     }
 }
 
@@ -273,20 +419,182 @@ mod tests {
         let saved = restore(&ws, &mut opts).unwrap();
         assert_eq!(opts.message.as_deref(), Some("New request"));
         assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before, "reading is not consumption");
-        finished(&ws, saved.as_ref());
+        start(&ws, saved.as_ref(), || Ok(())).unwrap();
         assert!(!ws.root.join(FILE).exists(), "a successful explicit replacement retires the old request");
     }
 
     #[test]
     fn finishing_an_older_start_keeps_a_later_request() {
+        for during_start in [false, true] {
+            for fails in [false, true] {
+                let (_dir, ws) = project();
+                save(&ws, &request("Earlier request")).unwrap();
+                let saved = restore(&ws, &mut RunOptions::default()).unwrap();
+                if !during_start {
+                    save(&ws, &request("Later request")).unwrap();
+                }
+                let result: Result<(), _> = start(&ws, saved.as_ref(), || {
+                    if during_start {
+                        save(&ws, &request("Later request")).unwrap();
+                    }
+                    if fails { Err(ToolError::invalid("The starter refused.")) } else { Ok(()) }
+                });
+                assert_eq!(result.is_err(), fails);
+                let mut next = RunOptions::default();
+                restore(&ws, &mut next).unwrap();
+                assert_eq!(next.message.as_deref(), Some("Later request"), "neither success cleanup nor failure rollback may remove the later snapshot");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_delaying_cleanup_cannot_make_a_started_request_replayable() {
         let (_dir, ws) = project();
-        save(&ws, &request("Earlier request")).unwrap();
-        let saved = restore(&ws, &mut RunOptions::default()).unwrap();
-        save(&ws, &request("Later request")).unwrap();
-        finished(&ws, saved.as_ref());
+        save(&ws, &request("Start only once")).unwrap();
+        let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+        let before = std::fs::read(ws.root.join(FILE)).unwrap();
+        let mut copy = None;
+
+        start(&ws, Some(&saved), || {
+            copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before, "the copy held off cleanup after the starter succeeded");
+        drop(copy);
+        let mut restored = RunOptions::default();
+        assert!(restore(&ws, &mut restored).unwrap().is_none());
+        assert!(restored.message.is_none(), "a residual backup is not a second queued request");
+        assert_eq!(start::<()>(&ws, Some(&saved), || panic!("the stale reader cannot start twice")).unwrap_err().code, ErrorCode::FileChanged);
+        let mut fresh = request("A genuinely new explicit request");
+        assert!(restore(&ws, &mut fresh).unwrap().is_none(), "the old receipt does not claim the new explicit request");
+        start(&ws, None, || Ok(())).unwrap();
+        save(&ws, &fresh).unwrap();
         let mut next = RunOptions::default();
         restore(&ws, &mut next).unwrap();
-        assert_eq!(next.message.as_deref(), Some("Later request"));
+        assert_eq!(next.message, fresh.message);
+    }
+
+    #[test]
+    fn two_readers_of_one_saved_snapshot_start_it_once() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (_dir, ws) = project();
+        save(&ws, &request("One saved request")).unwrap();
+        let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+        let ready = Arc::new(Barrier::new(2));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let ready = ready.clone();
+                    let starts = starts.clone();
+                    let saved = &saved;
+                    let ws = &ws;
+                    scope.spawn(move || {
+                        ready.wait();
+                        start(ws, Some(saved), || {
+                            starts.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.into_iter().find_map(Result::err).unwrap().code, ErrorCode::FileChanged);
+        assert!(!ws.root.join(FILE).exists());
+        assert_eq!(start::<()>(&ws, Some(&saved), || panic!("cleanup cannot reopen the old claim")).unwrap_err().code, ErrorCode::FileChanged);
+    }
+
+    #[test]
+    fn a_confirmed_start_failure_restores_its_snapshot_or_reports_the_retained_marker() {
+        for blocked in [false, true] {
+            let (_dir, ws) = project();
+            save(&ws, &request("Keep the refused start")).unwrap();
+            let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+            let before = std::fs::read(ws.root.join(FILE)).unwrap();
+            let mut copy = None;
+            let result: Result<(), _> = start(&ws, Some(&saved), || {
+                if blocked {
+                    copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+                }
+                Err(ToolError::new(ErrorCode::ProgramFailed, "The starter refused this request."))
+            });
+            let error = result.unwrap_err();
+            drop(copy);
+            assert_eq!(error.code, ErrorCode::ProgramFailed);
+            assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
+            let mut next = RunOptions::default();
+            let restored = restore(&ws, &mut next).unwrap();
+            if blocked {
+                assert!(error.message.contains("start marker could not be removed"), "{}", error.message);
+                assert!(error.remediation.as_deref().unwrap().contains("start receipt"));
+                assert!(restored.is_none() && next.message.is_none(), "an uncertain rollback remains fail-closed");
+            } else {
+                assert_eq!(error.message, "The starter refused this request.");
+                assert_eq!(restored, Some(saved.clone()));
+                assert_eq!(next.message.as_deref(), Some("Keep the refused start"));
+                start(&ws, Some(&saved), || Ok(())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_start_receipts_block_replay_and_replacement() {
+        for receipt in ["{broken", r#"{"version":2,"snapshot":"unknown"}"#, r#"{"version":1,"snapshot":"another request"}"#] {
+            let (_dir, ws) = project();
+            save(&ws, &request("Preserve the original snapshot")).unwrap();
+            let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+            let before = std::fs::read(ws.root.join(FILE)).unwrap();
+            regular_directory(&ws.root.join(STARTED)).unwrap();
+            let path = receipt_path(&ws, &saved).unwrap();
+            std::fs::write(&path, receipt).unwrap();
+            assert!(restore(&ws, &mut RunOptions::default()).is_err());
+            assert!(save(&ws, &request("A different new snapshot")).is_err());
+            assert!(start::<()>(&ws, Some(&saved), || panic!("an unknown receipt cannot be treated as absent")).is_err());
+            assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), receipt);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(restore(&ws, &mut RunOptions::default()).is_err());
+            assert!(save(&ws, &request("Do not replace a non-file receipt")).is_err());
+            assert!(path.is_dir());
+        }
+
+        let (_dir, ws) = project();
+        save(&ws, &request("Keep the original request beside an invalid receipt directory")).unwrap();
+        let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+        let before = std::fs::read(ws.root.join(FILE)).unwrap();
+        let directory = ws.root.join(STARTED);
+        let refuses = || {
+            assert!(restore(&ws, &mut RunOptions::default()).is_err());
+            assert!(save(&ws, &request("Do not discard the original request")).is_err());
+            assert!(start::<()>(&ws, Some(&saved), || panic!("an invalid receipt directory cannot permit a start")).is_err());
+            assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
+        };
+        std::fs::write(&directory, "Preserve the non-directory").unwrap();
+        refuses();
+        assert_eq!(std::fs::read_to_string(&directory).unwrap(), "Preserve the non-directory");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&directory).unwrap();
+            for exists in [false, true] {
+                let target = ws.root.join(if exists { "other-receipts" } else { "missing-receipts" });
+                if exists {
+                    std::fs::create_dir(&target).unwrap();
+                }
+                std::os::unix::fs::symlink(&target, &directory).unwrap();
+                refuses();
+                assert_eq!(std::fs::read_link(&directory).unwrap(), target);
+                std::fs::remove_file(&directory).unwrap();
+            }
+        }
     }
 
     #[test]

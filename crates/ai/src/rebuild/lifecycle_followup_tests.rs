@@ -1073,7 +1073,7 @@ fn local_acceptance_and_durable_receipts_share_the_copy_reservation() {
         let mut ws = Workspace::create(dir.path(), "Acceptance", "Build it", TargetRef::None).unwrap();
         let run = bare_run(&ws);
         let first = run.add_note("The first request".into(), "First".into(), Vec::new());
-        run.add_note("The second request".into(), "Second".into(), Vec::new());
+        let second = run.add_note("The second request".into(), "Second".into(), Vec::new());
         let mut worker = notes_worker(&ws, &run);
         let (tx, events) = std::sync::mpsc::channel();
         worker.tx = tx;
@@ -1095,9 +1095,197 @@ fn local_acceptance_and_durable_receipts_share_the_copy_reservation() {
         if damaged {
             assert!(notes::recover(&note_dir, &[]).is_err(), "an uncertain accepted handoff must require reconciliation");
             assert!(note_dir.join(format!("{first}.sending.json")).is_file(), "the potentially accepted request remains durable");
+            assert!(!note_dir.join(format!("{second}.sending.json")).exists(), "a failed first receipt must not skip the next accepted note's receipt");
         }
         assert_eq!(events.try_iter().filter(|event| matches!(event, RunEvent::Note { .. })).count(), 2);
     }
+}
+
+#[test]
+fn carried_notes_survive_a_real_workers_preflight_or_first_submission_refusal() {
+    use crate::agent::tests::mailbox_conversation;
+
+    struct RefusingAdapter {
+        preflight: bool,
+        submissions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::cli_agents::AgentAdapter for RefusingAdapter {
+        fn ids(&self) -> &'static [&'static str] {
+            &["carried-refusal"]
+        }
+        fn args(&self, _: &crate::cli_agents::ArgsCx) -> Vec<String> {
+            panic!("a locally refused submission must not launch the agent")
+        }
+        fn check_tool_server(&self, _: &CancelToken) -> Result<(), ToolError> {
+            if self.preflight { Err(ToolError::invalid("The fixture refused preflight.")) } else { Ok(()) }
+        }
+        fn validate_model(&self, _: &crate::BackendConfig, _: &crate::BackendOptions, _: Option<&Path>, _: &crate::model::Stop) -> Result<(), ToolError> {
+            self.submissions.fetch_add(1, Ordering::SeqCst);
+            Err(ToolError::invalid("The fixture refused its first submission."))
+        }
+    }
+    struct RefusalKind;
+    impl TargetKind for RefusalKind {
+        fn id(&self) -> &'static str {
+            "carried-refusal"
+        }
+        fn words(&self) -> KindWords {
+            kind("app").words()
+        }
+        fn detect(&self, _: &DetectCx) -> Option<u32> {
+            Some(u32::MAX)
+        }
+        fn default_stack(&self, _: &DetectCx) -> &'static str {
+            "Anything"
+        }
+        fn goal(&self) -> &'static str {
+            "an app"
+        }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
+            Vec::new()
+        }
+    }
+
+    for queued in [false, true] {
+        for memory_only in [false, true] {
+            for preflight in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ws = Workspace::create(dir.path(), "Carried request", "Build an app", TargetRef::None).unwrap();
+                ws.manifest.stack = "Anything".into();
+                ws.manifest.capture_deep = Some(true);
+                ws.manifest.agent_session = Some("kept-session".into());
+                ws.manifest.agent_session_by = Some("carried-refusal".into());
+                ws.save().unwrap();
+                std::fs::create_dir_all(ws.capture_dir()).unwrap();
+                std::fs::create_dir_all(ws.app_dir()).unwrap();
+                let note = Note {
+                    id: 17,
+                    text: "Keep this carried instruction".into(),
+                    shown: "The retained instruction".into(),
+                    pictures: Vec::new(),
+                    questions: Vec::new(),
+                    added: std::time::UNIX_EPOCH + Duration::from_secs(17),
+                };
+                let note_dir = notes::notes_dir(&ws.inbox_dir());
+                if !memory_only {
+                    notes::hand_over_note(&note_dir, &note, &note.text, false).unwrap();
+                }
+                let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+                let hub = AiHub::with_stores(engine, dir.path().join("settings.toml"), crate::KeyStore::file_only(dir.path().join("keys.toml")));
+                let mut config = hub.config();
+                config.upsert(crate::BackendEntry {
+                    config: crate::BackendConfig {
+                        name: "Refusing builder".into(),
+                        kind: BackendKind::AgentCli,
+                        model: "carried-refusal".into(),
+                        base_url: None,
+                        ssh_host: None,
+                        enabled: true,
+                    },
+                    options: crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), ..Default::default() },
+                });
+                hub.engine.session().settings.ai = config.to_table().unwrap();
+                let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut options = RunOptions {
+                    message: Some(note.text.clone()),
+                    shown: Some(note.shown.clone()),
+                    asked: note.added,
+                    carried_notes: vec![notes::Carried::from(&note)],
+                    ..Default::default()
+                };
+                if queued {
+                    queued_request::save(&ws, &options).unwrap();
+                    options = RunOptions::default();
+                }
+                options.backend = Some("Refusing builder".into());
+                options.adapters.register(Arc::new(RefusingAdapter { preflight, submissions: submissions.clone() }));
+                options.kinds.register(Arc::new(RefusalKind));
+                let run = RebuildRun::start(&hub, Workspace::open(&ws.root).unwrap(), options).unwrap();
+                let began = Instant::now();
+                loop {
+                    assert!(began.elapsed() < Duration::from_secs(30), "the refusing worker never finished");
+                    match run.rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                        RunEvent::Finished { ok, message, .. } => {
+                            assert!(!ok);
+                            assert!(message.contains(if preflight { "refused preflight" } else { "refused its first submission" }), "{message}");
+                            break;
+                        }
+                        RunEvent::Note { .. } => panic!("the carried request already owns the initial feed row"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(submissions.load(Ordering::SeqCst), usize::from(!preflight));
+                assert_eq!(run.try_pending_notes().unwrap().iter().map(|note| note.id).collect::<Vec<_>>(), [note.id]);
+                assert!(note_dir.join(format!("{}.prompt.json", note.id)).is_file(), "even a memory-only handoff must survive closing after refusal");
+                assert!(!note_dir.join(format!("{}.sending.json", note.id)).exists());
+                assert!(queued_request::restore(&ws, &mut RunOptions::default()).unwrap().is_none(), "starting the worker retired the queued snapshot");
+                drop(run);
+
+                // Restart from disk, with none of the earlier run's in-memory ownership.
+                let (waiting, acknowledgements) = notes::recover(&note_dir, &[]).unwrap();
+                assert!(acknowledgements.is_empty());
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0].note, notes::Carried::from(&note).note);
+                assert!(waiting[0].delivered);
+                let restarted = bare_run(&ws);
+                restarted.restore_waiting(waiting).unwrap();
+                let mut worker = notes_worker(&ws, &restarted);
+                let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+                assert_eq!(added.prompt.matches(&note.text).count(), 1, "the carried words are not appended a second time");
+                let (mut accepted, requests, output) = mailbox_conversation();
+                output
+                    .send(AgentEvent::TurnDone {
+                        backend: "fixture".into(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        tokens_unknown: false,
+                        cost_usd: None,
+                        cost_is_estimate: false,
+                    })
+                    .unwrap();
+                worker.converse_turn(&mut ws, &mut accepted, &added.prompt, false, false).unwrap();
+                assert_eq!(requests.try_recv().unwrap(), Some(added.prompt.clone()));
+                drop(added);
+                assert!(restarted.waiting().is_empty());
+                assert!(notes::recover(&note_dir, &[]).unwrap().0.is_empty(), "acceptance consumes the durable retained payload");
+                assert_eq!(feed::load(&ws).iter().filter(|item| matches!(item, feed::FeedItem::User(user) if user.text() == note.shown)).count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_extractor_turn_does_not_accept_the_carried_builder_request() {
+    use crate::agent::tests::mailbox_conversation;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Separate consumers", "Build an app", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let id = run.add_note("The builder's retained instruction".into(), "Retained instruction".into(), Vec::new());
+    let carried = notes::Carried::from(&run.waiting()[0]);
+    run.acknowledge_notes(&[id]);
+    let (waiting, _) = notes::recover(&notes::notes_dir(&ws.inbox_dir()), std::slice::from_ref(&carried)).unwrap();
+    run.restore_waiting(waiting).unwrap();
+    let mut worker = notes_worker(&ws, &run);
+    worker.hold_carried_notes(&[id]);
+    let (mut agent, requests, output) = mailbox_conversation();
+    let done = || AgentEvent::TurnDone {
+        backend: "fixture".into(),
+        input_tokens: 0,
+        output_tokens: 0,
+        tokens_unknown: false,
+        cost_usd: None,
+        cost_is_estimate: false,
+    };
+    output.send(done()).unwrap();
+    worker.converse(&mut ws, &mut agent, "Only extract the original's files").unwrap();
+    assert_eq!(requests.try_recv().unwrap().as_deref(), Some("Only extract the original's files"));
+    assert!(worker.carried_notes.is_some());
+    assert!(notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.prompt.json")).is_file());
+    output.send(done()).unwrap();
+    worker.converse_turn(&mut ws, &mut agent, &carried.note.text, false, false).unwrap();
+    assert_eq!(requests.try_recv().unwrap(), Some(carried.note.text));
+    assert!(worker.carried_notes.is_none());
+    assert!(notes::recover(&notes::notes_dir(&ws.inbox_dir()), &[]).unwrap().0.is_empty());
 }
 
 #[test]
@@ -1447,7 +1635,7 @@ fn returned_notes_keep_one_feed_row_through_the_run_set_handoff() {
             let make_set = || {
                 let mut starter = runs.starter();
                 let requests = seen.clone();
-                let root = ws.root.clone();
+                let root = ws.identity().unwrap().root().to_path_buf();
                 RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
                     if ws.root == root {
                         requests.lock().unwrap().push(opts.clone());

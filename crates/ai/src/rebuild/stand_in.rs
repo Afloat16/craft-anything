@@ -85,8 +85,9 @@ impl StandIns {
     /// The project's latest run reports `e` (kept in its feed too). A `Finished` ends it.
     /// False when no run was started for it.
     pub fn send(&self, root: &Path, e: RunEvent) -> bool {
+        let canonical = std::fs::canonicalize(root).ok();
         let all = self.started.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(h) = all.iter().rev().find(|h| h.root == root) else { return false };
+        let Some(h) = all.iter().rev().find(|h| h.root == root || canonical.as_ref() == Some(&h.root)) else { return false };
         let mut feed = h.feed.lock().unwrap_or_else(PoisonError::into_inner);
         feed.record(&e);
         let done = matches!(e, RunEvent::Finished { .. });

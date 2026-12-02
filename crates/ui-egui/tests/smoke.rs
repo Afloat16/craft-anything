@@ -973,7 +973,7 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
     let pic = d.path().join("shot.png");
     std::fs::write(&pic, "x").unwrap();
     let ws = Workspace::create(&d.path().join("projects"), "Game", "Recreate this game", TargetRef::None).unwrap();
-    let root = ws.root.clone();
+    let root = ws.identity().unwrap().root().to_path_buf();
     let runs = StandIns::new();
     let (projects, r) = (d.path().join("projects"), runs.clone());
     let mut h = harness(move || {
@@ -3728,6 +3728,8 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     let d = tempfile::tempdir().unwrap();
     let a = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
     let b = Workspace::create(d.path(), "Beta", "A timer app", TargetRef::None).unwrap();
+    let a_root = a.identity().unwrap().root().to_path_buf();
+    let b_root = b.identity().unwrap().root().to_path_buf();
     let runs = StandIns::new();
     let (dir, r) = (d.path().to_path_buf(), runs.clone());
     let mut h = harness(move || stand_in_app(dir, &r));
@@ -3736,7 +3738,7 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     // Alpha builds; Beta waits behind it.
     h.state_mut().open_workspace(a.clone());
     h.state_mut().follow_up(Some("Add tags".into()));
-    assert_eq!(runs.started(), std::slice::from_ref(&a.root));
+    assert_eq!(runs.started(), std::slice::from_ref(&a_root));
     h.state_mut().open_workspace(b.clone());
     h.state_mut().follow_up(Some("Add a lap button".into()));
     assert_eq!(h.state().queue_position(), Some(1));
@@ -3761,7 +3763,7 @@ fn builds_past_the_limit_wait_their_turn_on_screen() {
     // Alpha finishes: Beta starts in its place.
     assert!(runs.finish(&a.root));
     h.run_steps(3);
-    assert_eq!(runs.started(), [a.root.clone(), b.root.clone()]);
+    assert_eq!(runs.started(), [a_root, b_root]);
     h.state_mut().open_workspace(b.clone());
     assert_eq!(h.state().queue_position(), None);
     h.run_steps(2);
@@ -4137,6 +4139,7 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     let mut paused = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
     paused.set_status(Status::Stopped, "Paused. Send a message to continue.").unwrap();
     let mut cut = Workspace::create(d.path(), "Beta", "A timer app", TargetRef::None).unwrap();
+    let continued_root = cut.identity().unwrap().root().to_path_buf();
     cut.set_status(Status::Building, "Building the first version…").unwrap();
     let runs = StandIns::new();
     let (dir, starter) = (d.path().to_path_buf(), runs.starter());
@@ -4185,7 +4188,7 @@ fn a_build_that_stopped_part_way_offers_to_continue() {
     h.get_by_label("This build stopped part-way");
     h.get_by_label("Continue").click();
     h.run_steps(3);
-    assert_eq!(runs.continued(), std::slice::from_ref(&cut.root), "it carries on instead of starting over");
+    assert_eq!(runs.continued(), std::slice::from_ref(&continued_root), "it carries on instead of starting over");
     assert!(h.query_by_label("This build stopped part-way").is_none(), "no card while it works");
 }
 
@@ -4265,9 +4268,10 @@ fn a_new_project_can_start_in_a_folder_that_already_has_the_persons_files() {
     h.state_mut().start_make();
     assert!(wait(&mut h, |a| a.creating.is_none() && a.workspace.is_some()), "made on a worker");
     let ws = Workspace::open(mine.path()).expect("the project is in the picked folder");
+    let started_root = ws.identity().unwrap().root().to_path_buf();
     assert!(ws.manifest.app_in_root && ws.app_dir() == mine.path());
     assert_eq!(std::fs::read_to_string(mine.path().join("index.html")).unwrap(), "<p>hi</p>");
-    assert_eq!(runs.started(), [mine.path().to_path_buf()]);
+    assert_eq!(runs.started(), [started_root]);
     assert!(h.state().settings.project_folders.contains(&mine.path().to_path_buf()), "it stays in the list");
     assert!(wait(&mut h, |app| app.projects.iter().any(|w| w.root == mine.path())), "and is listed");
     assert_eq!(std::fs::read_dir(d.path()).map(|r| r.count()).unwrap_or(0), 0, "nothing in the projects folder");
@@ -4334,11 +4338,12 @@ fn the_front_door_works_on_a_project_the_person_already_has() {
     h.get_by_label("Start").click();
     assert!(wait(&mut h, |a| a.creating.is_none() && a.workspace.is_some()), "made on a worker");
     let ws = Workspace::open(mine.path()).expect("the project is the person's folder");
+    let started_root = ws.identity().unwrap().root().to_path_buf();
     assert!(ws.manifest.app_in_root && ws.app_dir() == mine.path());
     assert_eq!(ws.manifest.target, TargetRef::None, "an address in the request isn't an original");
     assert_eq!(ws.manifest.name, mine.path().file_name().unwrap().to_string_lossy(), "named after its folder");
     assert_eq!(std::fs::read_to_string(mine.path().join("index.html")).unwrap(), "<p>hi</p>");
-    assert_eq!(runs.started(), [mine.path().to_path_buf()]);
+    assert_eq!(runs.started(), [started_root]);
     assert_eq!(std::fs::read_dir(d.path()).map(|r| r.count()).unwrap_or(0), 0, "nothing in the projects folder");
 
     // Back on the door, the same folder is a project now, so it opens.

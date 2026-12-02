@@ -968,25 +968,38 @@ impl CraftApp {
             self.restored_project_drafts.iter().map(|(root, draft)| (root.clone(), draft.text.clone())).collect();
         let mut unsent_identities: std::collections::BTreeMap<PathBuf, SavedDraftIdentity> =
             self.restored_project_drafts.iter().filter_map(|(root, draft)| draft.identity.clone().map(|identity| (root.clone(), identity))).collect();
+        let draft_root = |root: &Path,
+                          project: Option<&craft_anything_engine::workspace::ProjectIdentity>,
+                          saved: &std::collections::BTreeMap<PathBuf, SavedDraftIdentity>| {
+            if let Some(project) = project
+                && saved.get(root).is_some_and(|owner| owner.root.as_path() != project.root())
+            {
+                project.root().to_path_buf()
+            } else {
+                root.to_path_buf()
+            }
+        };
         for (root, (text, _)) in &self.state.unsent {
             if text.trim().is_empty() {
                 continue;
             }
-            unsent.insert(root.clone(), text.clone());
-            unsent_identities.remove(root);
-            if let Some(identity) =
-                self.project_draft_roots.values().find(|(_, saved_root)| saved_root == root).and_then(|(project, _)| SavedDraftIdentity::capture(project))
-            {
-                unsent_identities.insert(root.clone(), identity);
+            let project = self.project_draft_roots.values().find(|(_, saved_root)| saved_root == root).map(|(project, _)| project);
+            let saved_root = draft_root(root, project, &unsent_identities);
+            unsent.insert(saved_root.clone(), text.clone());
+            unsent_identities.remove(&saved_root);
+            if let Some(identity) = project.and_then(SavedDraftIdentity::capture) {
+                unsent_identities.insert(saved_root, identity);
             }
         }
         if let Some(ws) = &self.workspace
             && !self.state.project_input.trim().is_empty()
         {
-            unsent.insert(ws.root.clone(), self.state.project_input.clone());
-            unsent_identities.remove(&ws.root);
-            if let Some(identity) = ws.identity().ok().and_then(SavedDraftIdentity::capture) {
-                unsent_identities.insert(ws.root.clone(), identity);
+            let project = ws.identity().ok();
+            let saved_root = draft_root(&ws.root, project, &unsent_identities);
+            unsent.insert(saved_root.clone(), self.state.project_input.clone());
+            unsent_identities.remove(&saved_root);
+            if let Some(identity) = project.and_then(SavedDraftIdentity::capture) {
+                unsent_identities.insert(saved_root, identity);
             }
         }
         let m = &self.state.make;

@@ -381,9 +381,7 @@ impl RebuildRun {
         let mut ws = ws;
         ws.reload()?;
         let queued = queued_request::restore(&ws, &mut opts)?;
-        let run = Self::start_prepared(hub, ws.clone(), opts)?;
-        queued_request::finished(&ws, queued.as_ref());
-        Ok(run)
+        queued_request::start(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
     }
 
     /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.
@@ -460,6 +458,7 @@ impl RebuildRun {
         // acknowledgement work instead of delivering the same request again.
         let carried = if opts.message.as_ref().is_some_and(|message| !message.trim().is_empty()) { opts.carried_notes.as_slice() } else { &[] };
         let (left, pending_read) = inbox.with_reservation(|dir| notes::recover(&notes::notes_dir(dir), carried))?;
+        let carried_ids: Vec<_> = carried.iter().map(|note| note.id).collect();
         if let Some(last) = pending_read.iter().map(|note| note.id).chain(left.iter().map(|note| note.id)).max() {
             let next = last.checked_add(1).ok_or_else(|| ToolError::new(ErrorCode::OverLimit, "The saved note identity is too large."))?;
             NEXT_NOTE_ID.fetch_max(next, Ordering::Relaxed);
@@ -474,7 +473,7 @@ impl RebuildRun {
         if let Some(user) = opts.feed_user() {
             feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(user));
         }
-        let ctx = Worker {
+        let mut ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
             tx,
@@ -493,6 +492,7 @@ impl RebuildRun {
             taken_in_turn: Vec::new(),
             accepted_in_turn: false,
             sending_notes: None,
+            carried_notes: None,
             pending_read,
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
@@ -502,6 +502,7 @@ impl RebuildRun {
         let run =
             RebuildRun { rx, stop, inbox, running: running.clone(), preview, notes, returned_notes, clean_room, feed, root, started: Instant::now(), activity };
         run.restore_waiting(left)?;
+        ctx.hold_carried_notes(&carried_ids);
         let r2 = running.clone();
         let key_store = hub.keys.clone();
         std::thread::Builder::new()
@@ -516,6 +517,9 @@ impl RebuildRun {
                     ctx.load_asset_keys(&key_store);
                     ctx.run(&mut ws, entry, api, extractor, kept_without_api, &opts)
                 }));
+                // A refusal or an earlier startup error returns the still-unaccepted batch
+                // before Finished can let the controller inspect this run's waiting notes.
+                drop(ctx.carried_notes.take());
                 let (ok, message, paused) = run_outcome(result, &mut ws);
                 ctx.finish_usage();
                 // The CLI can exit as soon as it sees completion: release the helper while its
@@ -825,6 +829,9 @@ struct Worker {
     accepted_in_turn: bool,
     /// Notes prepared for the next prompt, consumed only after the conversation accepts it.
     sending_notes: Option<Arc<Mutex<Vec<Note>>>>,
+    /// Already present in the initial prompt: keep their acceptance state, without adding
+    /// their words or feed rows a second time. Dropping before acceptance restores waiting.
+    carried_notes: Option<PendingNotes>,
     /// The hook already delivered these; bookkeeping can wait, but they are never unsent.
     pending_read: Vec<Note>,
     /// The backends' stored keys, for an agent CLI that asks the host to authenticate (Devin).
@@ -1003,6 +1010,22 @@ fn create_original_dir(ws: &Workspace) -> Result<(), ToolError> {
 }
 
 impl Worker {
+    fn hold_carried_notes(&mut self, ids: &[u64]) {
+        let mut waiting = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut carried = Vec::new();
+        waiting.retain(|note| {
+            if ids.contains(&note.id) {
+                carried.push(note.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !carried.is_empty() {
+            self.carried_notes = Some(PendingNotes { notes: Arc::new(Mutex::new(carried)), waiting: self.notes.clone() });
+        }
+    }
+
     /// Add the time worked since the last record (and an agent turn's tokens and reported cost)
     /// to the project's usage.json. A question can add its own cost at the same time; a failure is
     /// logged and the build carries on.
@@ -1175,8 +1198,13 @@ impl Worker {
 
     /// The adapter accepted the prompt: it owns these notes and the feed can show them.
     fn sent_notes(&mut self, ws: &mut Workspace) {
-        let Some(notes) = self.sending_notes.take() else { return };
-        let notes = std::mem::take(&mut *notes.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut notes = Vec::new();
+        if let Some(carried) = self.carried_notes.take() {
+            notes.extend(std::mem::take(&mut *carried.notes.lock().unwrap_or_else(PoisonError::into_inner)));
+        }
+        if let Some(sending) = self.sending_notes.take() {
+            notes.extend(std::mem::take(&mut *sending.lock().unwrap_or_else(PoisonError::into_inner)));
+        }
         if notes.is_empty() {
             return;
         }
@@ -1942,9 +1970,13 @@ impl Worker {
     }
 
     /// Send one message and pump the agent until its turn ends, relaying events and inbox
-    /// requests. Returns the agent's reply text.
+    /// requests. An extractor's message cannot accept notes carried in the builder's prompt.
+    /// Returns the agent's reply text.
     fn converse(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, text: &str) -> Result<String, ToolError> {
-        self.converse_turn(ws, agent, text, false, false)
+        let carried = self.carried_notes.take();
+        let result = self.converse_turn(ws, agent, text, false, false);
+        self.carried_notes = carried;
+        result
     }
 
     fn converse_turn(
@@ -1960,15 +1992,16 @@ impl Worker {
         let mut accepted = false;
         let result = self.inbox.with_reservation(|inbox| {
             self.stop.check()?;
-            if let Some(pending) = self.sending_notes.clone() {
+            let batches: Vec<_> = self.carried_notes.iter().map(|pending| pending.notes.clone()).chain(self.sending_notes.clone()).collect();
+            if !batches.is_empty() {
                 // A copy cannot slip between local acceptance and its durable receipt. The
                 // adapter only accepts the turn here; polling and project bookkeeping happen
                 // after this reservation is released.
                 let dir = notes::notes_dir(inbox);
                 notes::check_handoffs(&dir)?;
-                let notes = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                let batches: Vec<_> = batches.iter().map(|pending| pending.lock().unwrap_or_else(PoisonError::into_inner)).collect();
                 let mut begun = Vec::new();
-                for note in notes.iter() {
+                for note in batches.iter().flat_map(|notes| notes.iter()) {
                     if let Err(error) = notes::begin_prompt(&dir, note) {
                         for id in begun {
                             notes::refuse_prompt(&dir, id)?;
@@ -1986,7 +2019,7 @@ impl Worker {
                 }
                 accepted = true;
                 let mut failed = None;
-                for note in notes.iter() {
+                for note in batches.iter().flat_map(|notes| notes.iter()) {
                     if let Err(error) = notes::accept_prompt(&dir, note.id) {
                         failed.get_or_insert(error);
                     }
@@ -2299,8 +2332,11 @@ fn run_outcome(result: Result<Result<String, ToolError>, Box<dyn std::any::Any +
     match result {
         Ok(Ok(m)) => (true, m, false),
         Ok(Err(e)) if e.code == ErrorCode::Cancelled => {
-            let _ = ws.set_status(Status::Stopped, "Paused. Send a message to continue.");
-            (false, "Paused.".to_string(), true)
+            let ordinary = e == ToolError::cancelled();
+            let message = if ordinary { "Paused.".to_string() } else { format!("Paused. {}", e.for_people()) };
+            let status = if ordinary { "Paused. Send a message to continue." } else { &message };
+            let _ = ws.set_status(Status::Stopped, status);
+            (false, message, true)
         }
         Ok(Err(e)) => {
             let msg = e.for_people();
