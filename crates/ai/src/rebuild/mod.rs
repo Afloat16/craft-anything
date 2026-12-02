@@ -1838,6 +1838,7 @@ impl Worker {
 
     /// `fresh`: what to send instead when the agent's saved session turns out not to be on this
     /// computer.
+    #[cfg(test)]
     fn turn(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, prompt: &str, deep: bool, fresh: Option<String>) -> Result<String, ToolError> {
         self.turn_with_wait(ws, agent, prompt, deep, fresh, wait_for_builder_retry)
     }
@@ -1847,7 +1848,7 @@ impl Worker {
     /// What it was sent never reached it, so the same message goes again, once; a second empty
     /// turn ends the run with a problem that says so, rather than checking a build nobody touched
     /// as if the request had been carried out. A turn that did anything, was stopped or failed is
-    /// left to [`Self::turn`]; when app/ can't be read, an empty turn isn't sent again.
+    /// left to [`Self::turn_retaining_notes`]; when app/ can't be read, an empty turn isn't sent again.
     fn builder_turn(
         &mut self,
         ws: &mut Workspace,
@@ -1920,6 +1921,7 @@ impl Worker {
 
     /// Run one turn, retrying what the adapter calls retryable, and keep the session it reports
     /// with the mode this run started in.
+    #[cfg(test)]
     fn turn_with_wait(
         &mut self,
         ws: &mut Workspace,

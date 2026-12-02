@@ -149,7 +149,10 @@ def main():
             # A test failure is retained while independent remaining checks run.
             # Any source/index mutation stops the run immediately in the guard.
             report["commands"].append(run_command(label, args, needs_tests, logs, source, tree))
-        if mode == "linux" and all(result["passed"] for result in report["commands"]):
+        positive_tests = {result["label"]: result["passed"] for result in report["commands"]}
+        # A lint failure must remain red without hiding independent behavioral
+        # evidence. Negative controls require both unchanged positive test suites.
+        if mode == "linux" and all(positive_tests.get(label, False) for label in ("ai-full-crate", "ui-full-crate")):
             negative = Path(os.environ["LIFECYCLE_NEGATIVE_SCRIPT"]).resolve()
             require(negative.is_relative_to(runner_temp) and not negative.is_relative_to(root), "negative harness must be outside source")
             report["commands"].append(run_command("scoped-negative-controls", [sys.executable, str(negative)], False, logs, source, tree))
