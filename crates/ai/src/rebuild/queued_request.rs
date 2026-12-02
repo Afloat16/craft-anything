@@ -350,16 +350,24 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
 pub(super) fn save(ws: &Workspace, opts: &RunOptions) -> Result<(), ToolError> {
     let Some(saved) = QueuedRequest::from_options(opts) else { return Ok(()) };
     check_parts(&saved)?;
-    let bytes = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
-            .with_remediation("Shorten the request or attach its material as files."));
-    }
     with_request_lock(ws, || {
         // A newer or broken record may have appeared since the caller read it.
-        validate(ws)?;
+        let current = load(ws)?;
+        if let Some(current) = &current {
+            has_started(ws, current)?;
+        }
         if has_started(ws, &saved)? {
             return Err(already_started());
+        }
+        // A valid legacy record can fit on disk even when its migrated representation repeats
+        // the payload in a dated piece. Requeue the unchanged snapshot without rewriting it.
+        if current.as_ref() == Some(&saved) {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
+                .with_remediation("Shorten the request or attach its material as files."));
         }
         write_atomic(&ws.root.join(FILE), &bytes)
     })
@@ -555,7 +563,7 @@ mod tests {
                     let current = load(&ws).unwrap().unwrap();
                     assert_eq!(current.version, VERSION);
                     assert_eq!(current.request_parts, saved.request_parts);
-                    assert_eq!(snapshot(&current).unwrap(), key, "saving the single legacy piece as v5 must retain that same receipt identity");
+                    assert_eq!(snapshot(&current).unwrap(), key, "requeueing the single legacy piece must retain that same receipt identity");
                 }
                 let before = std::fs::read(ws.root.join(FILE)).unwrap();
                 let receipt = serde_json::to_vec(&serde_json::json!({ "version": 1, "snapshot": key })).unwrap();
@@ -612,6 +620,47 @@ mod tests {
         let later = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
         assert_ne!(snapshot(&first).unwrap(), snapshot(&later).unwrap());
         start(&ws, Some(&later), || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn reusing_a_large_legacy_backup_keeps_size_and_receipt_checks() {
+        let (_dir, ws) = project();
+        let message = "x".repeat(9 * 1024 * 1024);
+        let bytes = serde_json::to_vec(&serde_json::json!({ "version": 4, "message": &message, "asked": UNIX_EPOCH })).unwrap();
+        assert!(bytes.len() as u64 <= MAX_BYTES, "the original backup is within the existing read limit");
+        std::fs::write(ws.root.join(FILE), &bytes).unwrap();
+        let mut restored = RunOptions::default();
+        let saved = restore(&ws, &mut restored).unwrap().unwrap();
+        assert!(serde_json::to_vec(&saved).unwrap().len() as u64 > MAX_BYTES, "duplicating the migrated piece would exceed the unchanged limit");
+        save(&ws, &restored).unwrap();
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), bytes);
+
+        let mut changed = RunOptions::default();
+        restore(&ws, &mut changed).unwrap();
+        changed.message.as_mut().unwrap().push('!');
+        changed.request_parts[0].message.as_mut().unwrap().push('!');
+        assert_eq!(save(&ws, &changed).unwrap_err().code, ErrorCode::OverLimit, "a changed request cannot borrow the legacy size exception");
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), bytes);
+        let (_fresh_dir, fresh) = project();
+        assert_eq!(save(&fresh, &request(&message)).unwrap_err().code, ErrorCode::OverLimit, "a new request still uses the current format's limit");
+        assert!(!fresh.root.join(FILE).exists());
+
+        regular_directory(&ws.root.join(STARTED)).unwrap();
+        let receipt = receipt_path(&ws, &saved).unwrap();
+        std::fs::write(&receipt, b"{incomplete").unwrap();
+        assert!(save(&ws, &restored).is_err(), "even an unchanged backup must validate its existing receipt");
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), bytes);
+        let proof = serde_json::to_vec(&StartReceipt { version: 1, snapshot: snapshot(&saved).unwrap() }).unwrap();
+        std::fs::write(&receipt, &proof).unwrap();
+        assert_eq!(save(&ws, &restored).unwrap_err().code, ErrorCode::FileChanged, "an already started snapshot must not be requeued");
+        assert_eq!(std::fs::read(&receipt).unwrap(), proof);
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), bytes);
+
+        std::fs::remove_file(&receipt).unwrap();
+        save(&ws, &request("A later, different saved request")).unwrap();
+        let later = std::fs::read(ws.root.join(FILE)).unwrap();
+        assert_eq!(save(&ws, &restored).unwrap_err().code, ErrorCode::OverLimit, "the old oversized in-memory snapshot cannot overwrite a later backup");
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), later);
     }
 
     #[test]

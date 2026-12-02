@@ -138,7 +138,8 @@ impl RunSet {
         let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
         if self.active() < self.limit && self.queue.is_empty() {
             let run = queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))?;
-            self.runs.insert(root, run);
+            let pending = self.replace_run(root, run);
+            self.deferred_events.extend(pending);
             return Ok((Started::Running, adopted));
         }
         // Fail now, not when its turn comes, when no coding agent is set up.
@@ -148,6 +149,24 @@ impl RunSet {
         ws.set_status(Status::Stopped, "Waiting for a build slot.")?;
         self.queue.push_back((ws, opts));
         Ok((Started::Queued { position: self.queue.len() }, adopted))
+    }
+
+    /// A finished worker can still have usage and completion events in its receiver. Keep
+    /// their original context before replacing it, including events delivered by the starter.
+    fn replace_run(&mut self, root: PathBuf, run: RebuildRun) -> Vec<ProjectEvent> {
+        let pending = if let Some(mut previous) = self.runs.remove(&root) {
+            let project = previous.project_identity().ok().cloned();
+            let run_started = Some(previous.started());
+            previous
+                .poll()
+                .into_iter()
+                .map(|event| ProjectEvent { root: root.clone(), project: project.clone(), run_started, from_queue: false, event })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.runs.insert(root, run);
+        pending
     }
 
     fn retire_other_owners(&mut self, project: &ProjectIdentity) {
@@ -230,7 +249,7 @@ impl RunSet {
                 .and_then(|()| queued_request::start(&keep, saved.as_ref(), || (self.starter)(hub, ws, opts)));
             match started {
                 Ok(run) => {
-                    self.runs.insert(root, run);
+                    out.extend(self.replace_run(root, run));
                 }
                 Err(e) => {
                     let message = e.for_people();
@@ -890,6 +909,43 @@ mod tests {
     }
 
     #[test]
+    fn a_large_unchanged_legacy_request_can_wait_for_a_build_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let ws = Workspace::create(directory.path(), "Legacy", "Keep the saved request", TargetRef::None).unwrap();
+        let owner = ws.identity().unwrap().clone();
+        let message = "x".repeat(9 * 1024 * 1024);
+        let asked = std::time::UNIX_EPOCH + Duration::from_secs(17);
+        let bytes = serde_json::to_vec(&serde_json::json!({ "version": 4, "message": &message, "asked": asked })).unwrap();
+        let record = ws.inbox_dir().join("queued-request.json");
+        std::fs::write(&record, &bytes).unwrap();
+        let fake = StandIns::new();
+        let mut starter = fake.starter();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = seen.clone();
+        let mut set = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            capture.lock().unwrap().push((opts.message.clone(), opts.asked));
+            starter(hub, ws, opts)
+        }));
+        let hub = hub();
+        assert_eq!(set.start(&hub, blocker.clone(), RunOptions::default()).unwrap(), Started::Running);
+        assert_eq!(set.start(&hub, ws.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        assert_eq!(std::fs::read(&record).unwrap(), bytes, "waiting must retain the already valid legacy backup byte for byte");
+        assert_eq!(set.position(&ws.root), Some(1));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the waiting request has not reached a starter");
+
+        assert!(fake.finish(&blocker.root));
+        set.poll_with_identity(&hub);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].0.as_deref() == Some(message.as_str()), "the queued starter receives the entire original request");
+        assert_eq!(seen[1].1, asked, "queueing does not invent a new request time");
+        assert!(set.get_for_project(&owner).unwrap().is_running());
+        assert!(!record.exists(), "the original backup is retired only after a successful start");
+        set.stop_all();
+    }
+
+    #[test]
     fn runs_past_the_limit_wait_and_start_in_order() {
         let d = tempfile::tempdir().unwrap();
         let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
@@ -1179,6 +1235,106 @@ mod tests {
         assert_eq!(current.waiting()[0].id, new_note);
         let first = set.retiring_runs.iter().map(|(_, run)| run).find(|run| run.started() == first_started).unwrap();
         assert_eq!(first.waiting()[0].id, old_note, "the original run and its unreceived note stay retained");
+        set.stop_all();
+    }
+
+    #[test]
+    fn a_same_owner_restart_preserves_unpolled_usage_and_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Alpha", "Build this project", TargetRef::None).unwrap();
+        let owner = ws.identity().unwrap().clone();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, ws.clone(), RunOptions::default()).unwrap();
+        let first_started = set.get_for_project(&owner).unwrap().started();
+        assert_eq!(set.start(&hub, ws.clone(), RunOptions::default()).unwrap_err().code, ErrorCode::BadInput);
+        assert_eq!(fake.started().len(), 1, "a running owner still cannot start twice");
+        assert!(fake.send(
+            &ws.root,
+            RunEvent::Agent(crate::AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 17,
+                output_tokens: 9,
+                tokens_unknown: false,
+                cost_usd: Some(0.25),
+                cost_is_estimate: false,
+            }),
+        ));
+        assert!(fake.finish(&ws.root));
+
+        assert_eq!(set.start(&hub, ws, RunOptions::default()).unwrap(), Started::Running);
+        let current_started = set.get_for_project(&owner).unwrap().started();
+        assert_ne!(current_started, first_started);
+        let events = set.poll_with_identity(&hub);
+        assert_eq!(events.len(), 2, "the replaced receiver's usage and completion must both reach its consumer");
+        assert!(events.iter().all(|update| {
+            update.project.as_ref() == Some(&owner) && update.root == owner.root() && update.run_started == Some(first_started) && !update.from_queue
+        }));
+        assert!(matches!(events[0].event, RunEvent::Agent(crate::AgentEvent::TurnDone { input_tokens: 17, output_tokens: 9, .. })));
+        assert!(matches!(events[1].event, RunEvent::Finished { ok: true, .. }));
+        assert!(set.get_for_project(&owner).unwrap().is_running(), "the old completion cannot be attributed to the new run");
+        assert!(set.poll_with_identity(&hub).is_empty(), "the old events are delivered once");
+        set.stop_all();
+    }
+
+    #[test]
+    fn a_queued_restart_keeps_late_usage_from_the_replaced_receiver() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Alpha", "Build this project", TargetRef::None).unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let owner = ws.identity().unwrap().clone();
+        let root = owner.root().to_path_buf();
+        let older = StandIns::new();
+        let newer = StandIns::new();
+        let mut old_start = older.starter();
+        let mut new_start = newer.starter();
+        let delayed = older.clone();
+        let mut first = true;
+        let mut set = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            if ws.root == root {
+                if first {
+                    first = false;
+                    return old_start(hub, ws, opts);
+                }
+                // Model an older transport delivering its buffered usage as the queued
+                // starter runs, after poll's first pass but before its receiver is replaced.
+                assert!(delayed.send(
+                    &root,
+                    RunEvent::Agent(crate::AgentEvent::TurnDone {
+                        backend: "stand-in".into(),
+                        input_tokens: 23,
+                        output_tokens: 11,
+                        tokens_unknown: false,
+                        cost_usd: Some(0.5),
+                        cost_is_estimate: false,
+                    }),
+                ));
+            }
+            new_start(hub, ws, opts)
+        }));
+        let hub = hub();
+        set.start(&hub, ws.clone(), RunOptions::default()).unwrap();
+        let first_started = set.get_for_project(&owner).unwrap().started();
+        assert!(older.finish(&ws.root));
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        assert_eq!(
+            set.start(&hub, ws.clone(), RunOptions { message: Some("Continue this project".into()), ..Default::default() }).unwrap(),
+            Started::Queued { position: 1 }
+        );
+        assert_eq!(set.start(&hub, ws.clone(), RunOptions::default()).unwrap_err().code, ErrorCode::BadInput);
+        assert!(newer.finish(&blocker.root));
+
+        let events = set.poll_with_identity(&hub);
+        let old_events: Vec<_> = events.iter().filter(|update| update.project.as_ref() == Some(&owner)).collect();
+        assert_eq!(old_events.len(), 2, "the initial completion and late usage must survive the queued replacement");
+        assert!(old_events.iter().all(|update| update.run_started == Some(first_started) && !update.from_queue));
+        assert!(old_events.iter().any(|update| matches!(update.event, RunEvent::Finished { ok: true, .. })));
+        assert!(old_events.iter().any(|update| matches!(update.event, RunEvent::Agent(crate::AgentEvent::TurnDone { input_tokens: 23, .. }))));
+        let current = set.get_for_project(&owner).unwrap();
+        assert_ne!(current.started(), first_started);
+        assert!(current.is_running());
+        assert!(set.poll_with_identity(&hub).is_empty(), "late usage is reported once with the old context");
         set.stop_all();
     }
 

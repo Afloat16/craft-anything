@@ -14,6 +14,7 @@
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const NOTE_VERSION: u32 = 1;
 const ACCEPTANCES: &str = "accepted";
@@ -122,6 +123,29 @@ fn regular_note_file(path: &Path) -> Result<bool, ToolError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(ToolError::io(path.display(), error)),
     }
+}
+
+/// Lifecycle reservations exclude copy/delete but allow two workers. This stable sibling
+/// lock serializes note ownership transitions without disappearing when old notes are cleared.
+fn with_submission_lock<T>(dir: &Path, action: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    let parent = dir.parent().ok_or_else(|| ToolError::invalid("The waiting notes have no parent folder."))?;
+    std::fs::create_dir_all(parent).map_err(|error| ToolError::io(parent.display(), error))?;
+    regular_note_directory(parent)?;
+    let path = dir.with_extension("submission.lock");
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let since = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if since.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(5)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another worker is updating this project's note submission.")
+                    .with_remediation("Keep the request and retry after that submission finishes."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+    action()
 }
 
 fn acceptance_path(dir: &Path, note: &Carried) -> Result<PathBuf, ToolError> {
@@ -252,7 +276,7 @@ pub(super) struct Waiting {
     pub id: u64,
     pub note: Left,
     pub delivered: bool,
-    returned: Option<Carried>,
+    pub returned: Option<Carried>,
 }
 
 /// The notes an earlier run left waiting (the app closed before the builder took them, #1620),
@@ -367,6 +391,10 @@ pub(super) fn check_handoffs(dir: &Path) -> Result<(), craft_anything_evidence::
 }
 
 pub(super) fn recover(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<super::Note>), craft_anything_evidence::ToolError> {
+    with_submission_lock(dir, || recover_locked(dir, carried))
+}
+
+fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<super::Note>), ToolError> {
     check_handoffs(dir)?;
     let mut read = pending_acknowledgements(dir)?;
     let mut notes = waiting(dir, &[]).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
@@ -542,25 +570,36 @@ pub(super) fn take_for_prompt(dir: &Path, id: u64) -> Result<bool, craft_anythin
 /// Publish uncertainty before invoking the adapter. Memory-only notes need a record too:
 /// the adapter may accept them just before the process or filesystem fails.
 pub(super) fn begin_prompt(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), craft_anything_evidence::ToolError> {
-    if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {
-        return Err(accepted_carried());
-    }
-    if sending(dir, note.id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
-        return Err(craft_anything_evidence::ToolError::invalid("The note already has an unfinished submission."));
-    }
-    if !prompt(dir, note.id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
-        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, false, None)?;
-    }
-    std::fs::rename(prompt(dir, note.id), sending(dir, note.id)).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))
+    begin_prompt_with(dir, note, origin, || {})
+}
+
+fn begin_prompt_with(dir: &Path, note: &super::Note, origin: Option<&Carried>, checked: impl FnOnce()) -> Result<(), ToolError> {
+    with_submission_lock(dir, || {
+        if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {
+            return Err(accepted_carried());
+        }
+        if regular_note_file(&sending(dir, note.id))? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The note already has an unfinished submission."));
+        }
+        checked();
+        if !regular_note_file(&prompt(dir, note.id))? {
+            save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, false, None)?;
+        }
+        std::fs::rename(prompt(dir, note.id), sending(dir, note.id)).map_err(|error| ToolError::io(dir.display(), error))
+    })
 }
 
 pub(super) fn refuse_prompt(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
-    std::fs::rename(sending(dir, id), prompt(dir, id)).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))
+    with_submission_lock(dir, || std::fs::rename(sending(dir, id), prompt(dir, id)).map_err(|error| ToolError::io(dir.display(), error)))
 }
 
 /// Record local acceptance while the same project reservation still covers the send. A
 /// failed rename leaves the pre-submission uncertainty record, never a recoverable prompt.
 pub(super) fn accept_prompt(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), craft_anything_evidence::ToolError> {
+    with_submission_lock(dir, || accept_prompt_locked(dir, note, origin))
+}
+
+fn accept_prompt_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), ToolError> {
     let id = note.id;
     if !regular_note_file(&sending(dir, id))? {
         return Err(ToolError::invalid("The note has no pre-submission record to acknowledge."));
@@ -582,16 +621,51 @@ pub(super) fn accept_prompt(dir: &Path, note: &super::Note, origin: Option<&Carr
     }
 }
 
-/// An empty or lost turn did not receive these instructions. Publish a recoverable prepared
-/// record before retiring its old marker. It cannot race the old builder's hook for a second
-/// delivery, and retains the fact that its feed row already exists.
-pub(super) fn return_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), craft_anything_evidence::ToolError> {
+/// Keep a failed confirmed return's publication boundary in the retained run. A published
+/// payload may already have been consumed by another worker before cleanup can be retried.
+#[derive(Default)]
+pub(super) struct ReturnProgress {
+    published: bool,
+}
+
+/// Publish a confirmed return before retiring its old marker. Once published, only finish
+/// the matching prepared record; never recreate a return another worker already consumed.
+pub(super) fn return_note(dir: &Path, note: &super::Note, origin: Option<&Carried>, progress: &mut ReturnProgress) -> Result<(), ToolError> {
+    with_submission_lock(dir, || return_note_locked(dir, note, origin, progress))
+}
+
+fn return_note_locked(dir: &Path, note: &super::Note, origin: Option<&Carried>, progress: &mut ReturnProgress) -> Result<(), ToolError> {
     let identity = Carried::from(note);
     let original = origin.unwrap_or(&identity);
     if !original.matches_note(note) {
         return Err(ToolError::invalid("The returned note names a different saved identity."));
     }
-    save_note(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, true, Some(original))?;
+    if progress.published {
+        // Another worker can recover and consume a published return even when this caller's
+        // cleanup failed. Its stale in-memory authority must never recreate that payload or
+        // retire the newer acceptance. Only finish the matching prepared return still on disk.
+        let changed = || {
+            ToolError::new(ErrorCode::FileChanged, "The previously returned note is no longer waiting under its original saved identity.")
+                .with_remediation("Keep this window open and check the other builder's conversation before sending these instructions again.")
+        };
+        let bytes = craft_anything_platform::fs::read_file_capped(&prompt(dir, note.id), 16 * 1024 * 1024)
+            .map_err(|error| if error.code == ErrorCode::NotFound { changed() } else { error })?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| changed())?;
+        check_version(&value)?;
+        let saved: Option<Left> = serde_json::from_value(value.get("left").cloned().unwrap_or_default()).map_err(|_| changed())?;
+        let returned: Option<Carried> = serde_json::from_value(value.get("returned").cloned().unwrap_or_default()).map_err(|_| changed())?;
+        if value.get("id").and_then(serde_json::Value::as_u64) != Some(note.id)
+            || value.get("text").and_then(serde_json::Value::as_str) != Some(note.text.as_str())
+            || value.get("delivered").and_then(serde_json::Value::as_bool) != Some(true)
+            || saved.as_ref() != Some(&identity.note)
+            || returned.as_ref() != Some(original)
+        {
+            return Err(changed());
+        }
+    } else {
+        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&identity.note), &note.questions, true, Some(original))?;
+        progress.published = true;
+    }
     retire_acceptance(dir, &identity)?;
     retire_acceptance(dir, original)?;
     for path in [read(dir, note.id), pending(dir, note.id), sending(dir, note.id)] {
@@ -606,14 +680,19 @@ pub(super) fn return_note(dir: &Path, note: &super::Note, origin: Option<&Carrie
 
 /// Restoring already displayed instructions is not proof of a lost turn. In particular it
 /// cannot retire an acceptance recorded by another queued request in the meantime.
-pub(super) fn restage_note(dir: &Path, note: &super::Note) -> Result<(), ToolError> {
-    if was_accepted(dir, &Carried::from(note))? {
-        return Err(accepted_carried());
-    }
-    if !take_for_prompt(dir, note.id)? {
-        return Err(ToolError::new(ErrorCode::FileChanged, "The displayed note was already read by the builder and cannot be restaged."));
-    }
-    save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, true, None)
+pub(super) fn restage_note(dir: &Path, note: &super::Note, origin: Option<&Carried>) -> Result<(), ToolError> {
+    with_submission_lock(dir, || {
+        if was_accepted(dir, &Carried::from(note))? || origin.map(|identity| was_accepted(dir, identity)).transpose()?.unwrap_or(false) {
+            return Err(accepted_carried());
+        }
+        if regular_note_file(&sending(dir, note.id))? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The displayed note already has an unfinished submission."));
+        }
+        if !take_for_prompt(dir, note.id)? {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The displayed note was already read by the builder and cannot be restaged."));
+        }
+        save_note(&prompt(dir, note.id), note.id, &note.text, Some(&Carried::from(note).note), &note.questions, true, origin)
+    })
 }
 
 /// The builder has read the note (it was claimed).
@@ -639,11 +718,19 @@ pub fn forget(dir: &Path, id: u64) {
 }
 
 pub(super) fn finish_acknowledgement(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
-    // Retain the exact serialized identity, including a missing time from an older note.
-    // A marker without Left cannot produce that proof and remains as the older receipt.
-    let Some(identity) = recorded_identity(dir, &read(dir, id), id, false)? else { return Ok(()) };
-    record_acceptance(dir, &identity)?;
-    retire_read(dir, id)
+    finish_acknowledgement_with(dir, id, || {})
+}
+
+fn finish_acknowledgement_with(dir: &Path, id: u64, recorded: impl FnOnce()) -> Result<(), ToolError> {
+    with_submission_lock(dir, || {
+        // Read and retire this exact hook receipt under the same lock as a confirmed return.
+        // Otherwise an acknowledgement paused after reading could re-accept a returned note.
+        // A marker without Left cannot produce proof and remains as the older receipt.
+        let Some(identity) = recorded_identity(dir, &read(dir, id), id, false)? else { return Ok(()) };
+        recorded();
+        record_acceptance(dir, &identity)?;
+        retire_read(dir, id)
+    })
 }
 
 fn retire_read(dir: &Path, id: u64) -> Result<(), ToolError> {
@@ -949,6 +1036,112 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_shared_reservations_cannot_claim_one_carried_note_twice() {
+        use craft_anything_engine::workspace::{TargetRef, Workspace};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(temp.path(), "Concurrent carried note", "Build it", TargetRef::None).unwrap();
+        let dir = notes_dir(&ws.inbox_dir());
+        let note = accepted_note_fixture();
+        let mut origin = Carried::from(&note);
+        origin.note.added = None;
+        hand_over(&dir, note.id, &origin.note.text, Some(&origin.note)).unwrap();
+        let (waiting, _) = recover(&dir, std::slice::from_ref(&origin)).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(recover(&dir, std::slice::from_ref(&origin)).unwrap().0.len(), 1);
+        // Both readers recovered the same payload. Each worker below holds a shared project
+        // reservation. Pause the first after its receipt check, before its durable claim.
+        let (checked, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let owner = ws.identity().unwrap().clone();
+        std::thread::scope(|scope| {
+            let first_owner = owner.clone();
+            let (first_dir, first_note, first_origin, first_accepted) = (&dir, &note, &origin, &accepted);
+            let first = scope.spawn(move || {
+                let _project = first_owner.reserve().unwrap();
+                begin_prompt_with(first_dir, first_note, Some(first_origin), || {
+                    checked.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                })?;
+                first_accepted.fetch_add(1, Ordering::SeqCst);
+                accept_prompt(first_dir, first_note, Some(first_origin))
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| {
+                let _project = owner.reserve().unwrap();
+                begin_prompt(&dir, &note, Some(&origin))?;
+                accepted.fetch_add(1, Ordering::SeqCst);
+                accept_prompt(&dir, &note, Some(&origin))
+            });
+            let second_result = second.join().unwrap();
+            release.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            assert!(second_result.is_err(), "a concurrent reader cannot pass the first worker's receipt check and claim");
+        });
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "only the owner of the durable claim may submit this identity");
+        assert!(was_accepted(&dir, &origin).unwrap());
+        assert!(was_accepted(&dir, &Carried::from(&note)).unwrap());
+        assert!(!sending(&dir, note.id).exists());
+        assert!(begin_prompt(&dir, &note, Some(&origin)).is_err(), "a later reader is rejected by the lasting receipt as well");
+    }
+
+    #[test]
+    fn a_delayed_hook_acknowledgement_cannot_accept_a_confirmed_return_again() {
+        use craft_anything_engine::workspace::{TargetRef, Workspace};
+        use std::sync::mpsc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(temp.path(), "Concurrent hook acknowledgement", "Build it", TargetRef::None).unwrap();
+        let dir = notes_dir(&ws.inbox_dir());
+        let note = accepted_note_fixture();
+        let mut origin = Carried::from(&note);
+        origin.note.added = None;
+        hand_over(&dir, note.id, &note.text, Some(&origin.note)).unwrap();
+        assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text));
+        let owner = ws.identity().unwrap().clone();
+        let (recorded, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first_owner = owner.clone();
+            let (first_dir, id) = (&dir, note.id);
+            let acknowledgement = scope.spawn(move || {
+                let _project = first_owner.reserve().unwrap();
+                finish_acknowledgement_with(first_dir, id, || {
+                    recorded.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let returned = scope.spawn(|| {
+                let _project = owner.reserve().unwrap();
+                let mut progress = ReturnProgress::default();
+                let result = return_note(&dir, &note, Some(&origin), &mut progress);
+                (result, progress)
+            });
+            let (result, mut progress) = returned.join().unwrap();
+            release.send(()).unwrap();
+            acknowledgement.join().unwrap().unwrap();
+            if let Err(error) = result {
+                assert_eq!(error.code, ErrorCode::TimedOut, "only the acknowledgement's short lock should delay the return");
+                let _project = owner.reserve().unwrap();
+                return_note(&dir, &note, Some(&origin), &mut progress).unwrap();
+            }
+        });
+        assert!(prompt(&dir, note.id).is_file());
+        assert!(!was_read(&dir, note.id));
+        assert!(!was_accepted(&dir, &origin).unwrap(), "an older hook acknowledgement cannot recreate acceptance after the confirmed return");
+        assert!(!was_accepted(&dir, &Carried::from(&note)).unwrap());
+        restage_note(&dir, &note, Some(&origin)).unwrap();
+        let (waiting, read) = recover(&dir, &[]).unwrap();
+        assert!(read.is_empty());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].returned.as_ref(), Some(&origin));
+    }
+
+    #[test]
     fn acceptance_keeps_the_exact_identity_after_cleanup_and_id_reuse() {
         for missing_time in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -1008,12 +1201,12 @@ mod tests {
             origin.note.added = None; // The queued request predates saved note times.
             begin_prompt(&dir, &note, Some(&origin)).unwrap();
             accept_prompt(&dir, &note, Some(&origin)).unwrap();
-            assert!(restage_note(&dir, &note).is_err(), "a display marker is not a confirmed return");
+            assert!(restage_note(&dir, &note, None).is_err(), "a display marker is not a confirmed return");
             if interrupted {
                 save_note(&prompt(&dir, note.id), note.id, &note.text, Some(&Carried::from(&note).note), &[], true, Some(&origin)).unwrap();
                 assert!(was_accepted(&dir, &origin).unwrap(), "the simulated interruption precedes proof retirement");
             } else {
-                return_note(&dir, &note, Some(&origin)).unwrap();
+                return_note(&dir, &note, Some(&origin), &mut ReturnProgress::default()).unwrap();
             }
             let (waiting, read) = recover(&dir, &[]).unwrap();
             assert!(read.is_empty());

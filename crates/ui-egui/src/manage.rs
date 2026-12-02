@@ -78,7 +78,7 @@ impl CraftApp {
                     self.restored_project_drafts.retain(|draft| !draft.belongs_to(project));
                     self.usage.remove(&crate::ProjectKey::from(project));
                     self.last_run.remove(&crate::ProjectKey::from(project));
-                    self.pending_attach_checks.retain(|_, (owner, _)| owner != project);
+                    self.pending_attach_checks.remove(&crate::ProjectKey::from(project));
                     self.send_after_checks.retain(|_, owner| owner != project);
                 }
                 let kept = v.get("your_files_kept").and_then(Value::as_bool).unwrap_or(false);

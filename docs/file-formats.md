@@ -71,6 +71,10 @@ a new explicit request follows all notes it adopts. The aggregate message, setti
 metadata must agree with the parts, or loading stops without changing the file. Versions 1–4
 preserve their whole aggregate as one legacy part: already lost boundaries and timestamps are
 not inferred from the text. The 16 MiB limit covers the complete record, including its parts.
+Requeueing an unchanged, valid legacy request reuses its original file after validating the
+current backup and start receipts under the request lock. Migration alone need not rewrite
+that file with duplicated aggregate and part text. New or changed records still obey the
+complete-record limit.
 
 ## Stand-in cached responses
 
@@ -329,7 +333,10 @@ the builder's batch. If a hook already claimed a carried note, startup preserves
 refuses the stale combined request instead of recreating the note as a missing payload.
 When a lost session requires a fresh conversation, the initial carried notes already present
 in its message are not appended again. Later notes are appended normally; the complete batch
-still participates in acceptance and recovery. A failed batch submission attempts every
+still participates in acceptance and recovery. If that fresh turn is empty, its retry keeps the
+actual submitted prompt, including the later hook notes, and cannot reuse the consumed
+fresh-session fallback. Without a fresh start, the original prompt is retried unchanged.
+A failed batch submission attempts every
 prepared-note rollback and reports all restoration failures together with the original error.
 The local prompt moves `<id>.json` to `<id>.prompt.json`, then to `<id>.sending.json` before
 calling the adapter. A confirmed local refusal restores the prepared record. Acceptance first
@@ -338,6 +345,12 @@ saves a version-1 receipt under `accepted/`, then moves the submitting record to
 request, so reusing a numeric id for different words does not claim that new note was accepted.
 Legacy carried notes without a time retain evidence for their original identity as well as
 their runtime identity. Future migrations must preserve that canonical fingerprint mapping.
+The permanent sibling `inbox/notes.submission.lock` serializes short prompt ownership
+transitions across workers holding shared project reservations. Checking acceptance and
+claiming the submitting record happen under one OS lock; a second holder cannot submit an
+already claimed or accepted note. Recovery, restaging and receipt transitions use the same
+lock, so an older prepared snapshot cannot retire a new acceptance. The lock file is never
+removed or replaced by note cleanup and is released before the adapter is invoked.
 The receipt is capped at 4 KiB. Ordinary note cleanup retains these receipts. A later saved
 request carrying an accepted identity is kept intact and refused, rather than extracting or
 repeating words from its combined message. If an acceptance receipt cannot be written,
@@ -353,17 +366,30 @@ and their exact answer identities; a later run finishes them before applying a n
 Before removing a completed hook acknowledgement, the original `left` identity is recorded
 under `accepted/`; a missing original time stays missing. A legacy read marker without a
 recoverable `left` identity stays in place instead of fabricating one from runtime data.
+Reading that hook identity, saving its acceptance and retiring the read marker hold the same
+short submission lock as a confirmed return, so a delayed acknowledgement cannot recreate
+acceptance after the return completed.
 An explicitly lost or confirmed empty conversation saves returned notes as prepared records
 with `delivered: true` and their original `returned` identity before retiring the corresponding
 acceptance receipts, so they survive restart without a second feed row. Recovery can finish
-that retirement if it was interrupted. The display flag alone never establishes that an
+that retirement if it was interrupted. Restaging preserves the original `returned` identity,
+including a missing timestamp, until acceptance records both it and the runtime identity;
+this also applies when no queued request supplied a carried identity. The display flag alone never establishes that an
 accepted note was returned. They remain prepared, outside the hook's pending-file scan.
 A failed withdrawal retains the in-memory note and reports
 the storage error. If the original project or its read markers cannot be verified at finished-run
 handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
 failure is reported. Unsaved memory-only notes do not survive process exit.
 After a failed return save, ordinary restaging cannot retire an existing acceptance receipt;
-the request stays retained and the unresolved delivery error remains visible.
+the request stays retained and the unresolved delivery error remains visible. Every eligible
+confirmed return is attempted, and all failures are reported. The retained run keeps each
+failed return's original identity and its explicit return authority. It retries those pending
+returns before handing the notes to a successor or preparing another prompt; successful
+returns are not repeated. After a prepared return was successfully published, a cleanup retry
+only completes that same matching record while it remains prepared. If another worker has
+claimed or accepted it, the stale retry keeps its in-memory request for reconciliation and
+cannot recreate the payload or retire the successor's receipt. Closing before return writes
+succeed still loses memory-only data.
 
 ## Newer files
 

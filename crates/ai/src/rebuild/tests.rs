@@ -5832,30 +5832,51 @@ fn pausing_a_turn_keeps_a_failed_note_return_visible() {
 
         // Pause after an accepted empty turn returns its notes. A copy can prevent that
         // return from reaching disk, although the current window still owns the notes.
-        let copy = copying.then(|| ws.identity().unwrap().reserve_exclusive().unwrap());
+        ws.set_status(Status::Building, "Waiting for the builder").unwrap();
+        let mut copy = copying.then(|| ws.identity().unwrap().reserve_exclusive().unwrap());
         let error = worker.give_back_taken(&ws, ToolError::cancelled());
         assert_eq!(error.code, ErrorCode::Cancelled);
         assert_eq!(error.message.contains("could not be saved for a restart"), copying);
-        drop(copy);
-        let (ok, message, paused) = run_outcome(Ok(Err(error)), &mut ws);
+        let mut waiting_messages = Vec::new();
+        let (ok, message, paused) = run_outcome_reporting(Ok(Err(error)), &mut ws, |event| {
+            assert!(copy.is_some(), "the copy must still own the reservation during the first status save");
+            let RunEvent::Step { step, text } = &event else { panic!("waiting must remain visible in the simple project feed") };
+            assert_ne!(*step, Step::Done, "waiting cannot report a completed build");
+            waiting_messages.push(text.clone());
+            worker.emit(event);
+            let feed = run.feed.lock().unwrap();
+            assert!(matches!(feed.items().last(), Some(feed::FeedItem::Step { text, .. }) if text == waiting_messages.last().unwrap()));
+            assert!(!feed.items().iter().any(|item| matches!(item, feed::FeedItem::Paused)), "Pause is not complete until its status is saved");
+            drop(feed);
+            drop(copy.take());
+        });
+        drop(copy.take());
         assert!(!ok && paused);
         worker.emit(RunEvent::Finished { ok, message: message.clone(), paused });
 
         let saved = Workspace::open(&ws.root).unwrap();
         assert_eq!(saved.manifest.status, Status::Stopped);
+        assert_eq!(waiting_messages.len(), usize::from(copying));
+        if copying {
+            assert!(waiting_messages[0].contains("could not be saved for a restart") && waiting_messages[0].contains("Keep this window open"));
+        }
         let feed = run.feed.lock().unwrap().items().to_vec();
         assert!(matches!(feed.last(), Some(feed::FeedItem::Paused)));
         let warnings: Vec<_> = feed
             .iter()
             .filter_map(|item| match item {
-                feed::FeedItem::Error { message, .. } => Some(message),
+                feed::FeedItem::Error { message, .. } => Some(message.as_str()),
                 _ => None,
             })
             .collect();
         if copying {
             assert!(message.contains("could not be saved for a restart") && message.contains("Keep this window open"), "{message}");
             assert_eq!(saved.manifest.note, message, "the saved paused status keeps the recovery warning");
-            assert_eq!(warnings, [&message], "the completion feed must show the warning as well as Pause");
+            assert_eq!(
+                warnings,
+                ["Another operation is using this project.", message.as_str()],
+                "the busy feed save and the final recovery warning are distinct and each remains visible once"
+            );
         } else {
             assert_eq!(message, "Paused.");
             assert_eq!(saved.manifest.note, "Paused. Send a message to continue.");
@@ -5874,4 +5895,34 @@ fn pausing_a_turn_keeps_a_failed_note_return_visible() {
             assert!(acknowledgements.is_empty(), "a returned prompt is distinct from a pending hook acknowledgement");
         }
     }
+}
+
+#[test]
+fn a_paused_status_wait_never_writes_into_a_replacement_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(directory.path(), "Original paused project", "Keep the original request", TargetRef::None).unwrap();
+    ws.set_status(Status::Building, "Original build").unwrap();
+    let original = ws.clone();
+    let root = ws.root.clone();
+    let mut copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+    let mut replacement_bytes = None;
+    let mut waiting = 0;
+    let error = ToolError::new(ErrorCode::Cancelled, "The unreceived notes remain in this window, but could not be saved for a restart.")
+        .with_remediation("Keep this window open.");
+    let (ok, message, paused) = run_outcome_reporting(Ok(Err(error)), &mut ws, |event| {
+        waiting += 1;
+        assert!(matches!(event, RunEvent::Step { text, .. } if text.contains("Keep this window open")));
+        drop(copy.take());
+        original.clone().delete().unwrap();
+        let mut replacement = Workspace::create_at(&root, "Replacement", "Only the new request", TargetRef::None, None).unwrap();
+        replacement.set_status(Status::Ready, "Replacement result").unwrap();
+        replacement_bytes = Some(std::fs::read(root.join("craft.json")).unwrap());
+    });
+    assert_eq!(waiting, 1);
+    assert!(!ok && paused);
+    assert!(message.contains("The paused status could not be saved"), "{message}");
+    assert_eq!(std::fs::read(root.join("craft.json")).unwrap(), replacement_bytes.unwrap(), "the old pause cannot change the replacement's manifest");
+    let replacement = Workspace::open(&root).unwrap();
+    assert_eq!(replacement.manifest.status, Status::Ready);
+    assert_eq!(replacement.manifest.note, "Replacement result");
 }
