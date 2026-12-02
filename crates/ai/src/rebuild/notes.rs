@@ -835,8 +835,7 @@ pub(super) fn begin_prompt(dir: &Path, note: &super::Note, origin: Option<&Carri
 fn begin_prompt_with(dir: &Path, note: &super::Note, origin: Option<&Carried>, checked: impl FnOnce()) -> Result<(), ToolError> {
     with_submission_lock(dir, || {
         let identity = Carried::from(note);
-        check_unsubmitted(dir, &identity, origin)?;
-        if regular_note_file(&read(dir, note.id))? {
+        if !take_for_prompt_locked(dir, &identity, origin)? {
             return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
         }
         checked();
@@ -1386,6 +1385,28 @@ mod tests {
             questions: Vec::new(),
             added: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
         }
+    }
+
+    #[test]
+    fn starting_a_prepared_note_claims_its_matching_pending_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let note = accepted_note_fixture();
+        hand_over_note(&dir, &note, &note.text, false).unwrap();
+        assert!(take_for_prompt_note(&dir, &note, None).unwrap());
+        // A second reader restages the same request between local preparation and send.
+        hand_over_note(&dir, &note, &note.text, false).unwrap();
+        assert!(pending(&dir, note.id).is_file());
+        assert!(!prompt(&dir, note.id).exists());
+        begin_prompt(&dir, &note, None).unwrap();
+        assert!(!pending(&dir, note.id).exists(), "submission must consume its matching durable pending copy");
+        assert!(sending(&dir, note.id).is_file());
+        assert!(claim(&dir).is_empty());
+        accept_prompt(&dir, &note, None).unwrap();
+        assert!(was_accepted(&dir, &Carried::from(&note)).unwrap());
+        let (waiting, read) = recover(&dir, &[]).unwrap();
+        assert!(waiting.is_empty(), "acceptance leaves no stale pending request to restore");
+        assert!(read.is_empty());
     }
 
     #[test]
