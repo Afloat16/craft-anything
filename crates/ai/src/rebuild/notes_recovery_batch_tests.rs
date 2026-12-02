@@ -3,14 +3,7 @@ use std::fs;
 use std::time::UNIX_EPOCH;
 
 fn note(id: u64, text: &str) -> super::super::Note {
-    super::super::Note {
-        id,
-        text: text.into(),
-        shown: text.into(),
-        pictures: Vec::new(),
-        questions: Vec::new(),
-        added: UNIX_EPOCH + Duration::from_secs(id),
-    }
+    super::super::Note { id, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new(), added: UNIX_EPOCH + Duration::from_secs(id) }
 }
 
 fn accept(dir: &Path, note: &super::super::Note) {

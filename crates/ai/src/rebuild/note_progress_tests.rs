@@ -3,14 +3,7 @@ use craft_anything_engine::workspace::progress::BUILD_PROGRESS_FILE;
 
 fn consumed_notes(notes: &Mutex<Vec<Note>>, dir: &Path) {
     for (id, text) in [(71, "Keep the header blue"), (72, "Use larger text")] {
-        let waiting = Note {
-            id,
-            text: text.into(),
-            shown: text.into(),
-            pictures: Vec::new(),
-            questions: Vec::new(),
-            added: std::time::SystemTime::now(),
-        };
+        let waiting = Note { id, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new(), added: std::time::SystemTime::now() };
         notes::hand_over_note(dir, &waiting, text, false).unwrap();
         notes.lock().unwrap().push(waiting);
     }

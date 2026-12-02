@@ -722,7 +722,11 @@ fn restore_pending_after_failed_recovery(dir: &Path, moved: &[(Carried, Option<C
     } else {
         ToolError::new(
             error.code,
-            format!("{} Recovery could not restore hook eligibility for {}. Conflicting saved records were not overwritten.", error.message, failures.join("; ")),
+            format!(
+                "{} Recovery could not restore hook eligibility for {}. Conflicting saved records were not overwritten.",
+                error.message,
+                failures.join("; ")
+            ),
         )
         .with_remediation("Keep this request and reconcile those saved note files before retrying recovery.")
     }
@@ -1136,14 +1140,7 @@ fn read_note_record(dir: &Path, id: u64) -> Result<Option<ReadNote>, ToolError> 
     let questions = serde_json::from_value(questions).map_err(|error| ToolError::invalid(error.to_string()))?;
     let receipt = Carried { id, note: left.clone() };
     Ok(Some(ReadNote {
-        note: super::Note {
-            id,
-            text: left.text,
-            shown: left.shown,
-            pictures: left.pictures,
-            questions,
-            added: left.added.unwrap_or(std::time::UNIX_EPOCH),
-        },
+        note: super::Note { id, text: left.text, shown: left.shown, pictures: left.pictures, questions, added: left.added.unwrap_or(std::time::UNIX_EPOCH) },
         receipt,
     }))
 }
