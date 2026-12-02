@@ -600,12 +600,7 @@ impl RebuildRun {
         // answers by its own mode instead of inheriting this run's.
         let saved = self.inbox.with_reservation(|inbox| {
             let dir = notes::notes_dir(inbox);
-            if delivered {
-                notes::restage_note(&dir, &note, origin.as_ref())
-            } else {
-                notes::hand_over_note(&dir, &note, &file_text, false)?;
-                notes::retire_prepared(&dir, note.id)
-            }
+            if delivered { notes::restage_note(&dir, &note, origin.as_ref()) } else { notes::hand_over_note(&dir, &note, &file_text, false) }
         });
         if delivered {
             let mut returned = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -641,10 +636,11 @@ impl RebuildRun {
     pub fn try_unsend(&self, id: u64) -> Result<Option<Note>, ToolError> {
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(i) = notes.iter().position(|n| n.id == id) else { return Ok(None) };
+        let origin = self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner).origin(&notes[i]).cloned();
         // Taking its file back first means the agent can't claim it after this.
         let taken = self.inbox.with_reservation(|inbox| {
             let dir = notes::notes_dir(inbox);
-            Ok(notes::take_back(&dir, id)? || !notes::was_read_checked(&dir, id)?)
+            notes::take_back_note(&dir, &notes[i], origin.as_ref())
         })?;
         if !taken {
             return Ok(None);

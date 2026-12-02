@@ -827,6 +827,14 @@ fn a_failed_durable_withdrawal_keeps_the_request_and_reports_the_error() {
     let memory_only = run.add_note("A request with no file".into(), "Memory only".into(), Vec::new());
     std::fs::remove_file(note_dir.join(format!("{memory_only}.json"))).unwrap();
     assert_eq!(run.try_unsend(memory_only).unwrap().unwrap().id, memory_only, "absence still allows withdrawal of a memory-only note");
+
+    let delivered = run.add_note("Another worker already received this".into(), "Already received".into(), Vec::new());
+    let kept = run.waiting();
+    assert_eq!(notes::claim(&note_dir), ["Another worker already received this"]);
+    notes::finish_acknowledgement(&note_dir, delivered).unwrap();
+    assert!(!notes::was_read_checked(&note_dir, delivered).unwrap(), "the other worker completed its hook acknowledgement");
+    assert!(run.try_unsend(delivered).unwrap().is_none(), "a cleaned-up hook receipt cannot be reported as a successful withdrawal");
+    assert_eq!(run.waiting(), kept, "a retained window keeps its delivered note until its normal acknowledgement path handles it");
 }
 
 #[test]
@@ -2109,9 +2117,24 @@ fn a_failed_return_cleanup_cannot_retire_another_workers_new_acceptance() {
     drop(added);
     let dir = notes::notes_dir(&ws.inbox_dir());
     let blocked = dir.join(format!("{id}.read.json"));
-    std::fs::create_dir(&blocked).unwrap();
+    let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
     let error = first.give_back_taken(&ws, ToolError::new(ErrorCode::ProgramFailed, "The accepted conversation was lost."));
     assert!(error.message.contains("could not be saved for a restart"));
+    drop(copy);
+    // The slot is validated before publication now. Inject the cleanup obstruction only
+    // after the real retry has published, retaining that same progress in the older run.
+    let note = older.waiting()[0].clone();
+    {
+        let mut returned = older.returned_notes.lock().unwrap();
+        let origin = returned.origin(&note).cloned().unwrap();
+        let progress = returned.pending.get_mut(&id).unwrap();
+        assert!(
+            older
+                .inbox
+                .with_reservation(|_| { notes::return_note_with(&dir, &note, Some(&origin), progress, || {}, || std::fs::create_dir(&blocked).unwrap()) })
+                .is_err()
+        );
+    }
     assert!(dir.join(format!("{id}.prompt.json")).is_file(), "the return was published before its cleanup failed");
     std::fs::remove_dir(blocked).unwrap();
 

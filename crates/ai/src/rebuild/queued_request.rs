@@ -348,23 +348,47 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
 }
 
 pub(super) fn save(ws: &Workspace, opts: &RunOptions) -> Result<(), ToolError> {
-    let Some(saved) = QueuedRequest::from_options(opts) else { return Ok(()) };
-    check_parts(&saved)?;
+    save_with_mode(ws, opts, SaveMode::Replace)
+}
+
+/// Continue may add retained notes, but only to the exact unstarted request it restored.
+/// An explicit new request uses `save` instead and intentionally replaces the old backup.
+pub(super) fn save_continued(ws: &Workspace, opts: &RunOptions, expected: Option<&QueuedRequest>) -> Result<(), ToolError> {
+    save_with_mode(ws, opts, SaveMode::Continue(expected))
+}
+
+enum SaveMode<'a> {
+    Replace,
+    Continue(Option<&'a QueuedRequest>),
+}
+
+fn save_with_mode(ws: &Workspace, opts: &RunOptions, mode: SaveMode<'_>) -> Result<(), ToolError> {
+    let saved = QueuedRequest::from_options(opts);
+    if let Some(saved) = &saved {
+        check_parts(saved)?;
+    } else if matches!(mode, SaveMode::Replace) {
+        return Ok(());
+    }
     with_request_lock(ws, || {
         // A newer or broken record may have appeared since the caller read it.
         let current = load(ws)?;
-        if let Some(current) = &current {
-            has_started(ws, current)?;
+        let current_started = current.as_ref().map(|current| has_started(ws, current)).transpose()?.unwrap_or(false);
+        if let SaveMode::Continue(expected) = mode
+            && current.as_ref().filter(|_| !current_started) != expected
+        {
+            return Err(ToolError::new(ErrorCode::FileChanged, "The queued request changed in another window after Continue read it.")
+                .with_remediation("Keep these instructions and reopen the project's current request before continuing."));
         }
-        if has_started(ws, &saved)? {
+        let Some(saved) = &saved else { return Ok(()) };
+        if has_started(ws, saved)? {
             return Err(already_started());
         }
         // A valid legacy record can fit on disk even when its migrated representation repeats
         // the payload in a dated piece. Requeue the unchanged snapshot without rewriting it.
-        if current.as_ref() == Some(&saved) {
+        if current.as_ref() == Some(saved) {
             return Ok(());
         }
-        let bytes = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
+        let bytes = serde_json::to_vec(saved).map_err(|e| ToolError::internal(e.to_string()))?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
                 .with_remediation("Shorten the request or attach its material as files."));
@@ -661,6 +685,25 @@ mod tests {
         let later = std::fs::read(ws.root.join(FILE)).unwrap();
         assert_eq!(save(&ws, &restored).unwrap_err().code, ErrorCode::OverLimit, "the old oversized in-memory snapshot cannot overwrite a later backup");
         assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), later);
+    }
+
+    #[test]
+    fn continuing_treats_an_already_started_backup_as_absent() {
+        let (_dir, ws) = project();
+        save(&ws, &request("Already delivered request")).unwrap();
+        let original = load(&ws).unwrap().unwrap();
+        regular_directory(&ws.root.join(STARTED)).unwrap();
+        let receipt = receipt_path(&ws, &original).unwrap();
+        let proof = serde_json::to_vec(&StartReceipt { version: 1, snapshot: snapshot(&original).unwrap() }).unwrap();
+        std::fs::write(&receipt, &proof).unwrap();
+        let mut continued = RunOptions::default();
+        let expected = restore(&ws, &mut continued).unwrap();
+        assert!(expected.is_none() && continued.message.is_none(), "the stale payload must not be restored");
+        continued.message = Some("A retained note to continue with".into());
+        save_continued(&ws, &continued, expected.as_ref()).unwrap();
+        assert_eq!(load(&ws).unwrap().unwrap().message, "A retained note to continue with");
+        assert_eq!(std::fs::read(&receipt).unwrap(), proof, "the old acceptance remains durable");
+        assert!(has_started(&ws, &original).unwrap());
     }
 
     #[test]

@@ -50,6 +50,11 @@ A confirmed starter error removes its receipt so the backup can be retried. If t
 cannot be saved, the error explains that the marker remains and automatic replay is blocked.
 Receipt and backup changes hold the captured project's lifecycle reservation and a separate
 stable queue lock, which serializes cooperating windows; neither lock file is removed or replaced.
+Before Continue saves a request with retained notes, it compares the complete unstarted backup
+with the request it restored under that same lock. A removed or replaced request, including
+equal words with different saved metadata, is left unchanged and Continue reports the conflict
+before joining the queue. An already started residual backup counts as no unstarted request,
+as it does during restore. A genuinely new explicit request can intentionally replace the backup.
 The version-1 receipt fingerprint keeps the normalized version-4 record for a single unchanged
 legacy part, including its original request time. It omits `request_parts` and fixes `version`
 to 4 for that projection, including after the same request is saved in version 5. New version-5
@@ -351,6 +356,11 @@ claiming the submitting record happen under one OS lock; a second holder cannot 
 already claimed or accepted note. Recovery, restaging and receipt transitions use the same
 lock, so an older prepared snapshot cannot retire a new acceptance. The lock file is never
 removed or replaced by note cleanup and is released before the adapter is invoked.
+Pending-note publication, hook claiming, withdrawal and cleanup also hold this lock. Before
+a confirmed return publishes or removes any payload, every existing pending, prepared, read
+and submitting record must name that note's complete runtime or original identity. A different
+or unreadable owner leaves all records untouched and keeps the failed return for reconciliation.
+Ordinary note restaging cannot overwrite another identity's slot or retire its prepared record.
 The receipt is capped at 4 KiB. Ordinary note cleanup retains these receipts. A later saved
 request carrying an accepted identity is kept intact and refused, rather than extracting or
 repeating words from its combined message. If an acceptance receipt cannot be written,
@@ -376,8 +386,10 @@ that retirement if it was interrupted. Restaging preserves the original `returne
 including a missing timestamp, until acceptance records both it and the runtime identity;
 this also applies when no queued request supplied a carried identity. The display flag alone never establishes that an
 accepted note was returned. They remain prepared, outside the hook's pending-file scan.
-A failed withdrawal retains the in-memory note and reports
-the storage error. If the original project or its read markers cannot be verified at finished-run
+A withdrawal checks its complete identity, lasting acceptance receipts and current ownership
+under the same lock. A hook acknowledgement that already removed its read marker still proves
+delivery through its receipt, so an absent payload alone cannot establish a successful withdrawal.
+A failed withdrawal retains the in-memory note and reports the storage error. If the original project or its read markers cannot be verified at finished-run
 handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
 failure is reported. Unsaved memory-only notes do not survive process exit.
 After a failed return save, ordinary restaging cannot retire an existing acceptance receipt;
