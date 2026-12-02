@@ -527,21 +527,23 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
 
 /// Take a note back before the builder read it: true when it was still waiting.
 pub fn take_back(dir: &Path, id: u64) -> Result<bool, craft_anything_evidence::ToolError> {
-    if sending(dir, id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
-        return Err(craft_anything_evidence::ToolError::new(
-            craft_anything_evidence::ErrorCode::FileChanged,
-            "This note may already have reached the builder and cannot be taken back until its submission is checked.",
-        ));
-    }
-    let mut removed = false;
-    for path in [pending(dir, id), prompt(dir, id)] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed = true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(craft_anything_evidence::ToolError::io(path.display(), error)),
+    with_submission_lock(dir, || {
+        if sending(dir, id).try_exists().map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))? {
+            return Err(craft_anything_evidence::ToolError::new(
+                craft_anything_evidence::ErrorCode::FileChanged,
+                "This note may already have reached the builder and cannot be taken back until its submission is checked.",
+            ));
         }
-    }
-    Ok(removed)
+        let mut removed = false;
+        for path in [pending(dir, id), prompt(dir, id)] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(craft_anything_evidence::ToolError::io(path.display(), error)),
+            }
+        }
+        Ok(removed)
+    })
 }
 
 /// Claim a waiting note for the next prompt against the hook's atomic rename, retaining its
@@ -1086,6 +1088,53 @@ mod tests {
         assert!(was_accepted(&dir, &Carried::from(&note)).unwrap());
         assert!(!sending(&dir, note.id).exists());
         assert!(begin_prompt(&dir, &note, Some(&origin)).is_err(), "a later reader is rejected by the lasting receipt as well");
+    }
+
+    #[test]
+    fn a_withdrawal_cannot_remove_a_note_during_another_workers_submission() {
+        use craft_anything_engine::workspace::{TargetRef, Workspace};
+        use std::sync::mpsc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(temp.path(), "Concurrent note withdrawal", "Build it", TargetRef::None).unwrap();
+        let dir = notes_dir(&ws.inbox_dir());
+        let note = accepted_note_fixture();
+        let origin = Carried::from(&note);
+        hand_over(&dir, note.id, &note.text, Some(&origin.note)).unwrap();
+        assert!(take_for_prompt(&dir, note.id).unwrap());
+        let owner = ws.identity().unwrap().clone();
+        let (checked, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let withdrawn = std::thread::scope(|scope| {
+            let first_owner = owner.clone();
+            let (first_dir, first_note, first_origin) = (&dir, &note, &origin);
+            let submission = scope.spawn(move || {
+                let _project = first_owner.reserve().unwrap();
+                begin_prompt_with(first_dir, first_note, Some(first_origin), || {
+                    checked.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let withdrawal = scope.spawn(|| {
+                let _project = owner.reserve().unwrap();
+                take_back(&dir, note.id)
+            });
+            let result = withdrawal.join().unwrap();
+            release.send(()).unwrap();
+            submission.join().unwrap().unwrap();
+            result
+        });
+        assert!(sending(&dir, note.id).is_file(), "the winning submission retains its uncertainty record");
+        assert!(!prompt(&dir, note.id).exists());
+        assert_eq!(take_back(&dir, note.id).unwrap_err().code, ErrorCode::FileChanged, "a submitted note cannot be reported as withdrawn");
+        accept_prompt(&dir, &note, Some(&origin)).unwrap();
+        assert!(was_accepted(&dir, &origin).unwrap());
+        assert_eq!(
+            withdrawn.unwrap_err().code,
+            ErrorCode::TimedOut,
+            "a withdrawal must not report success while another worker owns the submission check and claim"
+        );
     }
 
     #[test]
