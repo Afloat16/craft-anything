@@ -350,16 +350,24 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
 pub(super) fn save(ws: &Workspace, opts: &RunOptions) -> Result<(), ToolError> {
     let Some(saved) = QueuedRequest::from_options(opts) else { return Ok(()) };
     check_parts(&saved)?;
-    let bytes = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
-            .with_remediation("Shorten the request or attach its material as files."));
-    }
     with_request_lock(ws, || {
         // A newer or broken record may have appeared since the caller read it.
-        validate(ws)?;
+        let current = load(ws)?;
+        if let Some(current) = &current {
+            has_started(ws, current)?;
+        }
         if has_started(ws, &saved)? {
             return Err(already_started());
+        }
+        // Migration keeps a legacy payload both as aggregate words and as one dated piece.
+        // Requeueing the same validated snapshot can retain its smaller original backup.
+        if current.as_ref() == Some(&saved) {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
+                .with_remediation("Shorten the request or attach its material as files."));
         }
         write_atomic(&ws.root.join(FILE), &bytes)
     })
@@ -552,10 +560,11 @@ mod tests {
                 assert_eq!(snapshot(&saved).unwrap(), key, "version {version}: reading must retain the existing v4 receipt identity");
                 if resave {
                     save(&ws, &restored).unwrap();
+                    assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), bytes, "requeueing the same migrated snapshot keeps the original backup");
                     let current = load(&ws).unwrap().unwrap();
                     assert_eq!(current.version, VERSION);
                     assert_eq!(current.request_parts, saved.request_parts);
-                    assert_eq!(snapshot(&current).unwrap(), key, "saving the single legacy piece as v5 must retain that same receipt identity");
+                    assert_eq!(snapshot(&current).unwrap(), key, "requeueing the single legacy piece must retain that same receipt identity");
                 }
                 let before = std::fs::read(ws.root.join(FILE)).unwrap();
                 let receipt = serde_json::to_vec(&serde_json::json!({ "version": 1, "snapshot": key })).unwrap();

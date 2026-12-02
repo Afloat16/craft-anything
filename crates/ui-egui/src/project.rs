@@ -203,11 +203,11 @@ impl CraftApp {
         self.remember_project(&ws.root);
         self.projects.retain(|p| p.root != ws.root);
         self.projects.insert(0, ws.clone());
-        let root = run_root(&ws).to_path_buf();
+        let project = ws.identity().ok().cloned();
         let message = rebuild::project::attached_request(attached, &request);
         // A project already building keeps its live conversation; the request stays in Make for
         // the person to send later, because a second start can't run beside it.
-        if self.runs.is_running(&root) || self.runs.position(&root).is_some() {
+        if project.as_ref().is_some_and(|project| crate::manage::project_busy(self, project)) {
             self.read_conversation(&ws);
             self.start_run(ws, Some(backend), message, None, Vec::new());
             return;
@@ -231,7 +231,7 @@ impl CraftApp {
         }
         self.start_run(ws, Some(backend), message.clone(), message, Vec::new());
         // Keep an edited draft; clear it only once this request is running or queued.
-        if self.state.make.request.trim() == request && (self.runs.is_running(&root) || self.runs.position(&root).is_some()) {
+        if self.state.make.request.trim() == request && project.as_ref().is_some_and(|project| crate::manage::project_busy(self, project)) {
             self.state.make = MakeDraft::default();
         }
     }
@@ -451,7 +451,7 @@ impl CraftApp {
         self.refresh_side_panel();
         self.state.screen = Screen::Project;
         // A Send pressed before its picture checks finished, on a project they left: send now.
-        let checking = self.pending_attach_checks.get(&wait_root).is_some_and(|(project, left)| *left > 0 && identity.as_ref() == Some(project));
+        let checking = identity.as_ref().is_some_and(|project| self.pending_attach_checks.get(&ProjectKey::from(project)).is_some_and(|left| *left > 0));
         if !checking
             && let Some(project) = self.send_after_checks.get(&wait_root)
             && identity.as_ref() == Some(project)
@@ -958,12 +958,7 @@ impl CraftApp {
                 {
                     self.project_draft_roots.insert(identity.root().to_path_buf(), (identity.clone(), ws.root.clone()));
                 }
-                let (project, left) = self.pending_attach_checks.entry(identity.root().to_path_buf()).or_insert_with(|| (identity.clone(), 0));
-                if &*project != identity {
-                    *project = identity.clone();
-                    *left = 0;
-                }
-                *left += 1;
+                *self.pending_attach_checks.entry(ProjectKey::from(identity)).or_default() += 1;
             }
             PictureTarget::Attach(None) => {}
             PictureTarget::Make => self.pending_make_checks += 1,
@@ -1083,16 +1078,15 @@ impl CraftApp {
     fn picture_check_finished(&mut self, target: &PictureTarget, refused: bool) {
         if let PictureTarget::Attach(Some(identity)) = target {
             let root = identity.root();
-            if let Some((project, left)) = self.pending_attach_checks.get_mut(root)
-                && &*project == identity
-            {
+            let key = ProjectKey::from(identity);
+            if let Some(left) = self.pending_attach_checks.get_mut(&key) {
                 *left = left.saturating_sub(1);
                 if *left == 0 {
-                    self.pending_attach_checks.remove(root);
+                    self.pending_attach_checks.remove(&key);
                 }
             }
             let waiting = self.send_after_checks.get(root).is_some_and(|project| project == identity);
-            let checking = self.pending_attach_checks.get(root).is_some_and(|(project, left)| project == identity && *left > 0);
+            let checking = self.pending_attach_checks.get(&key).is_some_and(|left| *left > 0);
             if refused && waiting {
                 self.send_after_checks.remove(root);
             } else if !refused && !checking && waiting && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|current| current == identity)) {
@@ -3008,10 +3002,7 @@ impl CraftApp {
             Ok(identity) => identity,
             Err(error) => return self.toast(error.message, true),
         };
-        if let Some((project, left)) = self.pending_attach_checks.get(identity.root())
-            && *left > 0
-            && identity == project
-        {
+        if self.pending_attach_checks.get(&ProjectKey::from(identity)).is_some_and(|left| *left > 0) {
             self.send_after_checks.insert(identity.root().to_path_buf(), identity.clone());
             return;
         }
@@ -3535,8 +3526,6 @@ mod tests {
         app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
         app.open_workspace(a.clone());
         settle_conversation(&mut app);
-        assert!(old_runs.send(&a.root, RunEvent::Step { step: Step::Build, text: "Original Alpha run".into() }));
-        app.poll_run();
         let old_started = app.open_run().unwrap().started();
         let parked_a = directory.path().join("parked-alpha");
         let parked_b = directory.path().join("parked-beta");
@@ -3558,6 +3547,10 @@ mod tests {
         app.open_workspace(restored.clone());
         settle_conversation(&mut app);
         assert_eq!(app.open_run().unwrap().started(), old_started);
+        // A Step keeps the activity log open, so emit it after the real directory
+        // moves; Windows cannot rename a directory containing an open file.
+        assert!(old_runs.send(&a.root, RunEvent::Step { step: Step::Build, text: "Original Alpha run".into() }));
+        app.poll_run();
         assert!(old_runs.send(
             &a.root,
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -4214,6 +4207,64 @@ mod tests {
     }
 
     #[test]
+    fn attaching_a_replacement_uses_its_saved_builder_and_consumes_only_accepted_make_requests() {
+        use craft_anything_platform::sync::Mutex;
+        use std::sync::Arc;
+        for parallel in [1, 2] {
+            let directory = tempfile::tempdir().unwrap();
+            let old = Workspace::create(directory.path(), "Alpha", "Original project", TargetRef::None).unwrap();
+            let old_runs = rebuild::StandIns::new();
+            let new_runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&old_runs);
+            app.settings.build.parallel = parallel;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let recorded = seen.clone();
+            let mut original = old_runs.starter();
+            let mut replacement = new_runs.starter();
+            app.runs = rebuild::RunSet::new(parallel).with_starter(Box::new(move |hub, ws, opts| {
+                if ws.manifest.name == "Beta" {
+                    recorded.lock().unwrap().push((opts.backend.clone(), opts.message.clone(), opts.shown.clone()));
+                    replacement(hub, ws, opts)
+                } else {
+                    original(hub, ws, opts)
+                }
+            }));
+            app.runs.start(&app.hub, old.clone(), RunOptions::default()).unwrap();
+            std::fs::rename(&old.root, directory.path().join("original-project")).unwrap();
+            let mut current = Workspace::create_at(&old.root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+            current.set_person(|manifest| manifest.builder = Some("Agent".into())).unwrap();
+            let mut saved = feed::load_for_write(&current);
+            saved.push(FeedItem::User(UserItem::Text("Beta's earlier request".into())));
+            feed::save(&current.root, &mut saved).unwrap();
+            app.state.screen = Screen::Home;
+            app.state.make.request = "Add Beta search".into();
+            app.created(current.clone(), "Add Beta search".into(), "Make's other builder".into(), None, true, feed::for_display(&current));
+            assert!(app.state.make.request.is_empty(), "a replacement's accepted request leaves Make even while the old run drains");
+            if parallel == 1 {
+                assert_eq!(app.queue_position(), Some(1));
+                assert!(new_runs.started().is_empty());
+            }
+            app.state.make.request = "A second Beta request".into();
+            app.created(current.clone(), "A second Beta request".into(), "Make's other builder".into(), None, true, feed::for_display(&current));
+            assert_eq!(app.state.make.request, "A second Beta request", "the same project's busy run or queue still leaves a duplicate request in Make");
+            assert!(old_runs.finish(&old.root));
+            app.poll_run();
+            settle_conversation(&mut app);
+            assert_eq!(new_runs.started(), [current.identity().unwrap().root().to_path_buf()]);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(Some("Agent".into()), Some("Add Beta search".into()), Some("Add Beta search".into()))],
+                "the attached replacement uses its saved builder and retains the visible request"
+            );
+            for text in ["Beta's earlier request", "Add Beta search"] {
+                assert_eq!(app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text() == text)).count(), 1);
+            }
+            assert_eq!(new_runs.started().len(), 1, "the same identity cannot start twice");
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
     fn a_stale_open_project_cannot_resume_its_request_in_a_replacement() {
         let directory = tempfile::tempdir().unwrap();
         let old = Workspace::create_at(directory.path(), "Old", "Old project", TargetRef::None, None).unwrap();
@@ -4715,6 +4766,72 @@ mod tests {
         }
         assert_eq!(runs.started(), std::slice::from_ref(&started_root), "only the replacement's own check releases its Send");
         assert_eq!(std::fs::read(replacement.root.join("attachments/picture-1.png")).unwrap(), b"new picture");
+    }
+
+    #[test]
+    fn a_late_picker_cannot_replace_a_new_generations_pending_picture_checks() {
+        for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0], [0, 2, 1], [2, 0, 1], [2, 1, 0]] {
+            let directory = tempfile::tempdir().unwrap();
+            let old = Workspace::create_at(&directory.path().join("project"), "Old", "Old project", TargetRef::None, None).unwrap();
+            let old_picture = directory.path().join("old.png");
+            let first_picture = directory.path().join("first.png");
+            let second_picture = directory.path().join("second.png");
+            for (path, contents) in [(&old_picture, "old picture"), (&first_picture, "first picture"), (&second_picture, "second picture")] {
+                std::fs::write(path, contents).unwrap();
+            }
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            app.open_workspace(old.clone());
+            settle_conversation(&mut app);
+            let old_target = picture_picker_target(&app, crate::Pick::Attach).unwrap().unwrap();
+            app.state.project_input = "Old draft".into();
+            std::fs::rename(&old.root, directory.path().join("original-project")).unwrap();
+            let current = Workspace::create_at(&old.root, "Current", "New project", TargetRef::None, None).unwrap();
+            app.open_workspace(current.clone());
+            settle_conversation(&mut app);
+            app.state.project_input = "Current request".into();
+            let first_job = app.jobs.next_id();
+            app.attach(vec![first_picture]);
+            let first = wait_for_job(&mut app, first_job);
+            let second_job = app.jobs.next_id();
+            app.attach(vec![second_picture]);
+            let second = wait_for_job(&mut app, second_job);
+            app.send_message();
+            assert_eq!(app.state.project_input, "Current request");
+            // The original native picker returns after both replacement checks were registered.
+            let old_job = app.jobs.next_id();
+            app.handle_done(crate::jobs::Finished { job: u64::MAX, result: Ok(Done::ToAttach { files: vec![old_picture], target: old_target }) });
+            let old_checked = wait_for_job(&mut app, old_job);
+            let mut checked = [Some(old_checked), Some(first), Some(second)];
+            let mut current_finished = 0;
+            for index in order {
+                app.handle_done(checked[index].take().unwrap());
+                current_finished += usize::from(index != 0);
+                if current_finished < 2 {
+                    assert!(runs.started().is_empty(), "the replacement waits for both of its own checks in order {order:?}");
+                    assert_eq!(app.state.project_input, "Current request", "a stale picker or partial check cannot consume Send");
+                    assert_eq!(app.state.project_attachments.len(), current_finished, "only the replacement's checked pictures enter its draft");
+                    app.open_workspace(current.clone());
+                    assert_eq!(app.state.project_input, "Current request", "reopening must also wait for the replacement's remaining checks");
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while runs.started().is_empty() && std::time::Instant::now() < deadline {
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(runs.started(), [current.identity().unwrap().root().to_path_buf()], "the replacement sends once after both checks");
+            let mut pictures = vec![
+                std::fs::read(current.root.join("attachments/picture-1.png")).unwrap(),
+                std::fs::read(current.root.join("attachments/picture-2.png")).unwrap(),
+            ];
+            pictures.sort();
+            assert_eq!(pictures, [b"first picture".to_vec(), b"second picture".to_vec()]);
+            assert_eq!(std::fs::read_dir(current.root.join("attachments")).unwrap().count(), 2, "the stale picker's picture is never copied into the replacement");
+            assert!(app.pending_attach_checks.is_empty(), "all three completions release only their own counters");
+            assert!(app.restored_project_drafts.iter().any(|draft| draft.belongs_to(old.identity().unwrap()) && draft.text == "Old draft"));
+            app.runs.stop_all();
+        }
     }
 
     #[test]
@@ -5772,7 +5889,7 @@ mod tests {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
-        app.pending_attach_checks.insert(root.clone(), (identity.clone(), 1));
+        app.pending_attach_checks.insert(ProjectKey::from(&identity), 1);
         app.state.project_input = "Like this".into();
         app.send_message();
         assert!(app.send_after_checks.contains_key(&root));

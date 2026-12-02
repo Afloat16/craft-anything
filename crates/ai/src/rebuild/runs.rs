@@ -138,7 +138,7 @@ impl RunSet {
         let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
         if self.active() < self.limit && self.queue.is_empty() {
             let run = queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))?;
-            self.runs.insert(root, run);
+            self.insert_run(root, run);
             return Ok((Started::Running, adopted));
         }
         // Fail now, not when its turn comes, when no coding agent is set up.
@@ -148,6 +148,23 @@ impl RunSet {
         ws.set_status(Status::Stopped, "Waiting for a build slot.")?;
         self.queue.push_back((ws, opts));
         Ok((Started::Queued { position: self.queue.len() }, adopted))
+    }
+
+    fn insert_run(&mut self, root: PathBuf, run: RebuildRun) {
+        if let Some(previous) = self.runs.get_mut(&root) {
+            let project = previous.project_identity().ok().cloned();
+            let run_started = Some(previous.started());
+            // A finished worker can still have unpolled usage and completion events.
+            // Keep their context before its receiver is replaced by the next run.
+            self.deferred_events.extend(previous.poll().into_iter().map(|event| ProjectEvent {
+                root: root.clone(),
+                project: project.clone(),
+                run_started,
+                from_queue: false,
+                event,
+            }));
+        }
+        self.runs.insert(root, run);
     }
 
     fn retire_other_owners(&mut self, project: &ProjectIdentity) {
@@ -230,7 +247,7 @@ impl RunSet {
                 .and_then(|()| queued_request::start(&keep, saved.as_ref(), || (self.starter)(hub, ws, opts)));
             match started {
                 Ok(run) => {
-                    self.runs.insert(root, run);
+                    self.insert_run(root, run);
                 }
                 Err(e) => {
                     let message = e.for_people();
@@ -240,6 +257,7 @@ impl RunSet {
                 }
             }
         }
+        out.append(&mut self.deferred_events);
         out
     }
 
@@ -696,6 +714,65 @@ mod tests {
                 "the next run receives the request, its display text and its pictures after the queue is gone"
             );
         }
+    }
+
+    #[test]
+    fn a_large_legacy_request_can_wait_for_a_slot_without_rewriting_its_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Legacy", "Continue the saved request", TargetRef::None).unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let fresh = Workspace::create(directory.path(), "Fresh", "A new request", TargetRef::None).unwrap();
+        let message = "x".repeat(9 * 1024 * 1024);
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 4,
+            "message": &message,
+            "asked": std::time::UNIX_EPOCH + Duration::from_secs(17),
+            "shown": null,
+            "shown_pictures": [],
+            "feed_display": null,
+            "carried_notes": [],
+        }))
+        .unwrap();
+        let record = ws.inbox_dir().join("queued-request.json");
+        std::fs::write(&record, &bytes).unwrap();
+        let mut restored = RunOptions::default();
+        assert!(queued_request::restore(&ws, &mut restored).unwrap().is_some());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fake = StandIns::new();
+        let mut starter = fake.starter();
+        let observed = seen.clone();
+        let mut set = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            observed.lock().unwrap().push(opts.message.clone());
+            starter(hub, ws, opts)
+        }));
+        let hub = hub();
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        for attempt in 0..2 {
+            let reopened = Workspace::open(&ws.root).unwrap();
+            assert_eq!(set.start(&hub, reopened, RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+            assert!(std::fs::read(&record).unwrap() == bytes, "unchanged legacy requeue {attempt} preserves the original bytes");
+            if attempt == 0 {
+                assert_eq!(set.stop(&ws.root), Stopped::Unqueued);
+            }
+        }
+
+        let changed = RunOptions { message: Some(message.clone()), ..Default::default() };
+        assert_eq!(queued_request::save(&ws, &changed).unwrap_err().code, ErrorCode::OverLimit);
+        assert!(std::fs::read(&record).unwrap() == bytes, "the size limit still rejects a changed request without replacing the valid backup");
+        assert_eq!(queued_request::save(&fresh, &changed).unwrap_err().code, ErrorCode::OverLimit);
+        assert!(!fresh.inbox_dir().join("queued-request.json").exists(), "new requests still use the storage limit");
+
+        assert!(fake.finish(&blocker.root));
+        set.poll_with_identity(&hub);
+        assert!(set.is_running(&ws.root));
+        assert!(seen.lock().unwrap()[1].as_deref() == Some(message.as_str()), "the queued starter receives the intact original request");
+        assert!(!record.exists(), "starting consumes only the matching original backup");
+        // A copy whose cleanup was delayed must still respect the durable start receipt.
+        std::fs::write(&record, &bytes).unwrap();
+        assert_eq!(queued_request::save(&ws, &restored).unwrap_err().code, ErrorCode::FileChanged);
+        assert!(std::fs::read(&record).unwrap() == bytes, "an identical backup cannot bypass its receipt through the reuse path");
+        set.stop_all();
     }
 
     #[test]
@@ -1180,6 +1257,61 @@ mod tests {
         let first = set.retiring_runs.iter().map(|(_, run)| run).find(|run| run.started() == first_started).unwrap();
         assert_eq!(first.waiting()[0].id, old_note, "the original run and its unreceived note stay retained");
         set.stop_all();
+    }
+
+    #[test]
+    fn same_project_restarts_preserve_unpolled_usage_and_completion() {
+        for queued in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Project", "Continue this project", TargetRef::None).unwrap();
+            let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+            let owner = ws.identity().unwrap().clone();
+            let fake = StandIns::new();
+            let hub = hub();
+            let mut set = RunSet::new(1).with_starter(fake.starter());
+            set.start(&hub, ws.clone(), RunOptions::default()).unwrap();
+            let first_started = set.get_for_project(&owner).unwrap().started();
+            assert_eq!(set.start(&hub, ws.clone(), RunOptions::default()).unwrap_err().code, ErrorCode::BadInput);
+            assert_eq!(fake.started().len(), 1, "a still-running worker cannot be replaced");
+            assert!(fake.send(
+                &ws.root,
+                RunEvent::Agent(crate::AgentEvent::TurnDone {
+                    backend: "stand-in".into(),
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    tokens_unknown: false,
+                    cost_usd: Some(0.25),
+                    cost_is_estimate: false,
+                }),
+            ));
+            assert!(fake.finish(&ws.root));
+            if queued {
+                set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+                assert_eq!(set.start(&hub, ws.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+                assert!(fake.finish(&blocker.root));
+            } else {
+                assert_eq!(set.start(&hub, ws.clone(), RunOptions::default()).unwrap(), Started::Running);
+            }
+
+            let events = set.poll_with_identity(&hub);
+            let prior: Vec<_> = events.iter().filter(|update| update.project.as_ref() == Some(&owner)).collect();
+            assert_eq!(prior.len(), 2, "queued={queued}: the finished receiver's usage and completion are each retained once");
+            assert!(prior.iter().all(|update| update.root == owner.root() && update.run_started == Some(first_started) && !update.from_queue));
+            assert!(prior.iter().any(|update| matches!(update.event, RunEvent::Agent(crate::AgentEvent::TurnDone { input_tokens: 17, .. }))));
+            assert!(prior.iter().any(|update| matches!(update.event, RunEvent::Finished { .. })));
+            let current = set.get_for_project(&owner).unwrap();
+            let current_started = current.started();
+            assert_ne!(current_started, first_started);
+            assert!(current.is_running(), "the old completion does not finish the new run");
+            assert!(set.poll_with_identity(&hub).is_empty(), "draining the old receiver must not replay its events");
+            assert!(fake.send(&ws.root, RunEvent::Step { step: Step::Build, text: "The new run is working".into() }));
+            let current_events = set.poll_with_identity(&hub);
+            assert_eq!(current_events.len(), 1);
+            assert_eq!(current_events[0].project.as_ref(), Some(&owner));
+            assert_eq!(current_events[0].run_started, Some(current_started));
+            assert!(!current_events[0].from_queue);
+            set.stop_all();
+        }
     }
 
     #[test]

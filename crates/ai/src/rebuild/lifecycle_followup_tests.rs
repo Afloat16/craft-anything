@@ -1504,10 +1504,12 @@ fn finished_note_handoff_keeps_ownership_and_explicit_lost_conversation_returns(
     assert!(error.message.starts_with("The conversation was lost"));
     assert!(error.message.contains("could not be saved for a restart"), "a busy durable return must be reported");
     assert!(worker.pending_read.is_empty(), "returned notes are no longer pending delivery acknowledgement");
+    assert!(run.try_take_notes().is_err(), "a failed confirmed return keeps its acceptance evidence and notes until it can be saved");
+    assert_eq!(run.waiting().len(), 1);
+    drop(copy);
     let returned = run.take_notes();
     assert_eq!(returned.iter().map(|note| note.id).collect::<Vec<_>>(), [claimed], "explicit lost-conversation returns override their old read markers");
     assert!(run.returned_notes.lock().unwrap().is_empty(), "successful handoff releases the returned IDs");
-    drop(copy);
 
     // A hook may finish after the last relay. Finished-run handoff checks that claim too,
     // without taking a write reservation from an unrelated source copy.
@@ -1808,6 +1810,159 @@ fn a_fresh_session_sends_each_carried_identity_once_and_keeps_new_hook_notes() {
                 );
                 assert!(run.waiting().is_empty());
             }
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_return_attempts_every_note_and_retries_each_original_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(temp.path(), "Confirmed returns", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    for text in ["First return", "Second return", "Third return"] {
+        run.add_note(text.into(), text.into(), Vec::new());
+    }
+    let mut identities: Vec<_> = run.waiting().iter().map(notes::Carried::from).collect();
+    for identity in &mut identities {
+        identity.note.added = None;
+    }
+    let mut worker = notes_worker(&ws, &run);
+    worker.carried_in_prompt = identities.clone();
+    let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+    deliver_added(&mut worker, &mut ws, &added);
+    drop(added);
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    for index in [0, 2] {
+        std::fs::create_dir(dir.join(format!("{}.prompt.json", identities[index].id))).unwrap();
+    }
+    let error = worker.give_back_taken(&ws, ToolError::new(ErrorCode::ProgramFailed, "The accepted turn was empty."));
+    assert!(error.message.starts_with("The accepted turn was empty."));
+    for index in [0, 2] {
+        assert!(error.message.contains(&format!("{}.prompt.json", identities[index].id)), "every failed return is reported: {}", error.message);
+    }
+    assert!(dir.join(format!("{}.prompt.json", identities[1].id)).is_file(), "a blocked earlier return cannot skip a later note");
+    assert!(run.try_pending_notes().is_err(), "uncleared acceptance evidence cannot be handed to another worker");
+    assert_eq!(run.waiting().len(), 3, "a retry failure preserves the whole batch in the retained run");
+    for index in [0, 2] {
+        std::fs::remove_dir(dir.join(format!("{}.prompt.json", identities[index].id))).unwrap();
+    }
+    assert_eq!(run.try_pending_notes().unwrap().len(), 3, "the same window can retry each confirmed return after storage recovers");
+    let again = worker.added(&mut ws, false, true).unwrap().unwrap();
+    deliver_added(&mut worker, &mut ws, &again);
+    drop(again);
+    assert!(run.waiting().is_empty());
+    for identity in identities {
+        assert!(notes::recover(&dir, &[identity]).is_err(), "resubmission records the original undated identity as accepted again");
+    }
+}
+
+#[test]
+fn a_returned_legacy_identity_survives_recovery_and_runtime_carried_snapshots() {
+    for carried_snapshot in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(temp.path(), "Returned legacy note", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        run.add_note("Keep this original request".into(), "Original request".into(), Vec::new());
+        let note = run.waiting()[0].clone();
+        let mut original = notes::Carried::from(&note);
+        original.note.added = None;
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        notes::take_for_prompt(&dir, note.id).unwrap();
+        notes::begin_prompt(&dir, &note, Some(&original)).unwrap();
+        notes::accept_prompt(&dir, &note, Some(&original)).unwrap();
+        notes::return_note(&dir, &note, Some(&original)).unwrap();
+        drop(run);
+
+        let reopened = Workspace::open(&ws.root).unwrap();
+        let restored = bare_run(&reopened);
+        let carried = if carried_snapshot { vec![notes::Carried::from(&note)] } else { Vec::new() };
+        let (waiting, acknowledgements) = notes::recover(&dir, &carried).unwrap();
+        assert!(acknowledgements.is_empty());
+        restored.restore_waiting(waiting).unwrap();
+        let mut worker = notes_worker(&reopened, &restored);
+        if carried_snapshot {
+            worker.hold_carried_notes(&carried);
+            let (mut agent, requests, output) = crate::agent::tests::mailbox_conversation();
+            output.send(AgentEvent::TurnDone {
+                backend: "fixture".into(), input_tokens: 1, output_tokens: 1, tokens_unknown: false, cost_usd: None, cost_is_estimate: false,
+            }).unwrap();
+            worker.converse_turn(&mut ws, &mut agent, &note.text, false, false).unwrap();
+            assert_eq!(requests.try_recv().unwrap().as_deref(), Some(note.text.as_str()));
+        } else {
+            let added = worker.added(&mut ws, false, true).unwrap().unwrap();
+            deliver_added(&mut worker, &mut ws, &added);
+            drop(added);
+        }
+        drop(worker);
+        drop(restored);
+        assert!(notes::recover(&dir, &[original]).is_err(), "the original undated snapshot must not recreate an accepted recovered note");
+        assert!(notes::recover(&dir, &[notes::Carried::from(&note)]).is_err(), "the dated runtime identity is accepted too");
+    }
+}
+#[test]
+fn an_empty_fresh_turn_retries_its_actual_prompt_without_reopening_the_lost_session() {
+    struct LostThenEmpty {
+        dir: PathBuf,
+        sent: Vec<String>,
+        lost: bool,
+        lose_retry: bool,
+    }
+    impl Conversation for LostThenEmpty {
+        fn send(&mut self, text: &str) {
+            self.sent.push(text.into());
+            self.lost = false;
+        }
+        fn session_lost(&self) -> bool {
+            self.lost
+        }
+        fn session_id(&self) -> Option<String> {
+            (!self.lost && self.sent.len() >= 2).then(|| "fresh-session".into())
+        }
+        fn last_turn_empty(&self) -> bool {
+            self.sent.len() == 2
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            self.lost = self.sent.len() == 1 || (self.lose_retry && self.sent.len() == 3);
+            let mut events = Vec::new();
+            if self.sent.len() == 1 {
+                assert_eq!(notes::claim(&self.dir).len(), 1);
+            }
+            if self.lost {
+                events.push(AgentEvent::Error { message: "The submitted session was lost.".into(), remediation: None, log: None });
+            } else if !self.last_turn_empty() {
+                events.push(AgentEvent::TextDelta { text: "The retry received the complete fresh prompt.".into() });
+            }
+            events.push(AgentEvent::TurnDone {
+                backend: "fixture".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false,
+            });
+            events
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool { false }
+    }
+    for lose_retry in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(temp.path(), "Empty fresh turn", "Build it", TargetRef::None).unwrap();
+        let run = bare_run(&ws);
+        run.add_note("Keep the hook instructions in every retry".into(), "Hook instructions".into(), Vec::new());
+        let mut worker = notes_worker(&ws, &run);
+        let mut agent = LostThenEmpty { dir: notes::notes_dir(&ws.inbox_dir()), sent: Vec::new(), lost: false, lose_retry };
+        let result = worker.builder_turn_scanning(
+            &mut ws, &mut agent, "The original follow-up", false, Some("Fresh project context".into()), |_, _| Ok("unchanged app".into()),
+        );
+        assert_eq!(agent.sent.len(), 3, "an empty fresh turn retries once, and a later loss cannot reuse its consumed fresh-start context");
+        assert_ne!(agent.sent[0], agent.sent[1]);
+        assert_eq!(agent.sent[2], agent.sent[1], "the retry must retain the actual fresh prompt and its hook notes");
+        assert!(agent.sent[2].contains("Keep the hook instructions in every retry"));
+        if lose_retry {
+            assert!(result.is_err());
+            assert_eq!(run.try_pending_notes().unwrap().len(), 1, "a later lost fresh session returns the instructions");
+            assert!(ws.manifest.agent_session.is_none());
+        } else {
+            assert_eq!(result.unwrap(), "The retry received the complete fresh prompt.");
+            assert!(run.waiting().is_empty());
+            assert_eq!(ws.manifest.agent_session.as_deref(), Some("fresh-session"));
         }
     }
 }

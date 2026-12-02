@@ -12,6 +12,7 @@ fn run(ws: &Workspace) -> (RebuildRun, Sender<RunEvent>, Arc<Mutex<feed::FeedLog
         preview: Arc::default(),
         notes: Arc::default(),
         returned_notes: Arc::default(),
+        note_returns: Arc::default(),
         clean_room: false,
         feed: feed.clone(),
         root: ws.root.clone(),

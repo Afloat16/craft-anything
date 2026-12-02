@@ -331,6 +331,8 @@ When a lost session requires a fresh conversation, the initial carried notes alr
 in its message are not appended again. Later notes are appended normally; the complete batch
 still participates in acceptance and recovery. A failed batch submission attempts every
 prepared-note rollback and reports all restoration failures together with the original error.
+An empty fresh conversation retries the actual fresh prompt, including the notes its lost
+predecessor had read. Its consumed fresh-start context cannot reopen that predecessor again.
 The local prompt moves `<id>.json` to `<id>.prompt.json`, then to `<id>.sending.json` before
 calling the adapter. A confirmed local refusal restores the prepared record. Acceptance first
 saves a version-1 receipt under `accepted/`, then moves the submitting record to
@@ -344,6 +346,9 @@ repeating words from its combined message. If an acceptance receipt cannot be wr
 the submitting record remains, and recovery stops for reconciliation rather than replaying a
 possibly accepted prompt. Every submission, including one without notes, holds the original
 project's reservation through local acceptance and releases it before polling the turn.
+The permanent `inbox/notes-submission.lock` serializes receipt checks, submission claims and
+receipt transitions across shared reservation holders. Keeping it beside the notes directory
+preserves its identity when ordinary note cleanup removes or moves that directory.
 An existing regular `*.read.json` marker means the hook already claimed the note; delayed
 bookkeeping does not put it back into the unsent queue or a finished run's next message.
 The final no-prompt check still acknowledges claimed notes, including request settings and
@@ -363,7 +368,11 @@ the storage error. If the original project or its read markers cannot be verifie
 handoff, or the returned payload cannot be saved, the queue stays in that run's memory and the
 failure is reported. Unsaved memory-only notes do not survive process exit.
 After a failed return save, ordinary restaging cannot retire an existing acceptance receipt;
-the request stays retained and the unresolved delivery error remains visible.
+the request stays retained and the unresolved delivery error remains visible. Every confirmed
+return is attempted even when another note fails. The retained run keeps failed notes with
+their original identities and retries those returns before preparing or handing off the notes.
+Recovered returned notes keep their original identity through restaging, so acceptance records
+both an undated legacy identity and its dated runtime identity.
 
 ## Newer files
 

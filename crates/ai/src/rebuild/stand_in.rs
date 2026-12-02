@@ -64,6 +64,7 @@ impl StandIns {
                 preview: Arc::default(),
                 notes: Arc::default(),
                 returned_notes: Arc::default(),
+                note_returns: Arc::default(),
                 clean_room,
                 feed,
                 root: ws.root.clone(),

@@ -694,9 +694,9 @@ pub struct CraftApp {
     pub drafts: std::collections::HashMap<u64, project::Draft>,
     /// A picture still being pasted into the open project's prompt box (`paste_pictures`).
     pub pending_paste: Option<project::PendingPaste>,
-    /// Picture-size checks still running for each project's prompt box, and for Make. Send and
-    /// Make Start wait only for their own destination.
-    pending_attach_checks: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, usize)>,
+    /// Picture-size checks still running for each project's prompt box. Distinct generations
+    /// at one path keep independent waits, including late results from an old picker.
+    pending_attach_checks: std::collections::HashMap<ProjectKey, usize>,
     /// Canonical identities find the UI path under which that project's draft was saved.
     project_draft_roots: std::collections::BTreeMap<PathBuf, (craft_anything_engine::workspace::ProjectIdentity, PathBuf)>,
     /// Preferences loaded from another process stay separate until their generation matches.
