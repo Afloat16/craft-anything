@@ -1,4 +1,4 @@
-name: Validate exact receipt delivery follow-up
+name: Validate exact project-state write follow-up
 
 'on':
   push:
@@ -31,14 +31,14 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=877b89c2325525db5c6536459fefbe76e77959fb
-        export LIFECYCLE_SOURCE_TREE=872dd7d3cb2922ae9961b5dc10e68a0f2fda0af9
+        export LIFECYCLE_SOURCE_SHA=d234119f0bfa1f072ff33592899cdaf4d3e676e1
+        export LIFECYCLE_SOURCE_TREE=a37e7edbe8d97771aa2ff6b6b47e50efe23522ec
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-linux"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/receipt-delivery-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         export LIFECYCLE_NEGATIVE_SCRIPT="$RUNNER_TEMP/lifecycle-review-negative.py"
         git show HEAD:.github/receipt-delivery-followup/negative.py > "$LIFECYCLE_NEGATIVE_SCRIPT"
-        git fetch --no-tags --depth=1 origin 6ecb00eba17b78504db510d0e5692d6a5de807f3
+        git fetch --no-tags --depth=1 origin 877b89c2325525db5c6536459fefbe76e77959fb
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python "$RUNNER_TEMP/lifecycle-review-runner.py" linux
@@ -63,8 +63,8 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=877b89c2325525db5c6536459fefbe76e77959fb
-        export LIFECYCLE_SOURCE_TREE=872dd7d3cb2922ae9961b5dc10e68a0f2fda0af9
+        export LIFECYCLE_SOURCE_SHA=d234119f0bfa1f072ff33592899cdaf4d3e676e1
+        export LIFECYCLE_SOURCE_TREE=a37e7edbe8d97771aa2ff6b6b47e50efe23522ec
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-windows"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/receipt-delivery-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
@@ -92,11 +92,12 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=877b89c2325525db5c6536459fefbe76e77959fb
-        export LIFECYCLE_SOURCE_TREE=872dd7d3cb2922ae9961b5dc10e68a0f2fda0af9
+        export LIFECYCLE_SOURCE_SHA=d234119f0bfa1f072ff33592899cdaf4d3e676e1
+        export LIFECYCLE_SOURCE_TREE=a37e7edbe8d97771aa2ff6b6b47e50efe23522ec
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-macos"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/receipt-delivery-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
         git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
         python3 "$RUNNER_TEMP/lifecycle-review-runner.py" macos
+

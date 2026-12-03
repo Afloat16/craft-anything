@@ -63,7 +63,12 @@ REQUIRED_REGRESSIONS = [
     'rebuild::notes::recovery_batch_tests::a_failed_carried_move_restores_pending_notes_and_reports_every_unrestored_owner',
     'rebuild::notes::recovery_batch_tests::recovery_finishes_an_interrupted_withdrawal_and_keeps_other_notes_deliverable',
 ]
-REQUIRED_ENGINE_REGRESSIONS = ["workspace::lifecycle::tests::reserved_settings_and_answers_require_the_original_workspace_and_write_guard"]
+REQUIRED_ENGINE_REGRESSIONS = [
+    "workspace::lifecycle::tests::reserved_settings_and_answers_require_the_original_workspace_and_write_guard",
+    "questions::tests::marking_questions_reports_read_failure_and_preserves_history",
+    "workspace::tests::a_failed_person_edit_keeps_memory_and_external_manifest_changes",
+]
+REQUIRED_UNIX_ENGINE_REGRESSIONS = ["questions::tests::adding_a_question_preserves_history_when_the_file_cannot_be_read"]
 REQUIRED_CLI_REGRESSIONS = ["builder_notes_reports_a_busy_submission_lock_and_can_retry", "builder_notes_reports_preflight_errors_without_delivering_or_marking_any_note_read"]
 
 
@@ -130,7 +135,7 @@ def command_plan(mode):
     ]
 
 
-def run_command(label, args, needs_tests, logs, source, tree):
+def run_command(label, args, needs_tests, logs, source, tree, mode):
     source_guard(source, tree, "before-" + label)
     print("RUN", label, " ".join(args), flush=True)
     started = time.monotonic()
@@ -153,6 +158,8 @@ def run_command(label, args, needs_tests, logs, source, tree):
     source_guard(source, tree, "after-" + label)
     passed = returncode == 0 and (not needs_tests or bool(passing_summaries))
     required = {"engine-full-crate": REQUIRED_ENGINE_REGRESSIONS, "ai-full-crate": REQUIRED_REGRESSIONS, "cli-full-crate": REQUIRED_CLI_REGRESSIONS}.get(label, [])
+    if label == "engine-full-crate" and mode in ("linux", "macos"):
+        required = required + REQUIRED_UNIX_ENGINE_REGRESSIONS
     missing = sorted(set(required) - passed_tests)
     passed = passed and not missing
     result = {
@@ -203,16 +210,16 @@ def main():
         for label, args, needs_tests in command_plan(mode):
             # A test failure is retained while independent remaining checks run.
             # Any source/index mutation stops the run immediately in the guard.
-            report["commands"].append(run_command(label, args, needs_tests, logs, source, tree))
+            report["commands"].append(run_command(label, args, needs_tests, logs, source, tree, mode))
         positive_tests = {result["label"]: result["passed"] for result in report["commands"]}
         # Each mutation depends only on the positive suite for its own crate. Independent
         # lint, platform, or other-crate failures remain visible without hiding this evidence.
         if mode == "linux":
             negative = Path(os.environ["LIFECYCLE_NEGATIVE_SCRIPT"]).resolve()
             require(negative.is_relative_to(runner_temp) and not negative.is_relative_to(root), "negative harness must be outside source")
-            for group in ("ai",):
+            for group in ("engine",):
                 if positive_tests.get(group + "-full-crate", False):
-                    report["commands"].append(run_command("scoped-" + group + "-negative-controls", [sys.executable, str(negative), group], False, logs, source, tree))
+                    report["commands"].append(run_command("scoped-" + group + "-negative-controls", [sys.executable, str(negative), group], False, logs, source, tree, mode))
         if all(result["passed"] for result in report["commands"]):
             report["status"] = "PASS"
     except Exception as error:
