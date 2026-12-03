@@ -1,0 +1,59 @@
+name: Validate R2.2 shared Windows gate
+
+on:
+  push:
+    branches: [validate/r2.2-shared-windows-gate-20261204]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@94c8262155ee5424556db4e4983fe80ef9e779ba
+    with:
+      os: '["windows-2022"]'
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      timeout-minutes: 45
+      setup-command: |
+        git fetch --no-tags origin b660583997c22650a03bfda4d7255d482ce0011c --depth=1
+        git checkout --detach b660583997c22650a03bfda4d7255d482ce0011c
+        test "$(git rev-parse HEAD)" = b660583997c22650a03bfda4d7255d482ce0011c
+        test "$(git rev-parse 'HEAD^{tree}')" = f4373b7553c3d2127afc015b3bf4147364ab0a7f
+        test "$(git hash-object .github/workflows/ci.yml)" = 89d6f1d8014002449fe6405c1bb9c458feea3612
+        test -z "$(git status --porcelain --untracked-files=no)"
+      windows-command: |
+        cargo test --locked -p craft-anything-platform
+        test "$(git rev-parse HEAD)" = b660583997c22650a03bfda4d7255d482ce0011c
+        test "$(git rev-parse 'HEAD^{tree}')" = f4373b7553c3d2127afc015b3bf4147364ab0a7f
+        test -z "$(git status --porcelain --untracked-files=no)"
+  selection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: harness
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Afloat16/craft-anything
+          ref: b660583997c22650a03bfda4d7255d482ce0011c
+          persist-credentials: false
+          path: source
+          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-common-actions
+          ref: 94c8262155ee5424556db4e4983fe80ef9e779ba
+          persist-credentials: false
+          path: shared
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+      - name: Exercise actual shared selector on exact-source fixtures
+        shell: bash
+        working-directory: source
+        env:
+          SELECTOR_SCRIPT: ${{ github.workspace }}/shared/actions/select-platforms/select_platforms.py
+        run: python ../harness/.github/validation/r2.2-selector.py
