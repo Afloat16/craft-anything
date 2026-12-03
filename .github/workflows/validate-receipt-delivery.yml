@@ -31,8 +31,8 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=a4bf002277287604e9c3ed836f0fe1c6429f1b83
-        export LIFECYCLE_SOURCE_TREE=d4150d34c98af8e57920e417415f5328d76724ec
+        export LIFECYCLE_SOURCE_SHA=3c755a6bd6729be536a6fb92ae2cf104de092281
+        export LIFECYCLE_SOURCE_TREE=937fe579f16668de1f3bd788b5215f9f1274d219
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-linux"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/receipt-delivery-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
@@ -63,8 +63,8 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=a4bf002277287604e9c3ed836f0fe1c6429f1b83
-        export LIFECYCLE_SOURCE_TREE=d4150d34c98af8e57920e417415f5328d76724ec
+        export LIFECYCLE_SOURCE_SHA=3c755a6bd6729be536a6fb92ae2cf104de092281
+        export LIFECYCLE_SOURCE_TREE=937fe579f16668de1f3bd788b5215f9f1274d219
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-windows"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/receipt-delivery-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
@@ -92,8 +92,8 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=a4bf002277287604e9c3ed836f0fe1c6429f1b83
-        export LIFECYCLE_SOURCE_TREE=d4150d34c98af8e57920e417415f5328d76724ec
+        export LIFECYCLE_SOURCE_SHA=3c755a6bd6729be536a6fb92ae2cf104de092281
+        export LIFECYCLE_SOURCE_TREE=937fe579f16668de1f3bd788b5215f9f1274d219
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-macos"
         export CARGO_TERM_COLOR=never
         git show HEAD:.github/receipt-delivery-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
