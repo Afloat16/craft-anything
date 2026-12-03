@@ -1270,6 +1270,9 @@ impl Workspace {
 
     /// Change person-owned fields while a compound operation holds its exclusive reservation.
     pub fn set_person_reserved(&mut self, guard: &ProjectGuard, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
+        if self.is_read_only() {
+            return Err(lifecycle::newer_project(self.manifest.version));
+        }
         self.identity()?.check_directory(&self.root)?;
         guard.check_exclusive(self.identity()?)?;
         self.manifest = Self::read_manifest_at(&self.root)?;
