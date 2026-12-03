@@ -89,7 +89,7 @@ fn set_told_reserved(ws: &Workspace, these: &[AskedQuestion], told: bool, guard:
     ws.identity()?.check_directory(&ws.root)?;
     guard.check(ws.identity()?)?;
     let _alone = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut items = load(ws);
+    let mut items = load_checked(ws)?;
     let mut changed = false;
     for item in items.iter_mut().filter(|q| these.iter().any(|t| t.at_ms == q.at_ms && t.question == q.question)) {
         item.told = told;
@@ -107,19 +107,27 @@ struct File {
 
 /// A project's questions, oldest first; none when there are none or the file can't be read.
 pub fn load(ws: &Workspace) -> Vec<AskedQuestion> {
-    let Ok(identity) = ws.identity() else { return Vec::new() };
-    if identity.check_read(&ws.root).is_err() {
-        return Vec::new();
-    }
-    let Ok(bytes) = std::fs::read(ws.root.join(QUESTIONS_FILE)) else { return Vec::new() };
-    if identity.check_read(&ws.root).is_err() {
-        return Vec::new();
-    }
+    load_checked(ws).unwrap_or_default()
+}
+
+/// Mutations must not mistake a failed read or changed project for an empty history. Missing
+/// files and, for compatibility, malformed JSON still count as empty; other failures propagate.
+fn load_checked(ws: &Workspace) -> Result<Vec<AskedQuestion>, ToolError> {
+    let identity = ws.identity()?;
+    identity.check_read(&ws.root)?;
+    let path = ws.root.join(QUESTIONS_FILE);
+    let read = std::fs::read(&path);
+    identity.check_read(&ws.root)?;
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(ToolError::io(path.display(), error)),
+    };
     match serde_json::from_slice::<File>(&bytes) {
-        Ok(f) => f.items,
+        Ok(f) => Ok(f.items),
         Err(e) => {
             log::warn!("the questions of {} couldn't be read: {e}", ws.root.display());
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 }
@@ -128,7 +136,7 @@ pub fn load(ws: &Workspace) -> Vec<AskedQuestion> {
 pub fn add(ws: &Workspace, asked: AskedQuestion) -> Result<(), ToolError> {
     let _project = ws.reserve()?;
     let _alone = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut items = load(ws);
+    let mut items = load_checked(ws)?;
     items.push(asked);
     let extra = items.len().saturating_sub(KEPT);
     items.drain(..extra);
@@ -168,6 +176,62 @@ mod tests {
         std::fs::write(ws.root.join(QUESTIONS_FILE), "not json").unwrap();
         mark_told(&ws, &[asked("q", 0)]).unwrap();
         assert_eq!(std::fs::read_to_string(ws.root.join(QUESTIONS_FILE)).unwrap(), "not json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_a_question_preserves_history_when_the_file_cannot_be_read() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "a snake game", TargetRef::None).unwrap();
+        let mut history = vec![asked("where", 0), asked("why", 1)];
+        for question in &history {
+            add(&ws, question.clone()).unwrap();
+        }
+        let path = ws.root.join(QUESTIONS_FILE);
+        let before = std::fs::read(&path).unwrap();
+        let saved = d.path().join("saved-questions");
+        std::fs::create_dir(&saved).unwrap();
+        let saved_history = saved.join(QUESTIONS_FILE);
+        std::fs::rename(&path, &saved_history).unwrap();
+        // Reading a directory fails even as root; an atomic write could replace this symlink.
+        std::os::unix::fs::symlink(&saved, &path).unwrap();
+        let next = asked("what next", 2);
+        assert!(add(&ws, next.clone()).is_err(), "adding a question must fail when the existing questions cannot be read");
+        assert_eq!(std::fs::read_link(&path).unwrap(), saved);
+        assert_eq!(std::fs::read(&saved_history).unwrap(), before);
+        assert!(load(&ws).is_empty(), "display remains usable when the questions cannot be read");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&saved_history, &path).unwrap();
+        assert_eq!(load(&ws), history);
+        add(&ws, next.clone()).unwrap();
+        history.push(next);
+        assert_eq!(load(&ws), history, "retrying keeps every previous answer before the new one");
+    }
+
+    #[test]
+    fn marking_questions_reports_read_failure_and_preserves_history() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "a snake game", TargetRef::None).unwrap();
+        let mut history = vec![asked("where", 0), asked("why", 1)];
+        for question in &history {
+            add(&ws, question.clone()).unwrap();
+        }
+        let path = ws.root.join(QUESTIONS_FILE);
+        let before = std::fs::read(&path).unwrap();
+        let saved = d.path().join("saved-questions.json");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(mark_told(&ws, &history[..1]).is_err(), "marking a question must fail when the existing questions cannot be read");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(&saved).unwrap(), before);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        assert_eq!(load(&ws), history, "a failed delivery must leave the original questions untold");
+        mark_told(&ws, &history[..1]).unwrap();
+        history[0].told = true;
+        assert_eq!(load(&ws), history, "retrying marks only the delivered question");
     }
 
     /// Kept before the mode was recorded: it may have come from inside the original.

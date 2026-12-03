@@ -1275,12 +1275,14 @@ impl Workspace {
         }
         self.identity()?.check_directory(&self.root)?;
         guard.check_exclusive(self.identity()?)?;
-        self.manifest = Self::read_manifest_at(&self.root)?;
-        if self.is_read_only() {
-            return Err(lifecycle::newer_project(self.manifest.version));
+        let mut manifest = Self::read_manifest_at(&self.root)?;
+        if manifest.version > MANIFEST_VERSION {
+            return Err(lifecycle::newer_project(manifest.version));
         }
-        f(&mut self.manifest);
-        self.write_manifest(&self.manifest, guard)
+        f(&mut manifest);
+        self.write_manifest(&manifest, guard)?;
+        self.manifest = manifest;
+        Ok(())
     }
 
     fn write_manifest(&self, manifest: &Manifest, guard: &ProjectGuard) -> Result<(), ToolError> {
@@ -2729,6 +2731,43 @@ mod tests {
         expected.builder = Some("Chosen builder".into());
         assert_eq!(Workspace::open(&run.root).unwrap().manifest, expected, "stale settings must keep the latest build and session");
         assert_eq!(person.manifest, expected);
+    }
+
+    #[test]
+    fn a_failed_person_edit_keeps_memory_and_external_manifest_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Original name", "Keep my settings", TargetRef::None).unwrap();
+        let before = ws.manifest.clone();
+        let path = ws.root.join(MANIFEST);
+        let mut other = Workspace::open(&ws.root).unwrap();
+        other.set_person(|manifest| manifest.builder = Some("The other window's builder".into())).unwrap();
+        let latest = other.manifest;
+        let latest_bytes = std::fs::read(&path).unwrap();
+        let mut replacement = latest.clone();
+        replacement.generation = Some(lifecycle::generation().unwrap());
+        let replacement_bytes = serde_json::to_vec_pretty(&replacement).unwrap();
+
+        let error = ws
+            .set_person(|manifest| {
+                manifest.name = "Unsaved name".into();
+                manifest.builder = Some("Unsaved builder".into());
+                // Change the real file after the edit was prepared. The final guard must
+                // refuse this incarnation change on every platform, including privileged runners.
+                std::fs::write(&path, &replacement_bytes).unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes, "a failed edit must leave the replacement on disk unchanged");
+        assert_eq!(ws.manifest, before, "a failed edit must not publish unsaved values in memory");
+
+        // Once the original incarnation is restored, retry from its latest saved fields,
+        // not from the stale memory retained after the refusal.
+        std::fs::write(&path, latest_bytes).unwrap();
+        ws.rename("Saved name").unwrap();
+        let mut expected = latest;
+        expected.name = "Saved name".into();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest, expected);
+        assert_eq!(ws.manifest, expected);
     }
 
     #[test]
