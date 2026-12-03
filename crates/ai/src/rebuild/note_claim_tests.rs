@@ -145,3 +145,36 @@ fn the_hook_leaves_matching_pending_and_prepared_copies_for_prompt_submission() 
     let (waiting, read) = recover(&dir, &[]).unwrap();
     assert!(waiting.is_empty() && read.is_empty(), "no accepted prepared residue may block the next startup");
 }
+
+#[test]
+fn hook_preflight_validates_answers_before_claiming_any_note() {
+    for questions in [serde_json::Value::Null, serde_json::json!(["not a question record"])] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let first = note(7);
+        let bad = note(8);
+        for note in [&first, &bad] {
+            hand_over_note(&dir, note, &note.text, false).unwrap();
+        }
+        let path = pending(&dir, bad.id);
+        let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        file["questions"] = questions;
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let first_bytes = fs::read(pending(&dir, first.id)).unwrap();
+        let bad_bytes = fs::read(&path).unwrap();
+        let error = claim_checked(&dir).expect_err("invalid answers must be rejected before hook delivery");
+        assert!(error.message.contains("Waiting note 8"));
+        assert_eq!(fs::read(pending(&dir, first.id)).unwrap(), first_bytes);
+        assert_eq!(fs::read(&path).unwrap(), bad_bytes);
+        assert!(!read(&dir, first.id).exists() && !read(&dir, bad.id).exists());
+
+        // Older records omitted the field. They remain readable as an empty answer list.
+        file.as_object_mut().unwrap().remove("questions");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(claim_checked(&dir).unwrap().texts, [first.text, bad.text]);
+        let (waiting, receipts) = recover(&dir, &[]).unwrap();
+        assert!(waiting.is_empty());
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|receipt| receipt.note.questions.is_empty()));
+    }
+}

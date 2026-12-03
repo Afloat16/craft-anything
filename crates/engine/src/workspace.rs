@@ -1083,7 +1083,8 @@ impl Workspace {
         self.identity()?.reserve()
     }
 
-    fn reserve_exclusive(&self) -> Result<ProjectGuard, ToolError> {
+    /// Reserve one compound manifest operation, including this workspace's captured path.
+    pub fn reserve_exclusive(&self) -> Result<ProjectGuard, ToolError> {
         self.identity()?.check_directory(&self.root)?;
         self.identity()?.reserve_exclusive()
     }
@@ -1264,9 +1265,19 @@ impl Workspace {
             return Err(lifecycle::newer_project(self.manifest.version));
         }
         let guard = self.reserve_exclusive()?;
+        self.set_person_reserved(&guard, f)
+    }
+
+    /// Change person-owned fields while a compound operation holds its exclusive reservation.
+    pub fn set_person_reserved(&mut self, guard: &ProjectGuard, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
+        self.identity()?.check_directory(&self.root)?;
+        guard.check_exclusive(self.identity()?)?;
         self.manifest = Self::read_manifest_at(&self.root)?;
+        if self.is_read_only() {
+            return Err(lifecycle::newer_project(self.manifest.version));
+        }
         f(&mut self.manifest);
-        self.write_manifest(&self.manifest, &guard)
+        self.write_manifest(&self.manifest, guard)
     }
 
     fn write_manifest(&self, manifest: &Manifest, guard: &ProjectGuard) -> Result<(), ToolError> {

@@ -171,3 +171,104 @@ fn a_stale_acknowledgement_preserves_a_reused_ids_read_receipt() {
         }
     }
 }
+
+#[test]
+fn a_stale_acknowledgement_cannot_restore_an_older_language_request() {
+    use craft_anything_engine::workspace::WebsiteLanguage;
+
+    for replaced in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(temp.path(), "Stale language acknowledgement", "Build it", TargetRef::None).unwrap();
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        let note = receipt_note();
+        notes::hand_over_note(&dir, &note, &note.text, false).unwrap();
+        assert_eq!(notes::claim(&dir).as_slice(), std::slice::from_ref(&note.text));
+        let (_, captured) = notes::recover(&dir, &[]).unwrap();
+        let mut delayed = check_worker(&ws, false);
+        delayed.self_check = Some((kind("website"), 90.0));
+        delayed.pending_read = captured.clone();
+        let mut current = check_worker(&ws, false);
+        current.pending_read = captured;
+        current.finish_read_notes(&mut ws).unwrap();
+        kind("website").record_requests(&mut ws, &["Translate the site into French"]).unwrap();
+
+        let mut newer = note.clone();
+        newer.text = "Translate the site into Spanish".into();
+        newer.shown = newer.text.clone();
+        newer.added += Duration::from_secs(1);
+        if replaced {
+            notes::hand_over_note(&dir, &newer, &newer.text, false).unwrap();
+            assert_eq!(notes::claim(&dir).as_slice(), std::slice::from_ref(&newer.text));
+        }
+        delayed.finish_read_notes(&mut ws).unwrap();
+        assert!(delayed.pending_read.is_empty());
+        assert_eq!(
+            Workspace::open(&ws.root).unwrap().manifest.website_language,
+            Some(WebsiteLanguage::Requested { tag: "fr".into() }),
+            "a retired or replaced receipt cannot apply its old language request"
+        );
+
+        if !replaced {
+            notes::hand_over_note(&dir, &newer, &newer.text, false).unwrap();
+            assert_eq!(notes::claim(&dir).as_slice(), std::slice::from_ref(&newer.text));
+        }
+        let (_, captured) = notes::recover(&dir, &[]).unwrap();
+        current.self_check = Some((kind("website"), 90.0));
+        current.pending_read = captured;
+        current.finish_read_notes(&mut ws).unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, Some(WebsiteLanguage::Requested { tag: "es".into() }));
+    }
+}
+
+#[test]
+fn a_stale_acknowledgement_preserves_a_new_delivery_of_the_same_note() {
+    for changed_answers in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(temp.path(), "Repeated note delivery", "Build it", TargetRef::None).unwrap();
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        let note = receipt_note();
+        let origin = notes::Carried::from(&note);
+        notes::hand_over_note_from(&dir, &note, &note.text, false, Some(&origin)).unwrap();
+        assert_eq!(notes::claim(&dir).as_slice(), std::slice::from_ref(&note.text));
+        let (_, captured) = notes::recover(&dir, &[]).unwrap();
+        let mut delayed = check_worker(&ws, false);
+        delayed.pending_read = captured;
+
+        // A confirmed empty turn returns the same request. Its next hook delivery may
+        // carry a newly answered question or a different rendered context around it.
+        let mut progress = notes::ReturnProgress::default();
+        notes::return_note(&dir, &note, Some(&origin), &mut progress).unwrap();
+        let mut newer = note.clone();
+        let text = if changed_answers {
+            let question = AskedQuestion {
+                deep: false,
+                ..AskedQuestion::new("Which layout should stay?".into(), "The original layout".into(), true, "Fixture".into(), None, 0)
+            };
+            craft_anything_engine::questions::add(&ws, question.clone()).unwrap();
+            newer.questions.push(question);
+            note.text.clone()
+        } else {
+            format!("The builder has this additional context.\n{}", note.text)
+        };
+        assert_eq!(notes::Carried::from(&newer), origin, "the saved request identity has not changed");
+        notes::hand_over_note_from(&dir, &newer, &text, false, Some(&origin)).unwrap();
+        assert_eq!(notes::claim(&dir).as_slice(), std::slice::from_ref(&text));
+        let receipt = dir.join(format!("{}.read.json", note.id));
+        let before = std::fs::read(&receipt).unwrap();
+        delayed.finish_read_notes(&mut ws).unwrap();
+        assert_eq!(std::fs::read(&receipt).expect("the earlier delivery cannot retire its successor's receipt"), before);
+        assert!(!dir.join("accepted").exists(), "the stale delivery cannot create acceptance for its successor");
+        if changed_answers {
+            assert_eq!(craft_anything_engine::questions::untold(&ws, false), newer.questions);
+        }
+
+        let (_, captured) = notes::recover(&dir, &[]).unwrap();
+        assert_eq!(captured.len(), 1);
+        let mut current = check_worker(&ws, false);
+        current.pending_read = captured;
+        current.finish_read_notes(&mut ws).unwrap();
+        assert!(!receipt.exists());
+        assert!(craft_anything_engine::questions::untold(&ws, false).is_empty());
+        assert_eq!(notes::recover(&dir, std::slice::from_ref(&origin)).err().unwrap().code, ErrorCode::FileChanged);
+    }
+}

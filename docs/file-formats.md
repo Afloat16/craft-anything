@@ -428,6 +428,14 @@ A command hook enumerates and validates its candidate notes before claiming any 
 missing notes directory means an empty inbox; directory, payload and ownership errors remain
 errors. A matching prepared copy keeps ownership of the note, so the hook does not claim its
 duplicate pending copy. A note with only a pending copy remains eligible for normal delivery.
+Question metadata is decoded during this preflight: an omitted list means no answers, while
+an invalid list leaves every candidate unclaimed. An acknowledgement compares the whole saved
+read receipt, including its rendered text and answers, before changing settings or retiring it;
+the comparison and those effects share the submission lock. A later delivery of the same note
+therefore cannot be acknowledged by an earlier worker's snapshot.
+Carried recovery leaves an identical pending/prepared pair intact until actual submission or
+restaging consolidates it. Copies with different bytes are retained for reconciliation; neither
+can overwrite the other, including when a later member of the carried batch fails.
 If no note has been claimed, a lock or claim failure is reported on stderr with exit code 2,
 so the PostToolUse host receives the error and the waiting payloads remain available. If a later
 claim fails after earlier claims succeeded, the hook returns those already claimed texts as

@@ -4,7 +4,7 @@
 //! marks what it told the builder.
 
 use crate::inbox::now_ms;
-use crate::workspace::Workspace;
+use crate::workspace::{ProjectGuard, Workspace};
 use craft_anything_evidence::ToolError;
 use craft_anything_platform::sync::Mutex;
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,11 @@ pub fn mark_told(ws: &Workspace, told: &[AskedQuestion]) -> Result<(), ToolError
     set_told(ws, told, true)
 }
 
+/// A delivery transaction already owns its project reservation.
+pub fn mark_told_reserved(ws: &Workspace, told: &[AskedQuestion], guard: &ProjectGuard) -> Result<(), ToolError> {
+    set_told_reserved(ws, told, true, guard)
+}
+
 /// Forget that the builder was told these: the conversation that was told them is gone, so the
 /// next run tells them again.
 pub fn mark_untold(ws: &Workspace, these: &[AskedQuestion]) -> Result<(), ToolError> {
@@ -76,8 +81,14 @@ pub fn mark_untold(ws: &Workspace, these: &[AskedQuestion]) -> Result<(), ToolEr
 }
 
 fn set_told(ws: &Workspace, these: &[AskedQuestion], told: bool) -> Result<(), ToolError> {
+    let project = ws.reserve()?;
+    set_told_reserved(ws, these, told, &project)
+}
+
+fn set_told_reserved(ws: &Workspace, these: &[AskedQuestion], told: bool, guard: &ProjectGuard) -> Result<(), ToolError> {
+    ws.identity()?.check_directory(&ws.root)?;
+    guard.check(ws.identity()?)?;
     let _alone = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    let _project = ws.reserve()?;
     let mut items = load(ws);
     let mut changed = false;
     for item in items.iter_mut().filter(|q| these.iter().any(|t| t.at_ms == q.at_ms && t.question == q.question)) {
@@ -115,8 +126,8 @@ pub fn load(ws: &Workspace) -> Vec<AskedQuestion> {
 
 /// Keep one more.
 pub fn add(ws: &Workspace, asked: AskedQuestion) -> Result<(), ToolError> {
-    let _alone = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let _project = ws.reserve()?;
+    let _alone = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut items = load(ws);
     items.push(asked);
     let extra = items.len().saturating_sub(KEPT);

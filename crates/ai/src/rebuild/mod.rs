@@ -2338,29 +2338,27 @@ impl Worker {
 
     fn acknowledge_read_notes(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
         let dir = notes::notes_dir(&ws.inbox_dir());
-        if let Some((kind, _)) = &self.self_check {
-            let requests: Vec<&str> = self.pending_read.iter().map(|n| n.note.shown.as_str()).collect();
-            if !requests.is_empty()
-                && let Err(error) = kind.record_requests(ws, &requests)
-            {
-                return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
-            }
-        }
         if self.pending_read.is_empty() {
             return Ok(());
         }
-        let questions: Vec<AskedQuestion> = self.pending_read.iter().flat_map(|note| note.note.questions.iter().cloned()).collect();
-        if !questions.is_empty()
-            && let Err(error) = craft_anything_engine::questions::mark_told(ws, &questions)
-        {
-            return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
-        }
-        if let Err(error) = self.inbox.with_reservation(|_| {
+        if let Err(error) = (|| -> Result<(), ToolError> {
+            let project = ws.reserve_exclusive()?;
+            if let Some(owner) = self.inbox.project_identity()? {
+                project.check(owner)?;
+            }
             for note in &self.pending_read {
-                notes::finish_acknowledgement(&dir, &note.receipt)?;
+                notes::acknowledge_read_note(&dir, note, || {
+                    if let Some((kind, _)) = &self.self_check {
+                        kind.record_requests_reserved(ws, &[note.note.shown.as_str()], &project)?;
+                    }
+                    if !note.note.questions.is_empty() {
+                        craft_anything_engine::questions::mark_told_reserved(ws, &note.note.questions, &project)?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
-        }) {
+        })() {
             return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
         }
         let read = std::mem::take(&mut self.pending_read);

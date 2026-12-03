@@ -31,14 +31,14 @@ fn a_terminal_carried_batch_preserves_pending_notes_and_confirmed_returns() {
                 acceptance_path(&dir, &last_identity).unwrap()
             }
             "read" => {
-                assert_eq!(claim_checked(&dir).unwrap().texts, [last.text.clone()]);
+                assert_eq!(claim_checked(&dir).unwrap().texts.as_slice(), std::slice::from_ref(&last.text));
                 read(&dir, last.id)
             }
-            "withdrawn" => {
+            _ => {
+                assert_eq!(terminal, "withdrawn");
                 assert!(take_back_note(&dir, &last, None).unwrap());
                 withdrawal_path(&dir, &last_identity).unwrap()
             }
-            _ => unreachable!(),
         };
         // This is the durable publication boundary of return_note: the explicit return
         // exists, but interruption has not yet retired its old acceptance proof.
@@ -62,7 +62,11 @@ fn a_terminal_carried_batch_preserves_pending_notes_and_confirmed_returns() {
         let (waiting, _) = recover(&dir, std::slice::from_ref(&returned_identity)).unwrap();
         assert!(waiting.iter().any(|waiting| waiting.id == returned.id && waiting.delivered), "the confirmed return remains eligible for a valid successor");
         assert!(!was_accepted(&dir, &returned_identity).unwrap());
-        assert_eq!(claim_checked(&dir).unwrap().texts, [first.text.clone()], "the original builder can still claim the earlier pending note");
+        assert_eq!(
+            claim_checked(&dir).unwrap().texts.as_slice(),
+            std::slice::from_ref(&first.text),
+            "the original builder can still claim the earlier pending note"
+        );
         accept(&dir, &returned);
         assert!(was_accepted(&dir, &returned_identity).unwrap());
     }
@@ -186,7 +190,97 @@ fn recovery_finishes_an_interrupted_withdrawal_and_keeps_other_notes_deliverable
                 assert!(recover(&dir, std::slice::from_ref(cached)).is_err(), "finishing cleanup cannot revive an old queued snapshot");
                 assert_eq!(fs::read(pending(&dir, waiting.id)).unwrap(), waiting_bytes);
             }
-            assert_eq!(claim_checked(&dir).unwrap().texts, [waiting.text.clone()], "unrelated waiting notes can be delivered after restart");
+            assert_eq!(
+                claim_checked(&dir).unwrap().texts.as_slice(),
+                std::slice::from_ref(&waiting.text),
+                "unrelated waiting notes can be delivered after restart"
+            );
         }
+    }
+}
+
+#[test]
+fn a_failed_carried_batch_preserves_both_original_waiting_copies() {
+    for different_answers in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let first = note(1, "Both copies must survive a failed batch");
+        let last = note(2, "A later member cannot be prepared");
+        hand_over_note(&dir, &first, &first.text, false).unwrap();
+        assert!(take_for_prompt(&dir, first.id).unwrap());
+        fs::copy(prompt(&dir, first.id), pending(&dir, first.id)).unwrap();
+        if different_answers {
+            let mut file: serde_json::Value = serde_json::from_slice(&fs::read(prompt(&dir, first.id)).unwrap()).unwrap();
+            let question =
+                craft_anything_engine::questions::AskedQuestion::new("Which copy?".into(), "The prepared answer".into(), true, "Fixture".into(), None, 0);
+            file["questions"] = serde_json::json!([question]);
+            fs::write(prompt(&dir, first.id), serde_json::to_vec(&file).unwrap()).unwrap();
+        }
+        hand_over_note(&dir, &last, &last.text, false).unwrap();
+        let before_pending = fs::read(pending(&dir, first.id)).unwrap();
+        let before_prompt = fs::read(prompt(&dir, first.id)).unwrap();
+        let before_last = fs::read(pending(&dir, last.id)).unwrap();
+        let carried = [Carried::from(&first), Carried::from(&last)];
+        let error = with_submission_lock(&dir, || {
+            recover_locked_with(&dir, &carried, |id| {
+                if id == first.id {
+                    fs::create_dir(prompt(&dir, last.id)).unwrap();
+                }
+            })
+        });
+        assert!(error.is_err(), "differing copies or a later move failure must reject the batch");
+        assert_eq!(fs::read(pending(&dir, first.id)).expect("failed recovery must retain the original pending copy"), before_pending);
+        assert_eq!(fs::read(prompt(&dir, first.id)).unwrap(), before_prompt, "failed recovery must retain the original prepared copy");
+        assert_eq!(fs::read(pending(&dir, last.id)).unwrap(), before_last);
+        if different_answers {
+            assert!(!prompt(&dir, last.id).exists(), "differing delivery metadata is rejected before any carried move");
+            assert!(recover(&dir, &[]).is_err(), "ordinary restart must reject different copies before restaging either one");
+            assert!(begin_prompt(&dir, &first, None).is_err());
+            assert_eq!(fs::read(pending(&dir, first.id)).unwrap(), before_pending);
+            assert_eq!(fs::read(prompt(&dir, first.id)).unwrap(), before_prompt);
+        } else {
+            fs::remove_dir(prompt(&dir, last.id)).unwrap();
+            recover(&dir, &carried).unwrap();
+            assert_eq!(fs::read(pending(&dir, first.id)).unwrap(), before_pending);
+            assert_eq!(fs::read(prompt(&dir, first.id)).unwrap(), before_prompt);
+            accept(&dir, &first);
+            accept(&dir, &last);
+            let (waiting, read) = recover(&dir, &[]).unwrap();
+            assert!(waiting.is_empty() && read.is_empty(), "actual submission consumes identical copies exactly once");
+        }
+    }
+}
+
+#[test]
+fn ordinary_recovery_preserves_different_waiting_copies_before_any_cleanup() {
+    for field in ["questions", "text"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let first = note(1, "A waiting note with two saved deliveries");
+        hand_over_note(&dir, &first, &first.text, false).unwrap();
+        assert!(take_for_prompt(&dir, first.id).unwrap());
+        fs::copy(prompt(&dir, first.id), pending(&dir, first.id)).unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&fs::read(prompt(&dir, first.id)).unwrap()).unwrap();
+        if field == "questions" {
+            let question = craft_anything_engine::questions::AskedQuestion::new(
+                "Which answer was prepared?".into(),
+                "Keep this original answer".into(),
+                true,
+                "Fixture".into(),
+                None,
+                0,
+            );
+            file[field] = serde_json::json!([question]);
+        } else {
+            file[field] = serde_json::json!("Different rendered text for the same original note");
+        }
+        fs::write(prompt(&dir, first.id), serde_json::to_vec(&file).unwrap()).unwrap();
+        let before_pending = fs::read(pending(&dir, first.id)).unwrap();
+        let before_prompt = fs::read(prompt(&dir, first.id)).unwrap();
+
+        let error = recover(&dir, &[]).err().expect("restart must retain conflicting delivery metadata for reconciliation");
+        assert_eq!(error.code, ErrorCode::FileChanged, "{field}");
+        assert_eq!(fs::read(pending(&dir, first.id)).unwrap(), before_pending, "{field}");
+        assert_eq!(fs::read(prompt(&dir, first.id)).unwrap(), before_prompt, "{field}");
     }
 }

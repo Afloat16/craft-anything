@@ -546,6 +546,15 @@ impl ProjectGuard {
         Ok(())
     }
 
+    /// Validate a manifest writer without reacquiring its non-reentrant reservation.
+    pub fn check_exclusive(&self, identity: &ProjectIdentity) -> Result<(), ToolError> {
+        self.check(identity)?;
+        if !self.exclusive {
+            return Err(ToolError::internal("Changing project settings needs an exclusive project reservation."));
+        }
+        Ok(())
+    }
+
     pub(super) fn activate(&mut self, manifest: &Manifest) -> Result<(), ToolError> {
         self.write_record(Record::for_manifest(manifest, State::Active))
     }
@@ -640,6 +649,39 @@ mod tests {
 
     fn project(root: &Path) -> Workspace {
         Workspace::create_at(root, "Example", "Keep this project", TargetRef::None, None).unwrap()
+    }
+
+    #[test]
+    fn reserved_settings_and_answers_require_the_original_workspace_and_write_guard() {
+        use crate::questions::{self, AskedQuestion};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut owner = project(&directory.path().join("owner"));
+        let mut other = project(&directory.path().join("other"));
+        let answer = AskedQuestion::new("Which layout?".into(), "Keep it".into(), true, "Fixture".into(), None, 0);
+        questions::add(&owner, answer.clone()).unwrap();
+        questions::add(&other, answer.clone()).unwrap();
+        let saved = std::fs::read(other.root.join(MANIFEST)).unwrap();
+        let answers = std::fs::read(other.root.join(questions::QUESTIONS_FILE)).unwrap();
+        let shared = owner.reserve().unwrap();
+        assert!(owner.set_person_reserved(&shared, |manifest| manifest.name = "Not exclusive".into()).is_err());
+        drop(shared);
+
+        let guard = owner.reserve_exclusive().unwrap();
+        let mut redirected = owner.clone();
+        redirected.root = other.root.clone();
+        for workspace in [&mut redirected, &mut other] {
+            assert_eq!(workspace.set_person_reserved(&guard, |manifest| manifest.name = "Wrong owner".into()).unwrap_err().code, ErrorCode::FileChanged);
+            assert_eq!(questions::mark_told_reserved(workspace, std::slice::from_ref(&answer), &guard).unwrap_err().code, ErrorCode::FileChanged);
+        }
+        assert_eq!(std::fs::read(other.root.join(MANIFEST)).unwrap(), saved);
+        assert_eq!(std::fs::read(other.root.join(questions::QUESTIONS_FILE)).unwrap(), answers);
+        owner.set_person_reserved(&guard, |manifest| manifest.website_language = Some(WebsiteLanguage::Requested { tag: "fr".into() })).unwrap();
+        questions::mark_told_reserved(&owner, std::slice::from_ref(&answer), &guard).unwrap();
+        drop(guard);
+        assert_eq!(Workspace::open(&owner.root).unwrap().manifest.website_language, Some(WebsiteLanguage::Requested { tag: "fr".into() }));
+        assert!(questions::untold(&owner, true).is_empty());
+        assert_eq!(questions::untold(&other, true), [answer]);
     }
 
     #[test]

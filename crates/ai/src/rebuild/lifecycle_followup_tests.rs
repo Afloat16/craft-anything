@@ -142,12 +142,26 @@ fn a_busy_note_poll_keeps_waiting_notes_and_a_deleted_owner_still_fails() {
     assert_ne!(worker.relay_read_notes(&mut ws).unwrap_err().code, ErrorCode::TimedOut);
 }
 
-/// Start a copy after the polling reservation has been released, before either a request's
-/// manifest update or its read-marker acknowledgement. The fixture holds a real OS lock.
+/// Hold a real project lock after delivery is published, before acknowledgement reserves it.
 struct CopyDuringNoteRelay {
     first: AtomicBool,
-    in_request: bool,
+    exclusive: bool,
     held: Mutex<Option<craft_anything_engine::workspace::ProjectGuard>>,
+}
+
+impl CopyDuringNoteRelay {
+    fn arm(self: &Arc<Self>, worker: &mut Worker, ws: &Workspace, shown: &str) {
+        let copy = Arc::clone(self);
+        let identity = ws.identity().unwrap().clone();
+        let feed = Arc::clone(&worker.feed);
+        let shown = shown.to_string();
+        worker.wake = Wake::new(move || {
+            let delivered = matches!(feed.lock().unwrap().items().last(), Some(feed::FeedItem::User(user)) if user.text() == shown);
+            if delivered && copy.first.swap(false, Ordering::SeqCst) {
+                *copy.held.lock().unwrap() = Some(if copy.exclusive { identity.reserve_exclusive().unwrap() } else { identity.reserve().unwrap() });
+            }
+        });
+    }
 }
 
 impl TargetKind for CopyDuringNoteRelay {
@@ -169,20 +183,11 @@ impl TargetKind for CopyDuringNoteRelay {
     fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
         Vec::new()
     }
-    fn record_requests(&self, ws: &mut Workspace, _requests: &[&str]) -> Result<(), ToolError> {
-        if self.first.swap(false, Ordering::SeqCst) {
-            *self.held.lock().unwrap() = Some(ws.identity()?.reserve_exclusive()?);
-            if self.in_request {
-                return ws.save();
-            }
-        }
-        Ok(())
-    }
 }
 
 #[test]
 fn note_relay_defers_a_copy_started_after_polling_without_consuming_or_replaying_notes() {
-    for in_request in [true, false] {
+    for exclusive in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
         let run = bare_run(&ws);
@@ -191,8 +196,9 @@ fn note_relay_defers_a_copy_started_after_polling_without_consuming_or_replaying
         let claimed = notes::claim(&notes::notes_dir(&ws.inbox_dir()));
         assert_eq!(claimed.len(), 2);
         let mut worker = notes_worker(&ws, &run);
-        let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request, held: Mutex::new(None) });
+        let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), exclusive, held: Mutex::new(None) });
         worker.self_check = Some((kind.clone(), 1.0));
+        kind.arm(&mut worker, &ws, "Second request");
         worker.relay_read_notes(&mut ws).expect("a copy begun after note polling must defer without stopping the build");
         assert!(worker.notes.lock().unwrap().is_empty(), "already delivered notes cannot return to the unsent queue");
         assert_eq!(worker.pending_read.len(), 2, "a busy stage keeps both acknowledgements pending");
@@ -262,9 +268,12 @@ fn the_last_claimed_notes_are_acknowledged_when_no_prompt_remains() {
         assert_eq!(notes::claim(&note_dir).len(), 1);
         assert_eq!(questions::untold(&ws, false).len(), 1);
         let mut worker = notes_worker(&ws, &run);
-        let during_ack = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request: false, held: Mutex::new(None) });
+        let during_ack = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), exclusive: false, held: Mutex::new(None) });
         let selected: Arc<dyn TargetKind> = if stage == 2 { during_ack.clone() } else { website };
         worker.self_check = Some((selected, 90.0));
+        if stage == 2 {
+            during_ack.arm(&mut worker, &ws, "Translate the site into German");
+        }
         if stage == 1 {
             let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
             worker.relay_read_notes(&mut ws).unwrap();
@@ -319,10 +328,8 @@ fn a_ready_run_finishes_the_last_busy_hook_acknowledgement_and_can_still_stop() 
     struct LastNoteKind {
         notes: Arc<Mutex<Vec<Note>>>,
         note: Note,
-        busy_once: AtomicBool,
-        terminal: AtomicBool,
+        copy: Arc<CopyDuringNoteRelay>,
         deferred: AtomicBool,
-        held: Mutex<Option<craft_anything_engine::workspace::ProjectGuard>>,
         finishing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
     impl TargetKind for LastNoteKind {
@@ -342,23 +349,21 @@ fn a_ready_run_finishes_the_last_busy_hook_acknowledgement_and_can_still_stop() 
             "a website"
         }
         fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
-            if self.held.lock().unwrap().is_some() {
-                self.terminal.store(true, Ordering::SeqCst);
-            }
-            vec![Box::new(LastNoteCheck { notes: self.notes.clone(), note: self.note.clone() })]
-        }
-        fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
-            if requests.contains(&self.note.shown.as_str()) && self.busy_once.swap(false, Ordering::SeqCst) {
-                *self.held.lock().unwrap() = Some(ws.identity()?.reserve_exclusive()?);
-            }
-            let result = kind("website").record_requests(ws, requests);
-            if self.terminal.load(Ordering::SeqCst) && result.as_ref().is_err_and(|error| error.code == ErrorCode::TimedOut) {
+            if self.copy.held.lock().unwrap().is_some() {
                 self.deferred.store(true, Ordering::SeqCst);
                 if let Some(tx) = self.finishing.lock().unwrap().take() {
                     tx.send(()).unwrap();
                 }
             }
-            result
+            vec![Box::new(LastNoteCheck { notes: self.notes.clone(), note: self.note.clone() })]
+        }
+        fn record_requests_reserved(
+            &self,
+            ws: &mut Workspace,
+            requests: &[&str],
+            guard: &craft_anything_engine::workspace::ProjectGuard,
+        ) -> Result<(), ToolError> {
+            kind("website").record_requests_reserved(ws, requests, guard)
         }
     }
 
@@ -387,12 +392,11 @@ fn a_ready_run_finishes_the_last_busy_hook_acknowledgement_and_can_still_stop() 
                 questions: vec![asked],
                 added: std::time::SystemTime::now(),
             },
-            busy_once: AtomicBool::new(true),
-            terminal: AtomicBool::new(false),
+            copy: Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), exclusive: true, held: Mutex::new(None) }),
             deferred: AtomicBool::new(false),
-            held: Mutex::new(None),
             finishing: Mutex::new(Some(tx)),
         });
+        last.copy.arm(&mut worker, &ws, &last.note.shown);
         let seen = Arc::default();
         let slot = ModelSlot {
             name: "Scripted".into(),
@@ -426,7 +430,7 @@ fn a_ready_run_finishes_the_last_busy_hook_acknowledgement_and_can_still_stop() 
             if stopped || finishing.is_err() {
                 stop.cancel();
             }
-            drop(last.held.lock().unwrap().take());
+            drop(last.copy.held.lock().unwrap().take());
             let result = running.join().unwrap();
             finishing.expect("the final no-prompt acknowledgement must meet the copy reservation");
             result
@@ -455,38 +459,6 @@ fn a_ready_run_finishes_the_last_busy_hook_acknowledgement_and_can_still_stop() 
 fn older_hook_settings_finish_before_a_newer_prompt_including_busy_acknowledgement() {
     use craft_anything_engine::workspace::WebsiteLanguage;
 
-    struct LanguageWithBusyAck {
-        website: Arc<dyn TargetKind>,
-        busy_once: AtomicBool,
-        held: Mutex<Option<craft_anything_engine::workspace::ProjectGuard>>,
-    }
-    impl TargetKind for LanguageWithBusyAck {
-        fn id(&self) -> &'static str {
-            "fixture"
-        }
-        fn words(&self) -> KindWords {
-            self.website.words()
-        }
-        fn detect(&self, _: &DetectCx) -> Option<u32> {
-            None
-        }
-        fn default_stack(&self, _: &DetectCx) -> &'static str {
-            "fixture"
-        }
-        fn goal(&self) -> &'static str {
-            "fixture"
-        }
-        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
-            Vec::new()
-        }
-        fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
-            self.website.record_requests(ws, requests)?;
-            if requests.contains(&"Translate the site into German") && self.busy_once.swap(false, Ordering::SeqCst) {
-                *self.held.lock().unwrap() = Some(ws.identity()?.reserve_exclusive()?);
-            }
-            Ok(())
-        }
-    }
     for busy in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(dir.path(), "Site", "Rebuild this website in French", TargetRef::None).unwrap();
@@ -495,14 +467,15 @@ fn older_hook_settings_finish_before_a_newer_prompt_including_busy_acknowledgeme
         assert_eq!(notes::claim(&notes::notes_dir(&ws.inbox_dir())).len(), 1);
         let newer = run.add_note("Translate the site into Spanish".into(), "Translate the site into Spanish".into(), Vec::new());
         let mut worker = notes_worker(&ws, &run);
-        let language = Arc::new(LanguageWithBusyAck { website: kind("website"), busy_once: AtomicBool::new(busy), held: Mutex::new(None) });
-        worker.self_check = Some((language.clone(), 90.0));
+        let copy = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(busy), exclusive: true, held: Mutex::new(None) });
+        worker.self_check = Some((kind("website"), 90.0));
+        copy.arm(&mut worker, &ws, "Translate the site into German");
         let first = worker.added(&mut ws, false, true);
         let added = if busy {
             assert!(matches!(first, Err(ref error) if error.code == ErrorCode::TimedOut), "a newer request waits for the old acknowledgement");
             assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [newer]);
             assert_eq!(worker.pending_read.len(), 1);
-            drop(language.held.lock().unwrap().take());
+            drop(copy.held.lock().unwrap().take());
             worker.added(&mut ws, false, true).unwrap().unwrap()
         } else {
             first.unwrap().unwrap()
@@ -532,8 +505,9 @@ fn a_newer_prepared_note_survives_a_restart_after_an_older_hook_ack_times_out() 
     let newer = run.add_note("Keep the newer request".into(), "Newer".into(), vec![PathBuf::from("pictures/newer.png")]);
     let expected = notes::Carried::from(run.waiting().iter().find(|note| note.id == newer).unwrap()).note;
     let mut worker = notes_worker(&ws, &run);
-    let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request: true, held: Mutex::new(None) });
+    let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), exclusive: true, held: Mutex::new(None) });
     worker.self_check = Some((kind.clone(), 90.0));
+    kind.arm(&mut worker, &ws, "Earlier");
     let result = worker.added(&mut ws, false, true);
     assert!(matches!(result, Err(error) if error.code == ErrorCode::TimedOut));
     assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [newer]);
@@ -1349,7 +1323,13 @@ fn prepared_notes_survive_progress_failure_and_next_turn_cancellation() {
         fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
             Vec::new()
         }
-        fn record_requests(&self, ws: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+        fn record_requests_reserved(
+            &self,
+            ws: &mut Workspace,
+            requests: &[&str],
+            guard: &craft_anything_engine::workspace::ProjectGuard,
+        ) -> Result<(), ToolError> {
+            guard.check_exclusive(ws.identity()?)?;
             if requests.contains(&"The pending follow-up") {
                 if let Some(stop) = &self.stop {
                     stop.cancel();
@@ -1435,9 +1415,10 @@ fn hook_claimed_notes_never_enter_a_prompt_after_any_busy_relay_stage() {
         let (tx, rx) = std::sync::mpsc::channel();
         worker.tx = tx;
         let copy = (stage == 0).then(|| ws.identity().unwrap().reserve_exclusive().unwrap());
-        let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), in_request: stage == 1, held: Mutex::new(None) });
+        let kind = Arc::new(CopyDuringNoteRelay { first: AtomicBool::new(true), exclusive: stage == 1, held: Mutex::new(None) });
         if stage != 0 {
             worker.self_check = Some((kind.clone(), 1.0));
+            kind.arm(&mut worker, &ws, "Already delivered");
         }
         worker.relay_read_notes(&mut ws).unwrap();
         run.running.store(false, Ordering::SeqCst);
