@@ -1,0 +1,33 @@
+name: Compare R2.2 Windows baseline
+
+on:
+  push:
+    branches: [validate/r2.2-windows-baseline-20261204]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@94c8262155ee5424556db4e4983fe80ef9e779ba
+    with:
+      os: '["windows-2022"]'
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      timeout-minutes: 45
+      setup-command: |
+        git fetch --no-tags origin 3e59a9c368d8767810b4a4a09764c924810aa45b --depth=1
+        git checkout --detach 3e59a9c368d8767810b4a4a09764c924810aa45b
+        test "$(git rev-parse HEAD)" = 3e59a9c368d8767810b4a4a09764c924810aa45b
+        test "$(git rev-parse 'HEAD^{tree}')" = d196df34d1e3789ba59b4f2f3cade94ce81edda0
+        test "$(git hash-object crates/platform/src/lib.rs)" = ac69b2649ca8e1129edbef0b58af8214e3aed780
+        test "$(git hash-object crates/platform/src/process.rs)" = dd96b10e3968a6627a5d050fcd0ca1b09fe95008
+        test "$(git hash-object Cargo.lock)" = e48a0b772beec386d7dabb29ecaa52788b63feaf
+        test -z "$(git status --porcelain --untracked-files=no)"
+      windows-command: |
+        status=0
+        cargo test --locked -p craft-anything-platform || status=$?
+        test "$(git rev-parse HEAD)" = 3e59a9c368d8767810b4a4a09764c924810aa45b
+        test "$(git rev-parse 'HEAD^{tree}')" = d196df34d1e3789ba59b4f2f3cade94ce81edda0
+        test -z "$(git status --porcelain --untracked-files=no)"
+        exit "$status"
