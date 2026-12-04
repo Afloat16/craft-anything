@@ -1587,8 +1587,9 @@ Owner: open · Status: in progress
       not HOME, which MSYS2 and Cygwin shells point at their own folder.
       — claimed: Plastic-time, branch bugfix/r2.2-windows-home-is-the-user-profile
 - [x] Run the locked `craft-anything-platform` suite on Windows Server 2022 through the
-      shared CI gate. PRs select Windows for platform/build changes or `full-ci`;
-      pushes to main and manual runs include it. [Native shared-gate result](https://github.com/Afloat16/craft-anything/actions/runs/47174538731/job/144501606075).
+      shared CI gate. PRs select Windows for platform/build changes;
+      pushes to main and manual runs include it. [Upstream shared-gate result](https://github.com/storytold/craft-anything/actions/runs/47176957550/job/144505634259).
+      The shared selector also supports `full-ci` once a maintainer adds that label here.
       This covers the platform package, not the full Windows workspace or desktop UI.
       — claimed: Afloat16, branch test/r2.2-windows-platform-ci
 - [x] "Claude Code on <ssh host>" is offered for any SSH host, whether or not it has Claude Code
