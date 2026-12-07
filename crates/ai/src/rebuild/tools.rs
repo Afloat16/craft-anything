@@ -1039,7 +1039,7 @@ mod tests {
         e.session().ext.insert(Arc::new(InboxDir::for_project(&old)));
         let retained = Arc::new(Mutex::new(None));
         let retained_by_progress = retained.clone();
-        let progress = |_: craft_anything_engine::tool::Progress| {
+        let progress = move |_: craft_anything_engine::tool::Progress| {
             let asks = Inbox::for_project(&old, self_check::asks_dir(&old.root));
             let pending = asks.pending();
             assert_eq!(pending.len(), 1, "the check was posted before the lifecycle change");

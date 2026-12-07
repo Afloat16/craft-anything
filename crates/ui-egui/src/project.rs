@@ -394,7 +394,9 @@ impl CraftApp {
         }
         match started {
             Ok((Started::Running, _)) => {
-                self.conversation_jobs.queued.remove(run_root(&ws));
+                if let Ok(project) = ws.identity() {
+                    self.conversation_jobs.queued.remove(&ProjectKey::from(project));
+                }
             }
             Ok((Started::Queued { .. }, _)) => {
                 self.remember_queued_user(&ws);
