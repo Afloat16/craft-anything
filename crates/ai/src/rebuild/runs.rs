@@ -253,13 +253,7 @@ impl RunSet {
             let latest_snapshot = latest.get(root) == Some(&index);
             index += 1;
             let keep = latest_snapshot || running || !events.is_empty() || !run.notes.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
-            out.extend(events.into_iter().map(|event| ProjectEvent {
-                root: root.clone(),
-                project: project.clone(),
-                run_started,
-                from_queue: false,
-                event,
-            }));
+            out.extend(events.into_iter().map(|event| ProjectEvent { root: root.clone(), project: project.clone(), run_started, from_queue: false, event }));
             keep
         });
         while self.active() < self.limit {
