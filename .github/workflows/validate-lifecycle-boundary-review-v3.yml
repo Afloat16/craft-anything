@@ -1,0 +1,101 @@
+name: Validate lifecycle boundary review
+
+'on':
+  push:
+    branches: [validation/20261207-lifecycle-boundary-review]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: '1.100.1'
+      targets: 'wasm32-unknown-unknown'
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      packages: >-
+        libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+        libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=237f35a0d496139b5652aa5aa59162b463041573
+        export LIFECYCLE_SOURCE_TREE=5d4a46cb12b665a2d52053108945fe619e52bd80
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-boundary-review-v3-logs-linux"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-boundary-review-v3/runner.py > "$RUNNER_TEMP/lifecycle-boundary-review-runner-v3.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-boundary-review-runner-v3.py" linux
+
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["windows-2022"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=237f35a0d496139b5652aa5aa59162b463041573
+        export LIFECYCLE_SOURCE_TREE=5d4a46cb12b665a2d52053108945fe619e52bd80
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-boundary-review-v3-logs-windows"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-boundary-review-v3/runner.py > "$RUNNER_TEMP/lifecycle-boundary-review-runner-v3.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-boundary-review-runner-v3.py" windows
+
+  macos:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["macos-15-intel"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=237f35a0d496139b5652aa5aa59162b463041573
+        export LIFECYCLE_SOURCE_TREE=5d4a46cb12b665a2d52053108945fe619e52bd80
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-boundary-review-v3-logs-macos"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-boundary-review-v3/runner.py > "$RUNNER_TEMP/lifecycle-boundary-review-runner-v3.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python3 "$RUNNER_TEMP/lifecycle-boundary-review-runner-v3.py" macos
+
+
