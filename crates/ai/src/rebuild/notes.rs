@@ -369,6 +369,15 @@ pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result
             if regular_note_file(&read(dir, id))? {
                 return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
             }
+            if let Some(prepared) = recorded_file(dir, &prompt(dir, id), id)? {
+                matching_prepared_copy(dir, id)?;
+                if prepared.get("text").and_then(serde_json::Value::as_str) != Some(text) {
+                    return Err(ToolError::new(ErrorCode::FileChanged, "The prepared note has different delivery text and was left unchanged."));
+                }
+                // The prompt already owns this delivery. Keep its answers and return
+                // metadata instead of publishing a second, different pending copy.
+                return Ok(());
+            }
         } else {
             // Old hook-only records have no recoverable Left identity. They cannot replace
             // a typed request or any record that has already changed hands.
@@ -529,7 +538,12 @@ pub(super) fn pending_acknowledgements(dir: &Path) -> Result<Vec<ReadNote>, craf
         let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".read.json")).and_then(|id| id.parse::<u64>().ok()) else { continue };
-        if let Some(note) = read_note_record(dir, id)? {
+        let note = read_note_record(dir, id)?;
+        // A hook-only legacy receipt has no acknowledgement payload, but its numeric
+        // slot is still occupied and must not be allocated to the next new note.
+        let next = id.checked_add(1).ok_or_else(|| ToolError::new(ErrorCode::OverLimit, "The saved note identity is too large."))?;
+        super::NEXT_NOTE_ID.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
+        if let Some(note) = note {
             notes.push(note);
         }
     }
@@ -537,22 +551,46 @@ pub(super) fn pending_acknowledgements(dir: &Path) -> Result<Vec<ReadNote>, craf
     Ok(notes)
 }
 
-/// An interrupted local submission needs reconciliation: neither acceptance nor refusal is
-/// known. Leave every record in place and tell the caller before clearing any waiting notes.
+/// Finish a recorded acceptance before checking for uncertain local submissions. Workers
+/// call this outside the submission lock; recovery uses the already-locked implementation.
 pub(super) fn check_handoffs(dir: &Path) -> Result<(), craft_anything_evidence::ToolError> {
+    with_submission_lock(dir, || check_handoffs_locked(dir))
+}
+
+fn check_handoffs_locked(dir: &Path) -> Result<(), ToolError> {
     let entries = match std::fs::read_dir(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         result => result.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?,
     };
+    let uncertain = || {
+        ToolError::new(
+            ErrorCode::FileChanged,
+            "A previous note submission may already have reached the builder. Its saved request has been kept without sending it again.",
+        )
+        .with_remediation("Check the builder's conversation before retrying or removing the saved note submission.")
+    };
     for entry in entries {
         let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
-        if entry.file_name().to_str().is_some_and(|name| name.ends_with(".sending.json")) {
-            return Err(craft_anything_evidence::ToolError::new(
-                craft_anything_evidence::ErrorCode::FileChanged,
-                "A previous note submission may already have reached the builder. Its saved request has been kept without sending it again.",
-            )
-            .with_remediation("Check the builder's conversation before retrying or removing the saved note submission."));
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|name| name.strip_suffix(".sending.json")) else { continue };
+        let id = number.parse::<u64>().map_err(|_| uncertain())?;
+        let path = entry.path();
+        let file = recorded_file(dir, &path, id)?.ok_or_else(uncertain)?;
+        let note = serde_json::from_value(file.get("left").cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|error| ToolError::invalid(format!("The submitting note cannot identify its request: {error}")))?;
+        let identity = Carried { id, note };
+        let origin = original_identity(&file, &identity)?;
+        check_not_withdrawn(dir, &identity, origin.as_ref())?;
+        check_slot_owner(dir, &identity, origin.as_ref())?;
+        if !has_receipt(dir, &identity)? {
+            return Err(uncertain());
         }
+        // Acceptance writes the runtime proof first. A crash can leave the original
+        // legacy identity unrecorded, so preserve it before retiring the last payload.
+        if let Some(origin) = &origin {
+            record_acceptance(dir, origin)?;
+        }
+        std::fs::remove_file(&path).map_err(|error| ToolError::io(path.display(), error))?;
     }
     Ok(())
 }
@@ -566,7 +604,7 @@ fn recover_locked(dir: &Path, carried: &[Carried]) -> Result<(Vec<Waiting>, Vec<
 }
 
 fn recover_locked_with(dir: &Path, carried: &[Carried], mut prepared: impl FnMut(u64)) -> Result<(Vec<Waiting>, Vec<ReadNote>), ToolError> {
-    check_handoffs(dir)?;
+    check_handoffs_locked(dir)?;
     let mut read = pending_acknowledgements(dir)?;
     let mut notes = waiting(dir, &[]).map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;
     let mut withdrawn = Vec::new();
@@ -775,7 +813,7 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
 }
 
 fn take_left_locked(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
-    if let Err(error) = check_handoffs(dir) {
+    if let Err(error) = check_handoffs_locked(dir) {
         log::warn!("{}", error.for_people());
         return Vec::new();
     }
@@ -1219,6 +1257,19 @@ pub(super) fn acknowledge_read_note(dir: &Path, expected: &ReadNote, recorded: i
         if receipt_fingerprint(&file) != expected.fingerprint {
             return Ok(false);
         }
+        if let Some(prepared) = recorded_file(dir, &prompt(dir, id), id)? {
+            let returned: Option<Carried> = serde_json::from_value(prepared.get("returned").cloned().unwrap_or(serde_json::Value::Null))
+                .map_err(|error| ToolError::invalid(format!("The returned note's identity cannot be read: {error}")))?;
+            if let Some(returned) = returned {
+                let note = serde_json::from_value(prepared.get("left").cloned().unwrap_or(serde_json::Value::Null))
+                    .map_err(|error| ToolError::invalid(format!("The returned note cannot identify its request: {error}")))?;
+                let restored = Carried { id, note };
+                check_origin(&restored, Some(&returned))?;
+                if identity == &restored || identity == &returned {
+                    return Ok(false);
+                }
+            }
+        }
         let origin = original_identity(&file, identity)?;
         check_not_withdrawn(dir, identity, origin.as_ref())?;
         check_slot_owner(dir, identity, origin.as_ref())?;
@@ -1653,6 +1704,120 @@ mod tests {
             questions: Vec::new(),
             added: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
         }
+    }
+
+    #[test]
+    fn a_handover_preserves_the_prepared_delivery_when_its_text_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let note = accepted_note_fixture();
+        let identity = Carried::from(&note);
+        let text = format!("The original answer context.\n{}", note.text);
+        hand_over(&dir, note.id, &text, Some(&identity.note)).unwrap();
+        assert!(take_for_prompt_note(&dir, &note, None).unwrap().is_none());
+        let before = std::fs::read(prompt(&dir, note.id)).unwrap();
+
+        let error = hand_over(&dir, note.id, &note.text, Some(&identity.note)).expect_err("different delivery text cannot be published beside a prepared note");
+        assert_eq!(error.code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(prompt(&dir, note.id)).unwrap(), before);
+        assert!(!pending(&dir, note.id).exists(), "a rejected handover must not leave a conflicting pending record");
+        hand_over(&dir, note.id, &text, Some(&identity.note)).unwrap();
+        assert_eq!(std::fs::read(prompt(&dir, note.id)).unwrap(), before, "an identical retry keeps the prepared payload and metadata");
+        assert!(!pending(&dir, note.id).exists());
+        let (waiting, read) = recover(&dir, &[]).unwrap();
+        assert!(read.is_empty());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].note, identity.note, "the prepared request remains recoverable after both handover attempts");
+    }
+
+    #[test]
+    fn legacy_read_markers_reserve_their_ids_without_inventing_acknowledgements() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        // Leave room beyond the live allocator so other parallel tests cannot consume
+        // this fixture's saved slot before recovery observes it. Never reset the allocator.
+        let legacy_id = super::super::NEXT_NOTE_ID.load(Ordering::Relaxed).checked_add(1_000_000).unwrap();
+        hand_over(&dir, legacy_id, "Legacy hook-only instructions", None).unwrap();
+        assert_eq!(claim(&dir).len(), 1);
+        let before = std::fs::read(read(&dir, legacy_id)).unwrap();
+        let (waiting, acknowledgements) = recover(&dir, &[]).unwrap();
+        assert!(waiting.is_empty() && acknowledgements.is_empty(), "an unidentifiable receipt is never invented as a new request or acknowledgement");
+
+        let mut note = accepted_note_fixture();
+        note.id = super::super::NEXT_NOTE_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(note.id > legacy_id, "a legacy read marker still reserves its numeric slot after restart");
+        hand_over_note(&dir, &note, &note.text, false).unwrap();
+        assert_eq!(claim(&dir).as_slice(), std::slice::from_ref(&note.text), "the next new request remains deliverable");
+        assert_eq!(std::fs::read(read(&dir, legacy_id)).unwrap(), before, "reserving the id does not alter the legacy receipt");
+        assert!(!dir.join(ACCEPTANCES).exists(), "no acceptance identity can be invented for the legacy marker");
+    }
+
+    #[test]
+    fn an_accepted_sending_record_recovers_without_replaying_its_note() {
+        for through_recovery in [false, true] {
+            for legacy_origin in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = notes_dir(temp.path());
+                let note = accepted_note_fixture();
+                let identity = Carried::from(&note);
+                let mut original = identity.clone();
+                original.note.added = None;
+                let origin = legacy_origin.then_some(&original);
+                begin_prompt(&dir, &note, origin).unwrap();
+                // The adapter accepted, but the process stopped after the first durable
+                // proof and before the original proof or sending-record rename.
+                record_acceptance(&dir, &identity).unwrap();
+                let mut other = note.clone();
+                other.id += 1;
+                other.text = "Keep the unrelated waiting request".into();
+                hand_over_note(&dir, &other, &other.text, false).unwrap();
+                let before = std::fs::read(pending(&dir, other.id)).unwrap();
+
+                if through_recovery {
+                    recover(&dir, &[]).expect("a proven acceptance must not block startup recovery");
+                } else {
+                    check_handoffs(&dir).expect("the worker's unlocked preflight also finishes a proven acceptance");
+                }
+                assert!(!sending(&dir, note.id).exists(), "only the already accepted sending payload is retired");
+                assert!(was_accepted(&dir, &identity).unwrap());
+                if let Some(origin) = origin {
+                    assert!(was_accepted(&dir, origin).unwrap(), "finish the original identity's proof before discarding its last payload");
+                }
+                assert!(begin_prompt(&dir, &note, origin).is_err(), "finishing recovery cannot submit the accepted note again");
+                let (waiting, read) = recover(&dir, &[]).unwrap();
+                assert!(read.is_empty());
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0].id, other.id);
+                assert_eq!(std::fs::read(pending(&dir, other.id)).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn acceptance_recovery_keeps_the_sending_payload_until_the_original_proof_is_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let note = accepted_note_fixture();
+        let identity = Carried::from(&note);
+        let mut origin = identity.clone();
+        origin.note.added = None;
+        begin_prompt(&dir, &note, Some(&origin)).unwrap();
+        record_acceptance(&dir, &identity).unwrap();
+        let proof = acceptance_path(&dir, &origin).unwrap();
+        let invalid = b"{incomplete original proof";
+        std::fs::write(&proof, invalid).unwrap();
+        let before = std::fs::read(sending(&dir, note.id)).unwrap();
+
+        assert!(recover(&dir, &[]).is_err(), "an unreadable original proof cannot authorize disposal of its last payload");
+        assert_eq!(std::fs::read(sending(&dir, note.id)).unwrap(), before);
+        assert_eq!(std::fs::read(&proof).unwrap(), invalid);
+        std::fs::remove_file(&proof).unwrap();
+        let (waiting, read) = recover(&dir, &[]).expect("recovery can complete a missing original proof after its obstruction is resolved");
+        assert!(waiting.is_empty() && read.is_empty());
+        assert!(!sending(&dir, note.id).exists());
+        assert!(was_accepted(&dir, &identity).unwrap() && was_accepted(&dir, &origin).unwrap());
     }
 
     #[test]

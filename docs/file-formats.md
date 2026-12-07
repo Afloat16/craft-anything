@@ -325,6 +325,12 @@ the existing maps remain readable. Saving a replacement's text cannot displace t
 generation's draft from the serialized preferences. Live owner handles and attached pictures
 remain session-only and are not serialized into those retained records.
 
+An optional `failed_project_messages` array separately retains the text of failed sends,
+including when a newer draft occupies the same owner's prompt. Each record has the same
+identity binding as a saved draft and restores only into that owner's empty prompt. Saving
+the newer draft does not replace these recovery entries; consuming a recovered message
+removes only that entry. Attachments retain their existing same-session lifetime.
+
 ### Pending notes during a run
 
 A prepared follow-up prompt retains its note batch until the adapter accepts its submission.

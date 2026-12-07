@@ -255,6 +255,15 @@ fn has_started(ws: &Workspace, saved: &QueuedRequest) -> Result<bool, ToolError>
         Err(error) => return Err(unreadable(format!("its start receipt directory could not be read: {error}"))),
     }
     let path = receipt_path(ws, saved)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(unreadable("its start receipt is not a regular, non-link file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            identity.check_read(&ws.root)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(unreadable(format!("its start receipt could not be inspected: {error}"))),
+    }
     let bytes = match read_file_capped(&path, 4096) {
         Ok(bytes) => bytes,
         Err(error)
@@ -401,6 +410,11 @@ fn save_with_mode(ws: &Workspace, opts: &RunOptions, mode: SaveMode<'_>) -> Resu
 fn already_started() -> ToolError {
     ToolError::new(ErrorCode::FileChanged, "This saved request has already started in another run.")
         .with_remediation("Read that run's conversation before sending a new request.")
+        .with_details(serde_json::json!({"queued_request_already_started": true}))
+}
+
+pub(super) fn is_replay(error: &ToolError) -> bool {
+    error.code == ErrorCode::FileChanged && error.details.as_ref().is_some_and(|details| details["queued_request_already_started"] == true)
 }
 
 /// Claim the exact saved snapshot durably before a starter can launch its worker. A receipt
@@ -410,7 +424,16 @@ pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: i
     if saved.is_none() {
         return starter();
     }
-    start_checked(ws, saved, || validate(ws), starter)
+    start_checked(ws, saved, || validate(ws), false, starter)
+}
+
+/// A new explicit request does not depend on an older snapshot remaining unconsumed. Only
+/// retire a backup this start actually claimed; another window's receipt stays its own.
+pub(super) fn start_replacing<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
+    if saved.is_none() {
+        return starter();
+    }
+    start_checked(ws, saved, || validate(ws), true, starter)
 }
 
 /// An immediate Continue still depends on the snapshot it just restored. Compare it while
@@ -428,6 +451,7 @@ pub(super) fn start_continued<T>(ws: &Workspace, saved: Option<&QueuedRequest>, 
             }
             Ok(())
         },
+        false,
         starter,
     )
 }
@@ -436,20 +460,25 @@ fn start_checked<T>(
     ws: &Workspace,
     saved: Option<&QueuedRequest>,
     check_current: impl FnOnce() -> Result<(), ToolError>,
+    allow_consumed: bool,
     starter: impl FnOnce() -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
-    with_request_lock(ws, || {
+    let claimed = with_request_lock(ws, || {
         check_current()?;
-        let Some(saved) = saved else { return Ok(()) };
+        let Some(saved) = saved else { return Ok(None) };
         if has_started(ws, saved)? {
+            if allow_consumed {
+                return Ok(None);
+            }
             return Err(already_started());
         }
         regular_directory(&ws.root.join(STARTED))?;
         let receipt = StartReceipt { version: 1, snapshot: snapshot(saved)? };
         let bytes = serde_json::to_vec(&receipt).map_err(|error| ToolError::internal(error.to_string()))?;
-        write_atomic(&receipt_path(ws, saved)?, &bytes)
+        write_atomic(&receipt_path(ws, saved)?, &bytes)?;
+        Ok(Some(saved))
     })?;
-    let Some(saved) = saved else { return starter() };
+    let Some(saved) = claimed else { return starter() };
     match starter() {
         Ok(run) => {
             finished(ws, saved);
@@ -959,6 +988,31 @@ mod tests {
                 assert_eq!(std::fs::read_link(&directory).unwrap(), target);
                 std::fs::remove_file(&directory).unwrap();
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_start_receipts_block_replay_and_replacement() {
+        for valid_target in [false, true] {
+            let (_dir, ws) = project();
+            save(&ws, &request("Preserve the original snapshot")).unwrap();
+            let saved = restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+            let before = std::fs::read(ws.root.join(FILE)).unwrap();
+            regular_directory(&ws.root.join(STARTED)).unwrap();
+            let path = receipt_path(&ws, &saved).unwrap();
+            let target = ws.root.join("linked-start.json");
+            let proof = valid_target.then(|| serde_json::to_vec(&StartReceipt { version: 1, snapshot: snapshot(&saved).unwrap() }).unwrap());
+            if let Some(proof) = &proof {
+                std::fs::write(&target, proof).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(restore(&ws, &mut RunOptions::default()).is_err(), "a link cannot prove that the original request started");
+            assert!(save(&ws, &request("Do not overwrite the original snapshot")).is_err());
+            assert!(start::<()>(&ws, Some(&saved), || panic!("a linked receipt cannot permit a start")).is_err());
+            assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
+            assert_eq!(std::fs::read_link(&path).unwrap(), target);
+            assert_eq!(std::fs::read(&target).ok(), proof);
         }
     }
 

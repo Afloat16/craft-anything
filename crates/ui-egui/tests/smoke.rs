@@ -5075,11 +5075,15 @@ fn closing_the_ghidra_question_means_the_project_doesnt_start_later() {
 
 #[test]
 fn a_project_that_needs_you_says_so_in_the_sidebar() {
-    let mut h = harness(|| {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let directory = tempfile::tempdir().unwrap();
+    let snake = Workspace::create(directory.path(), "Snake", "Make a game", TargetRef::None).unwrap();
+    let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_projects(&mut a);
-        let root = a.projects.iter().find(|w| w.manifest.name == "Snake").unwrap().root.clone();
-        a.asking.insert(root);
+        a.projects.retain(|project| project.manifest.name != "Snake");
+        a.asking.insert(craft_anything_ui_egui::ProjectKey::from(snake.identity().unwrap()));
+        a.projects.push(snake);
         a
     });
     h.run_steps(3);

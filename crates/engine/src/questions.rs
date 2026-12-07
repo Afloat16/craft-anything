@@ -5,7 +5,7 @@
 
 use crate::inbox::now_ms;
 use crate::workspace::{ProjectGuard, Workspace};
-use craft_anything_evidence::ToolError;
+use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::PoisonError;
@@ -116,12 +116,12 @@ fn load_checked(ws: &Workspace) -> Result<Vec<AskedQuestion>, ToolError> {
     let identity = ws.identity()?;
     identity.check_read(&ws.root)?;
     let path = ws.root.join(QUESTIONS_FILE);
-    let read = std::fs::read(&path);
+    let read = craft_anything_platform::fs::read_file_capped(&path, u64::MAX);
     identity.check_read(&ws.root)?;
     let bytes = match read {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(ToolError::io(path.display(), error)),
+        Err(error) if error.code == ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     match serde_json::from_slice::<File>(&bytes) {
         Ok(f) => Ok(f.items),
@@ -176,6 +176,34 @@ mod tests {
         std::fs::write(ws.root.join(QUESTIONS_FILE), "not json").unwrap();
         mark_told(&ws, &[asked("q", 0)]).unwrap();
         assert_eq!(std::fs::read_to_string(ws.root.join(QUESTIONS_FILE)).unwrap(), "not json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_history_cannot_hold_a_project_reservation() {
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::time::Duration;
+        const FIXTURE: &str = "CRAFT_TEST_QUESTIONS_FIFO_ROOT";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let ws = Workspace::open(std::path::Path::new(&root)).unwrap();
+            let path = ws.root.join(QUESTIONS_FILE);
+            craft_anything_platform::Process::new("mkfifo").args([path.as_os_str()]).timeout(Duration::from_secs(2)).run_checked().unwrap();
+
+            assert_eq!(add(&ws, asked("where", 0)).unwrap_err().code, ErrorCode::BadInput);
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_fifo(), "a rejected history must not be overwritten");
+            ws.save().unwrap();
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(directory.path(), "Project", "A website", TargetRef::None).unwrap();
+        craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "questions::tests::a_pipe_history_cannot_hold_a_project_reservation", "--test-threads=1"])
+            .env(FIXTURE, &ws.root)
+            .timeout(Duration::from_secs(5))
+            .stdout_cap(64 * 1024)
+            .stderr_cap(64 * 1024)
+            .run_checked()
+            .expect("a question update must reject a pipe and release its project reservation");
     }
 
     #[cfg(unix)]

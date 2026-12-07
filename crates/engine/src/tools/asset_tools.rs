@@ -631,6 +631,33 @@ mod tests {
         assert!(err.message.contains("couldn't be counted against the project's asset budget"), "{err:?}");
     }
 
+    // Windows retries atomic renames on permission failures, so this real failed-write fixture can take a few seconds.
+    #[test]
+    fn a_successful_generation_reports_an_unrecorded_charge_and_keeps_the_asset() {
+        let (_d, w) = ws();
+        let ledger = w.root.join("assets.json");
+        std::fs::create_dir(&ledger).unwrap();
+        let write_error = crate::project::write_atomic(&ledger, b"[]").unwrap_err();
+        let stand_in = std::sync::Arc::new(StandIn::default());
+        let mut providers = AssetProviders::built_in();
+        providers.register(stand_in.clone());
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let engine = crate::Engine::new(session);
+        engine.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
+        engine.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        engine.session().ext.insert(std::sync::Arc::new(providers));
+
+        let error = engine
+            .call("assets_image_generate", json!({"prompt": "a sky", "save_as": "Assets/sky.png"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .unwrap_err();
+        assert_eq!(error.code, write_error.code, "the ledger write error keeps its original code");
+        assert!(error.message.contains("was not counted against the project's asset budget"), "{error:?}");
+        assert_eq!(std::fs::read(w.app_dir().join("Assets/sky.png")).unwrap(), b"png", "the successful generation is kept");
+        assert_eq!(stand_in.0.lock().unwrap().len(), 1, "a ledger failure must not repeat generation");
+        assert!(w.assets().is_empty() && ledger.is_dir(), "the ledger was not overwritten or charged");
+    }
+
     /// A rate limit before any picture is saved keeps the normal retry guidance.
     #[test]
     fn a_picture_rate_limit_before_it_is_saved_stays_retryable() {

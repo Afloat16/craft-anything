@@ -2341,13 +2341,14 @@ impl Worker {
         if self.pending_read.is_empty() {
             return Ok(());
         }
-        if let Err(error) = (|| -> Result<(), ToolError> {
+        let mut acknowledged = Vec::new();
+        let result = (|| -> Result<(), ToolError> {
             let project = ws.reserve_exclusive()?;
             if let Some(owner) = self.inbox.project_identity()? {
                 project.check(owner)?;
             }
             for note in &self.pending_read {
-                notes::acknowledge_read_note(&dir, note, || {
+                if notes::acknowledge_read_note(&dir, note, || {
                     if let Some((kind, _)) = &self.self_check {
                         kind.record_requests_reserved(ws, &[note.note.shown.as_str()], &project)?;
                     }
@@ -2355,14 +2356,20 @@ impl Worker {
                         craft_anything_engine::questions::mark_told_reserved(ws, &note.note.questions, &project)?;
                     }
                     Ok(())
-                })?;
+                })? {
+                    acknowledged.push(&note.note);
+                }
             }
             Ok(())
-        })() {
+        })();
+        // Only a receipt actually acknowledged here authorizes its post-delivery effects.
+        // Keep completed items' effects even if a later item must retry: their receipts
+        // have already retired and will correctly report false on that retry.
+        resume_ghidra(ws, acknowledged);
+        if let Err(error) = result {
             return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };
         }
-        let read = std::mem::take(&mut self.pending_read);
-        resume_ghidra(ws, read.iter().map(|note| &note.note));
+        self.pending_read.clear();
         Ok(())
     }
 

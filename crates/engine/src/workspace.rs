@@ -1064,7 +1064,15 @@ impl Workspace {
     fn publish(root: PathBuf, manifest: Manifest, mut guard: ProjectGuard) -> Result<Workspace, ToolError> {
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| ToolError::internal(error.to_string()))?;
         write_atomic(&root.join(MANIFEST), &bytes)?;
-        guard.activate(&manifest)?;
+        guard.activate(&manifest).map_err(|mut error| {
+            error.message = format!("Project creation did not finish: {}", error.message);
+            let recovery = format!(
+                "The project files remain at {}. An interrupted creation may be readable but refuse saves. Open it to inspect or delete it; delete it in Craft Anything before reusing this folder, or choose another folder.",
+                root.display()
+            );
+            let guidance = error.remediation.take().map_or_else(|| recovery.clone(), |previous| format!("{previous} {recovery}"));
+            error.with_remediation(guidance)
+        })?;
         let identity = ProjectIdentity::capture(&root, &manifest)?;
         guard.check(&identity)?;
         Ok(Workspace { root, manifest, identity: Some(identity) })
@@ -1203,7 +1211,9 @@ impl Workspace {
         let mut manifest = Manifest::new(name, request, target)?;
         if lifecycle::entry_exists(&folder.join(MANIFEST))? {
             return Err(ToolError::invalid(format!("{} is already a project.", folder.display()))
-                .with_remediation("Open it to keep working on it, or pick another folder for a new one."));
+                .with_remediation(
+                    "Open it to keep working on it. If an earlier creation was interrupted, it may be readable but refuse saves: delete it in Craft Anything before reusing this folder, or pick another folder for a new one.",
+                ));
         }
         let mut guard = if lifecycle::entry_exists(&folder.join("inbox"))? {
             // Only a verified, fully cleaned terminal reservation is ours to reuse.
@@ -1366,11 +1376,21 @@ impl Workspace {
 
     /// Add a generated asset to the list.
     pub fn record_asset(&self, rec: AssetRecord) -> Result<(), ToolError> {
-        let _project = self.reserve_exclusive()?;
-        let mut all = self.assets();
-        all.push(rec);
-        let json = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&self.root.join(ASSETS), &json)
+        let cost_usd = rec.cost_usd;
+        (|| {
+            let _project = self.reserve_exclusive()?;
+            let mut all = self.assets();
+            all.push(rec);
+            let json = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
+            write_atomic(&self.root.join(ASSETS), &json)
+        })()
+        .map_err(|mut error: ToolError| {
+            error.message = format!(
+                "This asset's cost (${cost_usd}) was not counted against the project's asset budget. Do not repeat a paid generation to retry recording its cost. {}",
+                error.message
+            );
+            error
+        })
     }
 
     /// Pictures and videos attached to messages (what the person wants changed), kept apart
@@ -3108,6 +3128,32 @@ mod tests {
             let again = Workspace::create_at(&folder, "Notes", "x", TargetRef::None, None).unwrap_err();
             assert!(again.message.contains("already a project"), "{}", again.message);
         }
+    }
+
+    #[test]
+    fn an_activation_failure_keeps_the_project_inspectable_and_explains_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let manifest = Manifest::new("Interrupted", "Keep this project", TargetRef::None).unwrap();
+        let guard = ProjectGuard::prepare(root, &manifest).unwrap();
+        let record = root.join("inbox").join(lifecycle::RECORD);
+        let prepared = std::fs::read(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+
+        let error = Workspace::publish(root.to_path_buf(), manifest, guard).unwrap_err();
+        assert!(error.remediation.as_deref().is_some_and(|guide| guide.contains("delete")), "the failed creator must explain recovery: {error:?}");
+        let published = std::fs::read(root.join(MANIFEST)).unwrap();
+        let retry = Workspace::create_at(root, "Retry", "Try again", TargetRef::None, None).unwrap_err();
+        assert!(retry.remediation.as_deref().is_some_and(|guide| guide.contains("delete")), "a later retry must explain recovery too: {retry:?}");
+        assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), published, "retrying does not overwrite the incomplete project");
+
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, prepared).unwrap();
+        let unfinished = Workspace::open(root).unwrap();
+        assert!(unfinished.save().is_err(), "the readable manifest must not bypass Preparing");
+        unfinished.delete().unwrap();
+        Workspace::create_at(root, "Recovered", "Use the same folder", TargetRef::None, None).unwrap().save().unwrap();
     }
 
     #[test]

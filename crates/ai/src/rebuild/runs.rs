@@ -130,7 +130,7 @@ impl RunSet {
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
         }
-        self.retire_other_owners(&project);
+        self.retire_other_owners(&project)?;
         ws.root = root.clone();
         let explicit = opts.message.is_some();
         let saved = queued_request::restore(&ws, &mut opts)?;
@@ -146,7 +146,7 @@ impl RunSet {
         let adopted = include_pending_notes(&mut opts, pending, explicit, &displayed);
         if self.active() < self.limit && self.queue.is_empty() {
             let run = if explicit {
-                queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))
+                queued_request::start_replacing(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))
             } else {
                 queued_request::start_continued(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))
             }?;
@@ -185,7 +185,10 @@ impl RunSet {
         pending
     }
 
-    fn retire_other_owners(&mut self, project: &ProjectIdentity) {
+    fn retire_other_owners(&mut self, project: &ProjectIdentity) -> Result<(), ToolError> {
+        // Reload may have raced with a restored directory. Verify the incoming owner at the
+        // boundary that stops workers or discards queue entries, before changing either one.
+        let _project = project.reserve()?;
         let root = project.root();
         if self.runs.get(root).is_some_and(|run| run.project_identity().ok() != Some(project))
             && let Some(run) = self.runs.remove(root)
@@ -217,6 +220,7 @@ impl RunSet {
                 event: RunEvent::Finished { ok: false, message: error.for_people(), paused: false },
             });
         }
+        Ok(())
     }
 
     /// Every run's new events, by project folder, then start queued runs in the places that came
@@ -274,7 +278,9 @@ impl RunSet {
                 }
                 Err(e) => {
                     let message = e.for_people();
-                    let _ = keep.set_status(Status::NeedsYou, message.clone());
+                    if !queued_request::is_replay(&e) {
+                        let _ = keep.set_status(Status::NeedsYou, message.clone());
+                    }
                     let run_started = project.as_ref().and_then(|owner| self.get_for_project(owner)).map(RebuildRun::started);
                     out.push(ProjectEvent { root, project, run_started, from_queue: true, event: RunEvent::Finished { ok: false, message, paused: false } });
                 }
@@ -300,6 +306,16 @@ impl RunSet {
             .get(project.root())
             .filter(|run| run.project_identity().ok() == Some(project))
             .or_else(|| self.retiring_runs.iter().rev().map(|(_, run)| run).find(|run| run.project_identity().ok() == Some(project)))
+    }
+
+    /// Find the exact source of retained events or notes, even after its owner starts again.
+    /// An ordinary same-owner replacement may already have released that instance.
+    pub fn get_instance_for_project(&self, project: &ProjectIdentity, started: Instant) -> Option<&RebuildRun> {
+        self.runs
+            .get(project.root())
+            .into_iter()
+            .chain(self.retiring_runs.iter().rev().map(|(_, run)| run))
+            .find(|run| run.started() == started && run.project_identity().ok() == Some(project))
     }
 
     pub fn get_mut_for_project(&mut self, project: &ProjectIdentity) -> Option<&mut RebuildRun> {
@@ -969,6 +985,41 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_request_can_start_after_another_window_consumes_its_old_backup() {
+        for fails in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Immediate", "Start a new request", TargetRef::None).unwrap();
+            let old = RunOptions { message: Some("Original request A".into()), ..Default::default() };
+            queued_request::save(&ws, &old).unwrap();
+            let saved = queued_request::restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let called = seen.clone();
+            let mut fake = StandIns::new().starter();
+            let mut set = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+                called.lock().unwrap().push(opts.message.clone());
+                if fails { Err(ToolError::new(ErrorCode::ProgramFailed, "B's starter refused the new request.")) } else { fake(hub, ws, opts) }
+            }));
+            let explicit = RunOptions { message: Some("New explicit request B".into()), ..Default::default() };
+            let result = set.start_with_notes_after_restore(&hub(), ws.clone(), explicit, &[], || {
+                queued_request::start(&ws, Some(&saved), || Ok(())).unwrap();
+                queued_request::save(&ws, &RunOptions { message: Some("A later backup C".into()), ..Default::default() }).unwrap();
+            });
+            assert_eq!(*seen.lock().unwrap(), [Some("New explicit request B".to_string())], "A's receipt cannot suppress B's starter");
+            if fails {
+                assert_eq!(result.unwrap_err().code, ErrorCode::ProgramFailed);
+            } else {
+                assert_eq!(result.unwrap().0, Started::Running);
+            }
+            let mut later = RunOptions::default();
+            queued_request::restore(&ws, &mut later).unwrap();
+            assert_eq!(later.message.as_deref(), Some("A later backup C"), "neither B's success nor its failure owns the later backup");
+            let replay = queued_request::start::<()>(&ws, Some(&saved), || panic!("A's receipt must survive B's result")).unwrap_err();
+            assert_eq!(replay.code, ErrorCode::FileChanged, "B cannot roll back another window's durable claim");
+            set.stop_all();
+        }
+    }
+
+    #[test]
     fn continuing_rejects_a_request_changed_between_restore_and_queue() {
         for change in ["different words", "same words with a new date", "created after an absent backup", "already started", "created after an empty Continue"]
         {
@@ -1280,6 +1331,41 @@ mod tests {
     }
 
     #[test]
+    fn a_consumed_queue_entry_cannot_overwrite_the_winning_runs_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+        let mut ws = Workspace::create(directory.path(), "Queued", "Start once across windows", TargetRef::None).unwrap();
+        let owner = ws.identity().unwrap().clone();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+        let opts = RunOptions { message: Some("Shared queued request".into()), ..Default::default() };
+        assert_eq!(set.start(&hub, ws.clone(), opts).unwrap(), Started::Queued { position: 1 });
+        let saved = queued_request::restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+        let claimed = ws.clone();
+        queued_request::start(&claimed, Some(&saved), || ws.set_status(Status::Building, "The winning window is building.")).unwrap();
+        let manifest = std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+        assert!(fake.finish(&blocker.root));
+        let events = set.poll_with_identity(&hub);
+        assert!(
+            events.iter().any(|update| {
+                update.project.as_ref() == Some(&owner)
+                    && update.from_queue
+                    && matches!(&update.event, RunEvent::Finished { ok: false, message, .. } if message.contains("already started"))
+            }),
+            "the losing queue entry still explains why it did not start"
+        );
+        assert_eq!(fake.started(), [blocker.root]);
+        assert_eq!(set.waiting(), 0);
+        assert_eq!(
+            std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(),
+            manifest,
+            "a replay rejection cannot change the winner's Building status"
+        );
+    }
+
+    #[test]
     fn a_queued_old_request_cannot_start_in_a_recreated_project() {
         let directory = tempfile::tempdir().unwrap();
         let running = Workspace::create(directory.path(), "Running", "Hold the slot", TargetRef::None).unwrap();
@@ -1311,6 +1397,47 @@ mod tests {
         let mut old = older.starter();
         let mut new = newer.starter();
         RunSet::new(limit).with_starter(Box::new(move |hub, ws, opts| if ws.manifest.name == "Alpha" { old(hub, ws, opts) } else { new(hub, ws, opts) }))
+    }
+
+    #[test]
+    fn a_stale_replacement_cannot_retire_a_restored_run_or_queue_entry() {
+        for queued in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("project");
+            let parked_a = directory.path().join("parked-alpha");
+            let parked_b = directory.path().join("parked-beta");
+            let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+            let owner = a.identity().unwrap().clone();
+            let fake = StandIns::new();
+            let hub = hub();
+            let mut set = RunSet::new(1).with_starter(fake.starter());
+            if queued {
+                let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+                set.start(&hub, blocker, RunOptions::default()).unwrap();
+            }
+            set.start(&hub, a, RunOptions { message: Some("Keep Alpha's request".into()), ..Default::default() }).unwrap();
+            std::fs::rename(&root, &parked_a).unwrap();
+            let mut b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+            b.reload().unwrap();
+            // Restore A after B's initial reload, exactly before the retirement boundary.
+            std::fs::rename(&root, &parked_b).unwrap();
+            std::fs::rename(&parked_a, &root).unwrap();
+            let manifest = std::fs::read(root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+            let error = set.retire_other_owners(b.identity().unwrap()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert!(set.retiring_runs.is_empty() && set.deferred_events.is_empty(), "a stale incoming owner cannot retire any state");
+            assert_eq!(set.active(), 1);
+            if queued {
+                assert_eq!(set.waiting(), 1);
+                assert_eq!(set.queued_workspace(&root).unwrap().identity().unwrap(), &owner);
+                assert_eq!(set.queued_user(&root).unwrap().text(), "Keep Alpha's request");
+            } else {
+                let run = set.get_for_project(&owner).unwrap();
+                assert!(run.is_running() && !run.stop.is_cancelled(), "the restored original worker is not stopped");
+            }
+            assert_eq!(std::fs::read(root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+            set.stop_all();
+        }
     }
 
     #[test]
@@ -1521,6 +1648,10 @@ mod tests {
         assert_eq!(current.waiting()[0].id, new_note);
         let first = set.retiring_runs.iter().map(|(_, run)| run).find(|run| run.started() == first_started).unwrap();
         assert_eq!(first.waiting()[0].id, old_note, "the original run and its unreceived note stay retained");
+        let first = set.get_instance_for_project(&owner, first_started).unwrap();
+        assert_eq!(first.started(), first_started);
+        assert_eq!(first.waiting()[0].id, old_note, "an exact lookup still selects the retained source after its owner restarts");
+        assert_eq!(set.get_instance_for_project(&owner, current_started).unwrap().waiting()[0].id, new_note);
         set.stop_all();
     }
 

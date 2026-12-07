@@ -496,7 +496,7 @@ fn approve_with_from(approval: ApprovalRequest<'_>, cancelled: &dyn Fn() -> bool
     let mut ws = match inbox.as_ref().map(Inbox::workspace).transpose() {
         Ok(workspace) => workspace.flatten(),
         Err(error) if clean_room => return Ok(Err(format!("Clean room: the project's rules could not be read. {}", error.message))),
-        Err(_) => None,
+        Err(error) => return Ok(Err(format!("The project's rules could not be read. {}", error.message))),
     };
     if clean_room && let Some(why) = off_limits(ws.as_ref(), tool, input) {
         return Ok(Err(why));
@@ -1794,25 +1794,41 @@ mod tests {
     }
 
     #[test]
-    fn clean_room_refuses_a_stale_bound_inbox_but_keeps_standalone_web_access() {
+    fn both_modes_refuse_a_stale_bound_inbox_but_keep_standalone_web_access() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = Workspace::create(dir.path(), "site", "Copy the site", TargetRef::Website { url: "https://example.test/".into() }).unwrap();
+        let mut ws = Workspace::create(dir.path(), "site", "Copy the site", TargetRef::Website { url: "https://example.test/".into() }).unwrap();
+        ws.set_person(|manifest| {
+            manifest.approvals.insert(ActionKind::Web, Approval::Refuse);
+        })
+        .unwrap();
         let bound = Inbox::for_project(&ws, ws.inbox_dir());
         let root = ws.root.clone();
-        ws.delete().unwrap();
         let input = json!({"url": "https://example.test/private"});
-        for auto_mode in [false, true] {
-            assert!(
-                approve_with(Some(bound.clone()), auto_mode, true, "WebFetch", &input, &|| false, &mut || {}).unwrap().is_err(),
-                "Clean room must reject a deleted project identity"
-            );
+        for clean_room in [false, true] {
+            for auto_mode in [false, true] {
+                assert!(approve_with(Some(bound.clone()), auto_mode, clean_room, "WebFetch", &input, &|| false, &mut || {}).unwrap().is_err());
+            }
         }
-        Workspace::create_at(&root, "Replacement", "Another site", TargetRef::None, None).unwrap();
-        for auto_mode in [false, true] {
-            assert!(approve_with(Some(bound.clone()), auto_mode, true, "WebFetch", &input, &|| false, &mut || {}).unwrap().is_err());
-            let standalone = Inbox::new(dir.path().join("standalone"));
-            assert_eq!(approve_with(Some(standalone), auto_mode, true, "WebFetch", &input, &|| false, &mut || {}).unwrap(), Ok(()));
-            assert_eq!(approve_with(Some(bound.clone()), auto_mode, false, "WebFetch", &input, &|| false, &mut || {}).unwrap(), Ok(()));
+        ws.delete().unwrap();
+        for replaced in [false, true] {
+            if replaced {
+                let mut replacement = Workspace::create_at(&root, "Replacement", "Another site", TargetRef::None, None).unwrap();
+                replacement
+                    .set_person(|manifest| {
+                        manifest.approvals.insert(ActionKind::Web, Approval::Refuse);
+                    })
+                    .unwrap();
+            }
+            for clean_room in [false, true] {
+                for auto_mode in [false, true] {
+                    assert!(
+                        approve_with(Some(bound.clone()), auto_mode, clean_room, "WebFetch", &input, &|| false, &mut || {}).unwrap().is_err(),
+                        "a stale bound inbox must not discard its project's refusal in either mode"
+                    );
+                    let standalone = Inbox::new(dir.path().join("standalone"));
+                    assert_eq!(approve_with(Some(standalone), auto_mode, clean_room, "WebFetch", &input, &|| false, &mut || {}).unwrap(), Ok(()));
+                }
+            }
         }
     }
 

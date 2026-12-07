@@ -11,6 +11,124 @@ fn receipt_note() -> Note {
     }
 }
 
+fn stop_before_receipt(ws: &Workspace, note: &Note) {
+    use craft_anything_engine::tools::deep;
+
+    deep::stop_for(&ws.root).unwrap();
+    // Drive the stored request/stop ordering directly; no wall-clock delay decides
+    // whether this note would authorize resuming analysis.
+    let stopped = note.added.checked_sub(Duration::from_secs(1)).unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let record = deep::StopRecord { version: deep::STOP_VERSION, stopped_at_ns: u64::try_from(stopped.as_nanos()).unwrap() };
+    std::fs::write(ws.root.join(deep::STOPPED), serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn a_superseded_hook_receipt_cannot_apply_settings_or_resume_stopped_analysis() {
+    use craft_anything_engine::tools::deep;
+    use craft_anything_engine::workspace::WebsiteLanguage;
+
+    for returned in [false, true] {
+        for missing_time in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(temp.path(), "Superseded hook acknowledgement", "Build it", TargetRef::None).unwrap();
+            let website = kind("website");
+            website.record_requests(&mut ws, &["Translate the site into French"]).unwrap();
+            let before_language = ws.manifest.website_language.clone();
+            let dir = notes::notes_dir(&ws.inbox_dir());
+            let note = receipt_note();
+            let mut original = notes::Carried::from(&note);
+            if missing_time {
+                original.note.added = None;
+            }
+            notes::hand_over(&dir, note.id, &note.text, Some(&original.note)).unwrap();
+            assert_eq!(notes::claim(&dir).as_slice(), std::slice::from_ref(&note.text));
+            let observed = notes::read_note(&dir, &note, Some(&original)).unwrap().unwrap();
+            let mut worker = check_worker(&ws, false);
+            worker.self_check = Some((website, 90.0));
+            worker.pending_read.push(observed);
+            let receipt = dir.join(format!("{}.read.json", note.id));
+            let before_receipt = std::fs::read(&receipt).unwrap();
+            let prepared = dir.join(format!("{}.prompt.json", note.id));
+            let before_prepared = if returned {
+                let mut progress = notes::ReturnProgress::default();
+                let result = notes::return_note_with(
+                    &dir,
+                    &note,
+                    Some(&original),
+                    &mut progress,
+                    || {},
+                    || {
+                        std::fs::write(dir.join("accepted"), b"temporarily obstructed receipt folder").unwrap();
+                    },
+                );
+                assert!(result.is_err(), "the confirmed return was published before cleanup failed");
+                std::fs::remove_file(dir.join("accepted")).unwrap();
+                Some(std::fs::read(&prepared).unwrap())
+            } else {
+                None
+            };
+            stop_before_receipt(&ws, &note);
+            let stop_before = std::fs::read(ws.root.join(deep::STOPPED)).unwrap();
+
+            worker.finish_read_notes(&mut ws).unwrap();
+            assert!(worker.pending_read.is_empty(), "an obsolete receipt does not block its finished worker");
+            if let Some(before_prepared) = before_prepared {
+                assert!(deep::stopped(&ws.root), "a superseded receipt cannot resume analysis for its old request");
+                assert_eq!(std::fs::read(ws.root.join(deep::STOPPED)).unwrap(), stop_before);
+                assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, before_language);
+                assert_eq!(std::fs::read(&receipt).unwrap(), before_receipt);
+                assert_eq!(std::fs::read(&prepared).unwrap(), before_prepared);
+                assert!(!dir.join("accepted").exists(), "the old receipt cannot accept the waiting return again");
+                let (waiting, read) = notes::recover(&dir, &[]).unwrap();
+                assert!(read.is_empty());
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0].returned.as_ref(), Some(&original));
+            } else {
+                assert!(!deep::stopped(&ws.root), "a current hook acknowledgement still resumes analysis for its new request");
+                assert_eq!(Workspace::open(&ws.root).unwrap().manifest.website_language, Some(WebsiteLanguage::Requested { tag: "de".into() }));
+                assert!(!receipt.exists());
+                assert!(notes::recover(&dir, std::slice::from_ref(&original)).is_err(), "the acknowledged request cannot be submitted again");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_receipt_failure_does_not_drop_an_already_acknowledged_requests_effects() {
+    use craft_anything_engine::tools::deep;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(temp.path(), "Partial hook acknowledgement", "Build it", TargetRef::None).unwrap();
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    let first = receipt_note();
+    let mut second = first.clone();
+    second.id += 1;
+    second.text = "Keep the later request".into();
+    second.shown = second.text.clone();
+    second.added += Duration::from_secs(1);
+    for note in [&first, &second] {
+        notes::hand_over_note(&dir, note, &note.text, false).unwrap();
+    }
+    assert_eq!(notes::claim(&dir).len(), 2);
+    let (_, captured) = notes::recover(&dir, &[]).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.pending_read = captured;
+    let later_receipt = dir.join(format!("{}.read.json", second.id));
+    let before = std::fs::read(&later_receipt).unwrap();
+    std::fs::write(&later_receipt, b"{temporarily unreadable receipt").unwrap();
+    stop_before_receipt(&ws, &first);
+
+    assert!(worker.finish_read_notes(&mut ws).is_err(), "the later receipt still reports its read failure");
+    assert!(!deep::stopped(&ws.root), "the already acknowledged request keeps its post-delivery effects despite the later failure");
+    assert!(!dir.join(format!("{}.read.json", first.id)).exists(), "the first acknowledgement already committed");
+    assert!(!worker.pending_read.is_empty(), "the failed acknowledgement remains retryable");
+    std::fs::write(&later_receipt, before).unwrap();
+    stop_before_receipt(&ws, &second);
+    worker.finish_read_notes(&mut ws).unwrap();
+    assert!(worker.pending_read.is_empty() && !later_receipt.exists());
+    assert!(!deep::stopped(&ws.root), "the remaining current acknowledgement still runs its effects on retry");
+}
+
 #[test]
 fn a_foreign_read_receipt_does_not_deliver_a_retained_note() {
     use craft_anything_engine::workspace::WebsiteLanguage;

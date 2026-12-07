@@ -593,6 +593,9 @@ pub struct Prefs {
     /// displaced records survive without being reassigned to the latest generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_project_drafts: Vec<SavedProjectDraft>,
+    /// Failed sends wait separately from newer unsent drafts, with their original owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_project_messages: Vec<SavedProjectDraft>,
 }
 
 pub const PREFS_KEY: &str = "craft-anything-ui";
@@ -630,6 +633,7 @@ pub struct CraftApp {
     pub conversation: Option<Box<dyn Conversation>>,
     /// Each agent's raw stream (#547), in memory only: the console's AI and every build's.
     pub raw: craft_anything_ai::raw::RawStreams,
+    raw_projects: std::collections::HashMap<ProjectKey, String>,
     /// Whether `conversation` was started with workspace detachment (Beginner Ask vs workbench).
     conversation_detaches: bool,
     pub backends: Vec<BackendConfig>,
@@ -708,6 +712,7 @@ pub struct CraftApp {
     /// Failed sends wait for their original project's empty prompt box, without replacing a
     /// newer draft or being restored into a replacement project at the same path.
     failed_messages: Vec<project::FailedMessage>,
+    restored_failed_messages: Vec<SavedProjectDraft>,
     /// The Make draft Start was pressed for, while its picture checks finish.
     start_after_pictures: Option<state::MakeDraft>,
     /// Each project's building time and AI use, every build together (read from its usage.json).
@@ -806,9 +811,9 @@ pub struct CraftApp {
     pending_consent: std::collections::HashMap<u64, (String, Value, Route, bool)>,
     next_consent: u64,
     /// Projects whose build is waiting for the person's answer (a question or approval).
-    pub asking: std::collections::HashSet<PathBuf>,
+    pub asking: std::collections::HashSet<ProjectKey>,
     /// Projects whose Pause was pressed and whose build hasn't stopped yet (#551).
-    pub pausing: std::collections::HashSet<PathBuf>,
+    pub pausing: std::collections::HashSet<(ProjectKey, Instant)>,
     /// A build asked something since the last frame: the taskbar flashes if the window is behind.
     attention: bool,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
@@ -855,6 +860,7 @@ impl CraftApp {
             jobs: jobs::Jobs::default(),
             conversation: None,
             raw: Default::default(),
+            raw_projects: Default::default(),
             conversation_detaches: false,
             backends: Vec::new(),
             backend_options: Default::default(),
@@ -898,6 +904,7 @@ impl CraftApp {
             pending_make_checks: 0,
             send_after_checks: Default::default(),
             failed_messages: Vec::new(),
+            restored_failed_messages: Vec::new(),
             start_after_pictures: None,
             usage: Default::default(),
             session_usage: Default::default(),
@@ -1020,6 +1027,7 @@ impl CraftApp {
             })
             .collect();
         self.restored_project_drafts.extend(p.retained_project_drafts);
+        self.restored_failed_messages = p.failed_project_messages;
         // Back to the project that was open, with its conversation, if it's still there.
         // Restoring `last_project` must not silently re-add an unlisted folder to `project_folders` (#2340).
         if let Some(ws) = p.last_project.and_then(|root| craft_anything_engine::workspace::Workspace::open(&root).ok()) {
@@ -1066,11 +1074,18 @@ impl CraftApp {
         }
         let m = &self.state.make;
         let make = (!m.request.trim().is_empty() || !m.url.trim().is_empty() || !m.pictures.is_empty()).then(|| m.clone());
+        let mut failed_project_messages = self.restored_failed_messages.clone();
+        failed_project_messages.extend(
+            self.failed_messages
+                .iter()
+                .map(|message| SavedProjectDraft::capture(message.project.root().to_path_buf(), Some(&message.project), message.text.clone(), Vec::new())),
+        );
         Prefs {
             make,
             unsent,
             unsent_identities,
             retained_project_drafts,
+            failed_project_messages,
             sidebar_folded: self.state.sidebar_folded,
             pins_collapsed: self.state.pins_collapsed,
             purpose: self.state.purpose,
