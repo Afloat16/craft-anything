@@ -1415,7 +1415,8 @@ mod tests {
                 let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
                 set.start(&hub, blocker, RunOptions::default()).unwrap();
             }
-            set.start(&hub, a, RunOptions { message: Some("Keep Alpha's request".into()), ..Default::default() }).unwrap();
+            let opts = RunOptions { message: Some("Keep Alpha's request".into()), shown: Some("Keep Alpha's request".into()), ..Default::default() };
+            set.start(&hub, a, opts).unwrap();
             std::fs::rename(&root, &parked_a).unwrap();
             let mut b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
             b.reload().unwrap();
