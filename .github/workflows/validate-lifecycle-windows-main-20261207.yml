@@ -1,0 +1,36 @@
+name: Diagnose selected Windows tests on current main
+
+'on':
+  push:
+    branches: [validation/20261207-lifecycle-windows-main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-main:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["windows-2022"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 75
+      gate-timeout-minutes: 65
+      command: |
+        set -euo pipefail
+        export CARGO_TERM_COLOR=never
+        export BASELINE_LOG_DIR="$RUNNER_TEMP/craft-windows-main-baseline-logs"
+        git show HEAD:.github/lifecycle-windows-main-baseline/runner.py > "$RUNNER_TEMP/craft-windows-main-baseline-runner.py"
+        git fetch --no-tags --depth=1 origin bb3209f684b1c46c7bb03a7786a9bef06c02738a
+        git checkout --detach bb3209f684b1c46c7bb03a7786a9bef06c02738a
+        python "$RUNNER_TEMP/craft-windows-main-baseline-runner.py"
