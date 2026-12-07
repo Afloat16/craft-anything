@@ -269,9 +269,7 @@ impl RunSet {
             let root = ws.root.clone();
             let mut keep = ws.clone();
             let saved = queued_request::QueuedRequest::from_options(&opts);
-            let started = refreshed
-                .and_then(|()| queued_request::validate(&ws))
-                .and_then(|()| queued_request::start(&keep, saved.as_ref(), || (self.starter)(hub, ws, opts)));
+            let started = refreshed.and_then(|()| queued_request::start(&keep, saved.as_ref(), || (self.starter)(hub, ws, opts)));
             match started {
                 Ok(run) => {
                     out.extend(self.replace_run(root, run));
@@ -1020,6 +1018,38 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_explicit_start_survives_another_windows_claim_of_its_old_backup() {
+        for explicit in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Direct", "Keep a new explicit request independent", TargetRef::None).unwrap();
+            queued_request::save(&ws, &RunOptions { message: Some("Original request A".into()), ..Default::default() }).unwrap();
+            let saved = queued_request::restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+            let opts = RunOptions {
+                message: explicit.then(|| "New explicit request B".into()),
+                backend: Some("missing direct-start backend".into()),
+                ..Default::default()
+            };
+            let error = RebuildRun::start_after_restore(&hub(), ws.clone(), opts, || {
+                queued_request::start(&ws, Some(&saved), || Ok(())).unwrap();
+                queued_request::save(&ws, &RunOptions { message: Some("Later request C".into()), ..Default::default() }).unwrap();
+            })
+            .err()
+            .unwrap();
+            if explicit {
+                assert_eq!(error.code, ErrorCode::BadInput, "the new request must reach its own backend validation");
+                assert!(error.message.contains("missing direct-start backend"), "{}", error.message);
+            } else {
+                assert!(queued_request::is_replay(&error), "Continue cannot replay A: {}", error.message);
+            }
+            let mut later = RunOptions::default();
+            queued_request::restore(&ws, &mut later).unwrap();
+            assert_eq!(later.message.as_deref(), Some("Later request C"));
+            let replay = queued_request::start::<()>(&ws, Some(&saved), || panic!("A still belongs to the other window")).unwrap_err();
+            assert!(queued_request::is_replay(&replay), "neither direct-start path can roll back A's receipt");
+        }
+    }
+
+    #[test]
     fn continuing_rejects_a_request_changed_between_restore_and_queue() {
         for change in ["different words", "same words with a new date", "created after an absent backup", "already started", "created after an empty Continue"]
         {
@@ -1332,37 +1362,63 @@ mod tests {
 
     #[test]
     fn a_consumed_queue_entry_cannot_overwrite_the_winning_runs_status() {
-        let directory = tempfile::tempdir().unwrap();
-        let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
-        let mut ws = Workspace::create(directory.path(), "Queued", "Start once across windows", TargetRef::None).unwrap();
-        let owner = ws.identity().unwrap().clone();
-        let fake = StandIns::new();
-        let hub = hub();
-        let mut set = RunSet::new(1).with_starter(fake.starter());
-        set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
-        let opts = RunOptions { message: Some("Shared queued request".into()), ..Default::default() };
-        assert_eq!(set.start(&hub, ws.clone(), opts).unwrap(), Started::Queued { position: 1 });
-        let saved = queued_request::restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
-        let claimed = ws.clone();
-        queued_request::start(&claimed, Some(&saved), || ws.set_status(Status::Building, "The winning window is building.")).unwrap();
-        let manifest = std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
-        assert!(fake.finish(&blocker.root));
-        let events = set.poll_with_identity(&hub);
-        assert!(
-            events.iter().any(|update| {
-                update.project.as_ref() == Some(&owner)
-                    && update.from_queue
-                    && matches!(&update.event, RunEvent::Finished { ok: false, message, .. } if message.contains("already started"))
-            }),
-            "the losing queue entry still explains why it did not start"
-        );
-        assert_eq!(fake.started(), [blocker.identity().unwrap().root().to_path_buf()]);
-        assert_eq!(set.waiting(), 0);
-        assert_eq!(
-            std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(),
-            manifest,
-            "a replay rejection cannot change the winner's Building status"
-        );
+        for backup in ["absent", "malformed", "newer", "directory"] {
+            let directory = tempfile::tempdir().unwrap();
+            let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+            let mut ws = Workspace::create(directory.path(), "Queued", "Start once across windows", TargetRef::None).unwrap();
+            let owner = ws.identity().unwrap().clone();
+            let fake = StandIns::new();
+            let hub = hub();
+            let mut set = RunSet::new(1).with_starter(fake.starter());
+            set.start(&hub, blocker.clone(), RunOptions::default()).unwrap();
+            let opts = RunOptions { message: Some("Shared queued request".into()), ..Default::default() };
+            assert_eq!(set.start(&hub, ws.clone(), opts).unwrap(), Started::Queued { position: 1 });
+            let saved = queued_request::restore(&ws, &mut RunOptions::default()).unwrap().unwrap();
+            let claimed = ws.clone();
+            queued_request::start(&claimed, Some(&saved), || ws.set_status(Status::Building, "The winning window is building.")).unwrap();
+            let record = ws.inbox_dir().join("queued-request.json");
+            let later = match backup {
+                "malformed" => Some(b"{broken".to_vec()),
+                "newer" => {
+                    queued_request::save(&ws, &RunOptions { message: Some("A later independent request".into()), ..Default::default() }).unwrap();
+                    let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+                    value["version"] = serde_json::Value::from(value["version"].as_u64().unwrap() + 1);
+                    Some(serde_json::to_vec(&value).unwrap())
+                }
+                _ => None,
+            };
+            if let Some(bytes) = &later {
+                std::fs::write(&record, bytes).unwrap();
+            } else if backup == "directory" {
+                std::fs::create_dir(&record).unwrap();
+                std::fs::write(record.join("keep"), b"unrelated backup").unwrap();
+            }
+            let manifest = std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+            assert!(fake.finish(&blocker.root));
+            let events = set.poll_with_identity(&hub);
+            assert!(
+                events.iter().any(|update| {
+                    update.project.as_ref() == Some(&owner)
+                        && update.from_queue
+                        && matches!(&update.event, RunEvent::Finished { ok: false, message, .. } if message.contains("already started"))
+                }),
+                "the losing queue entry still explains why it did not start"
+            );
+            assert_eq!(fake.started(), [blocker.identity().unwrap().root().to_path_buf()]);
+            assert_eq!(set.waiting(), 0);
+            assert_eq!(
+                std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(),
+                manifest,
+                "a replay rejection cannot change the winner's Building status"
+            );
+            if let Some(bytes) = later {
+                assert_eq!(std::fs::read(&record).unwrap(), bytes, "{backup}: a replay must leave the later backup unchanged");
+            } else if backup == "directory" {
+                assert_eq!(std::fs::read(record.join("keep")).unwrap(), b"unrelated backup");
+            } else {
+                assert!(!record.exists());
+            }
+        }
     }
 
     #[test]

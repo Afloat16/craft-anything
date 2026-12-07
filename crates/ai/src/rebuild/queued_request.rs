@@ -421,9 +421,6 @@ pub(super) fn is_replay(error: &ToolError) -> bool {
 /// survives successful cleanup, so a second reader of the old snapshot cannot start it again.
 /// A later snapshot remains independent, including when an older in-memory queue starts first.
 pub(super) fn start<T>(ws: &Workspace, saved: Option<&QueuedRequest>, starter: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
-    if saved.is_none() {
-        return starter();
-    }
     start_checked(ws, saved, || validate(ws), false, starter)
 }
 
@@ -464,14 +461,14 @@ fn start_checked<T>(
     starter: impl FnOnce() -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
     let claimed = with_request_lock(ws, || {
-        check_current()?;
-        let Some(saved) = saved else { return Ok(None) };
-        if has_started(ws, saved)? {
-            if allow_consumed {
-                return Ok(None);
-            }
+        // A known replay cannot overwrite the winning run's status, even if a later,
+        // unrelated backup is unreadable. New attempts still validate that backup.
+        let consumed = saved.map(|saved| has_started(ws, saved)).transpose()?.unwrap_or(false);
+        if consumed && !allow_consumed {
             return Err(already_started());
         }
+        check_current()?;
+        let Some(saved) = saved.filter(|_| !consumed) else { return Ok(None) };
         regular_directory(&ws.root.join(STARTED))?;
         let receipt = StartReceipt { version: 1, snapshot: snapshot(saved)? };
         let bytes = serde_json::to_vec(&receipt).map_err(|error| ToolError::internal(error.to_string()))?;
