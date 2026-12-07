@@ -43,6 +43,8 @@ jobs:
         if ! rustfmt --edition 2024 --check crates/ai/src/rebuild/mod.rs crates/ai/src/rebuild/queued_request.rs crates/ai/src/rebuild/runs.rs crates/ai/src/rebuild/tools.rs; then
           task_validation_status=1
         fi
+        # The AI integration-style library tests launch the real CLI helper.
+        cargo build --locked -p craft-anything-cli
         if ! cargo test --locked -p craft-anything-ai --lib; then
           task_validation_status=1
         fi
@@ -84,6 +86,8 @@ jobs:
         if ! rustfmt --edition 2024 --check crates/ai/src/rebuild/mod.rs crates/ai/src/rebuild/queued_request.rs crates/ai/src/rebuild/runs.rs crates/ai/src/rebuild/tools.rs; then
           task_validation_status=1
         fi
+        # The AI integration-style library tests launch the real CLI helper.
+        cargo build --locked -p craft-anything-cli
         if ! cargo test --locked -p craft-anything-ai --lib; then
           task_validation_status=1
         fi
@@ -125,6 +129,8 @@ jobs:
         if ! rustfmt --edition 2024 --check crates/ai/src/rebuild/mod.rs crates/ai/src/rebuild/queued_request.rs crates/ai/src/rebuild/runs.rs crates/ai/src/rebuild/tools.rs; then
           task_validation_status=1
         fi
+        # The AI integration-style library tests launch the real CLI helper.
+        cargo build --locked -p craft-anything-cli
         if ! cargo test --locked -p craft-anything-ai --lib; then
           task_validation_status=1
         fi
