@@ -75,7 +75,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Take back a note given with rebuild_note (by the id it returned) while the agent hasn't read it yet; it returns the note's text. Once the agent has read it, it can't be taken back.",
             beginner: "Takes back something you added before the builder reads it.",
             toolset: Toolset::Projects,
-            effects: Effects::CHANGES_UI_STATE,
+            effects: Effects::CHANGES_UI_STATE.union(Effects::WRITES_FILESYSTEM),
             requires: Requires::Nothing,
             input_schema: schema_of::<WithdrawParams>,
             run: rebuild_note_withdraw,
@@ -325,8 +325,20 @@ fn rebuild_question_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 
 /// Add a question's reported cost to the project's usage, as a build turn's cost is added.
 fn record_question_usage(ws: &Workspace, answered: &super::question::Answered) {
+    record_question_usage_after_retry(ws, answered, || {});
+}
+
+fn record_question_usage_after_retry(ws: &Workspace, answered: &super::question::Answered, mut delayed: impl FnMut()) {
     let Some(cost) = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0) else { return };
-    if let Err(e) = ws.identity().and_then(|identity| ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate))) {
+    let recorded = ws.identity().and_then(|identity| loop {
+        // A copy can outlast one reservation attempt. Keep this already incurred charge
+        // against its captured owner; retrying a reservation never reruns the question.
+        match ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {
+            Err(error) if error.code == ErrorCode::TimedOut => delayed(),
+            result => break result,
+        }
+    });
+    if let Err(e) = recorded {
         log::warn!("Couldn't record the question's cost in {}: {}", ws.root.display(), e.message);
     }
 }
@@ -564,8 +576,9 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let id = asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None)?;
     ctx.report(None, "Checking the build against the original…");
     let cancel = ctx.cancel.clone();
-    let answer = asks.wait(&id, Duration::from_secs(p.wait_minutes.saturating_mul(60)), &|| cancel.is_cancelled());
+    let answer = asks.try_wait(&id, Duration::from_secs(p.wait_minutes.saturating_mul(60)), &|| cancel.is_cancelled())?;
     // The run marks a request it has taken: without the mark, no run took it.
+    let _project = ws.reserve()?;
     let mark = self_check::taken_mark(&ws.root, &id);
     let taken = mark.as_ref().is_some_and(|m| m.is_file());
     if let Some(mark) = &mark {
@@ -619,6 +632,47 @@ mod tests {
         record_question_usage(&ws, &answered(None, true));
         record_question_usage(&ws, &answered(Some(0.0), true));
         assert!((ws.usage().known().unwrap().cost_usd - 0.05).abs() < 1e-9, "no cost is no change");
+    }
+
+    // Exercise the real two-second reservation timeout before releasing the copy;
+    // the delay belongs to the production lock budget, not a timing assertion.
+    #[test]
+    fn a_questions_cost_waits_for_a_copy_without_charging_a_replacement() {
+        for replaced in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Original", "Keep the paid answer's cost", TargetRef::None).unwrap();
+            let answered = super::super::question::Answered {
+                answer: "The answer has already been paid for.".into(),
+                from: super::super::question::AnsweredFrom::BuildersSession,
+                backend: "Claude".into(),
+                cost_usd: Some(0.03),
+                cost_is_estimate: false,
+                builder_notice: None,
+                builder_replacement: None,
+            };
+            let mut copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
+            let mut retries = 0;
+            let mut replacement = None;
+            record_question_usage_after_retry(&ws, &answered, || {
+                retries += 1;
+                assert!(copy.is_some(), "one real reservation timeout reaches the retry boundary");
+                drop(copy.take());
+                if replaced {
+                    ws.clone().delete().unwrap();
+                    replacement =
+                        Some(Workspace::create_at(&ws.root, "Replacement", "Do not inherit another project's charge", TargetRef::None, None).unwrap());
+                }
+            });
+            assert_eq!(retries, 1, "a copy that exceeds one reservation attempt must not discard the sample");
+            if let Some(replacement) = replacement {
+                assert_eq!(replacement.usage().known().unwrap().cost_usd, 0.0, "the captured original owner cannot charge its replacement");
+            } else {
+                let usage = ws.usage().known().unwrap();
+                assert!((usage.cost_usd - 0.03).abs() < 1e-9 && (usage.api_billed_usd - 0.03).abs() < 1e-9, "the charge is recorded exactly once: {usage:?}");
+            }
+            assert_eq!(answered.answer, "The answer has already been paid for.");
+            assert_eq!(answered.cost_usd, Some(0.03));
+        }
     }
 
     #[test]
@@ -973,6 +1027,35 @@ mod tests {
             assert!(!self_check::asks_dir(&current.root).exists(), "the stale server must not post a check to the new project");
         }
         assert_eq!(std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_check_reports_replacement_during_its_wait_without_removing_the_new_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let e = Engine::shared(craft_anything_engine::testing::session(), specs());
+        let old = Workspace::create_at(directory.path(), "Original", "Original project", TargetRef::None, None).unwrap();
+        e.session().ext.insert(Arc::new(InboxDir::for_project(&old)));
+        let retained = Arc::new(Mutex::new(None));
+        let retained_by_progress = retained.clone();
+        let progress = |_: craft_anything_engine::tool::Progress| {
+            let asks = Inbox::for_project(&old, self_check::asks_dir(&old.root));
+            let pending = asks.pending();
+            assert_eq!(pending.len(), 1, "the check was posted before the lifecycle change");
+            let id = &pending[0].id;
+            old.clone().delete().unwrap();
+            let current = Workspace::create_at(&old.root, "Replacement", "New project", TargetRef::None, None).unwrap();
+            let mark = self_check::taken_mark(&current.root, id).unwrap();
+            std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+            std::fs::write(&mark, b"belongs to the replacement").unwrap();
+            let manifest = std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+            *retained_by_progress.lock().unwrap() = Some((current, mark, manifest));
+        };
+        let error = e.call("rebuild_check", json!({"wait_minutes": 1}), CallOptions::new(Caller::Mcp).with_progress(&progress)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::FileChanged, "a lifecycle failure is not an unanswered check: {}", error.message);
+        let retained = retained.lock().unwrap();
+        let (current, mark, manifest) = retained.as_ref().unwrap();
+        assert_eq!(std::fs::read(mark).unwrap(), b"belongs to the replacement", "cleanup cannot remove another generation's marker");
+        assert_eq!(&std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
     }
 
     #[test]

@@ -299,18 +299,23 @@ impl Inbox {
             let identity = owner.identity()?;
             let guard = guard.ok_or_else(crate::workspace::lifecycle::changed)?;
             guard.check(identity)?;
-            let relative = self.dir.strip_prefix(identity.root()).map_err(|_| ToolError::invalid("The inbox is outside its project."))?;
-            let mut path = identity.root().to_path_buf();
-            for component in relative.components() {
-                path.push(component);
-                match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if !crate::workspace::lifecycle::ordinary_directory(&metadata) => {
-                        return Err(ToolError::invalid("The inbox path contains a linked or non-directory entry."));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(ToolError::io(path.display(), error)),
+            self.check_directory_components(identity)?;
+        }
+        Ok(())
+    }
+
+    fn check_directory_components(&self, identity: &crate::workspace::ProjectIdentity) -> Result<(), ToolError> {
+        let relative = self.dir.strip_prefix(identity.root()).map_err(|_| ToolError::invalid("The inbox is outside its project."))?;
+        let mut path = identity.root().to_path_buf();
+        for component in relative.components() {
+            path.push(component);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if !crate::workspace::lifecycle::ordinary_directory(&metadata) => {
+                    return Err(ToolError::invalid("The inbox path contains a linked or non-directory entry."));
                 }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(ToolError::io(path.display(), error)),
             }
         }
         Ok(())
@@ -460,6 +465,7 @@ impl Inbox {
         if let Some(owner) = &self.owner {
             let identity = owner.identity()?;
             identity.check_read(identity.root())?;
+            self.check_directory_components(identity)?;
         }
         Ok(())
     }
@@ -1039,6 +1045,37 @@ mod tests {
         let a = asker.wait(&id, Duration::from_secs(2), &|| false).unwrap();
         assert_eq!(a.as_text(), "Red — darker");
         assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0, "both files are cleaned up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_inbox_does_not_read_requests_through_a_replaced_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let ws = crate::workspace::Workspace::create(directory.path(), "Project", "A website", crate::workspace::TargetRef::None).unwrap();
+        let nested = ws.root.join("checks").join("review");
+        let inbox = Inbox::for_project(&ws, &nested);
+        let original = inbox.post(RequestKind::Question, "Keep this request?", "", vec![], true, None).unwrap();
+        assert_eq!(inbox.pending()[0].id, original);
+
+        let elsewhere = Inbox::new(directory.path().join("elsewhere"));
+        let other = elsewhere.post(RequestKind::Question, "Another project's request", "", vec![], true, None).unwrap();
+        let saved = directory.path().join("saved-checks");
+        std::fs::rename(ws.checks_dir(), &saved).unwrap();
+        std::fs::create_dir(ws.checks_dir()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.dir(), &nested).unwrap();
+        assert!(inbox.pending().is_empty(), "a linked inbox must not show another directory's request");
+        assert!(inbox.answer(&other, &Answer::default()).is_err());
+        assert_eq!(elsewhere.pending()[0].id, other, "the other request is untouched");
+        let standalone = Inbox::new(&nested);
+        assert_eq!(standalone.pending()[0].id, other, "a genuinely standalone inbox keeps its existing link behavior");
+
+        std::fs::remove_file(&nested).unwrap();
+        std::fs::remove_dir(ws.checks_dir()).unwrap();
+        std::os::unix::fs::symlink(&saved, ws.checks_dir()).unwrap();
+        assert!(inbox.pending().is_empty(), "linked ancestors are refused as well as the inbox itself");
+        std::fs::remove_file(ws.checks_dir()).unwrap();
+        std::fs::rename(&saved, ws.checks_dir()).unwrap();
+        assert_eq!(inbox.pending()[0].id, original, "restoring the ordinary directory keeps its request readable");
     }
 
     #[test]
