@@ -597,7 +597,7 @@ mod tests {
             let mut session = crate::testing::session();
             session.settings.assets.image_model = Some("flux-schnell".into());
             let e = crate::Engine::new(session);
-            e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            e.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
             e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
             e.session().ext.insert(std::sync::Arc::new(providers));
             let err = e.call(call, params, crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
@@ -620,7 +620,7 @@ mod tests {
         let mut session = crate::testing::session();
         session.settings.assets.image_model = Some("flux-schnell".into());
         let e = crate::Engine::new(session);
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
         e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
         e.session().ext.insert(std::sync::Arc::new(providers));
         let err = e
