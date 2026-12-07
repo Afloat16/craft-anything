@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "source": "d568279b3f0f09487f0207da1d12b72a88e6b9b4",
+  "tree": "72b5289bea5341385b93c86c6e905b7d1c9973c4",
+  "parent": "d1bde5dc828e9efb9eba6fe88084de07367d879b",
+  "parent_tree": "38f3af9b4ae252eb8d5b7d32864cb79f360012b8",
+  "baseline": "12ec3fc81c1e482ee8ee7b4b07546906d747dcdb",
+  "baseline_tree": "e4b5278267884d22a28204fb92f112a989beefbf",
+  "changed_file": "crates/ai/src/rebuild/runs.rs",
+  "file_sha256": "d8f29a8abec58521c0993eb0f06307bb6a7187f87ac59f26bc1feaed2cf510f0",
+  "fixture_setups": [
+    {
+      "before": "            set.start(&hub, a, RunOptions { message: Some(\"Keep Alpha's request\".into()), ..Default::default() }).unwrap();\n",
+      "after": "            let opts = RunOptions { message: Some(\"Keep Alpha's request\".into()), shown: Some(\"Keep Alpha's request\".into()), ..Default::default() };\n            set.start(&hub, a, opts).unwrap();\n"
+    },
+    {
+      "before": "        assert_eq!(fake.started(), [blocker.root]);\n",
+      "after": "        assert_eq!(fake.started(), [blocker.identity().unwrap().root().to_path_buf()]);\n"
+    }
+  ],
+  "guard_files": [
+    {
+      "path": "crates/ai/src/rebuild/mod.rs",
+      "test_path": "crates/ai/src/rebuild/note_receipt_tests.rs"
+    },
+    {
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "test_path": "crates/ai/src/rebuild/note_receipt_tests.rs"
+    },
+    {
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "test_path": "crates/ai/src/rebuild/notes.rs"
+    },
+    {
+      "path": "crates/ai/src/rebuild/queued_request.rs",
+      "test_path": "crates/ai/src/rebuild/queued_request.rs"
+    },
+    {
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "test_path": "crates/ai/src/rebuild/runs.rs"
+    },
+    {
+      "path": "crates/ai/src/rebuild/tools.rs",
+      "test_path": "crates/ai/src/rebuild/tools.rs"
+    },
+    {
+      "path": "crates/engine/src/inbox.rs",
+      "test_path": "crates/engine/src/inbox.rs"
+    },
+    {
+      "path": "crates/engine/src/questions.rs",
+      "test_path": "crates/engine/src/questions.rs"
+    },
+    {
+      "path": "crates/engine/src/tools/interaction_tools.rs",
+      "test_path": "crates/engine/src/tools/interaction_tools.rs"
+    },
+    {
+      "path": "crates/engine/src/workspace.rs",
+      "test_path": "crates/engine/src/tools/asset_tools.rs"
+    },
+    {
+      "path": "crates/engine/src/workspace.rs",
+      "test_path": "crates/engine/src/workspace.rs"
+    },
+    {
+      "path": "crates/ui-egui/src/activity_box.rs",
+      "test_path": "crates/ui-egui/src/project.rs"
+    },
+    {
+      "path": "crates/ui-egui/src/lib.rs",
+      "test_path": "crates/ui-egui/src/project.rs"
+    },
+    {
+      "path": "crates/ui-egui/src/project.rs",
+      "test_path": "crates/ui-egui/src/project.rs"
+    },
+    {
+      "path": "crates/ui-egui/src/raw_view.rs",
+      "test_path": "crates/ui-egui/src/project.rs"
+    }
+  ],
+  "test_hash_count": 510,
+  "test_hashes_sha256": "8bde8b2b42dc2dd4672ca24ada78bbb29df2d5e893c67af5955137b2bb9b4182",
+  "cases": [
+    {
+      "name": "retirement-owner-reservation",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "selector": "rebuild::runs::tests::a_stale_replacement_cannot_retire_a_restored_run_or_queue_entry",
+      "replacements": [
+        {
+          "before": "        let _project = project.reserve()?;\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "unwrap_err receives Ok: stale B wrongly retires restored A",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/runs.rs",
+        "assertion_anchor": "let error = set.retire_other_owners(b.identity().unwrap()).unwrap_err();",
+        "line_at_draft": 1427,
+        "message_contains": [
+          "called `Result::unwrap_err()` on an `Ok` value"
+        ],
+        "message_absent": [
+          "called `Option::unwrap()` on a `None` value"
+        ],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1426
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "566b2271127cbfdd5264c4b8705943ab6145348e5a804cba11c19b05b00ed804",
+      "candidate_sha256": "d8f29a8abec58521c0993eb0f06307bb6a7187f87ac59f26bc1feaed2cf510f0"
+    },
+    {
+      "name": "replay-does-not-write-winner-status",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "selector": "rebuild::runs::tests::a_consumed_queue_entry_cannot_overwrite_the_winning_runs_status",
+      "replacements": [
+        {
+          "before": "                    if !queued_request::is_replay(&e) {\n                        let _ = keep.set_status(Status::NeedsYou, message.clone());\n                    }",
+          "after": "                    let _ = keep.set_status(Status::NeedsYou, message.clone());"
+        }
+      ],
+      "expected_failure": "winner manifest changes from Building to NeedsYou",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/runs.rs",
+        "assertion_anchor": "        assert_eq!(\n            std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(),\n            manifest,\n            \"a replay rejection cannot change the winner's Building status\"\n        );",
+        "line_at_draft": 1361,
+        "message_contains": [
+          "a replay rejection cannot change the winner's Building status"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1359
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "8c192893396ab9d09663d4625ce7b9263d17ac5ea7079d4471b10dfedf0fc2e5",
+      "candidate_sha256": "d8f29a8abec58521c0993eb0f06307bb6a7187f87ac59f26bc1feaed2cf510f0"
+    }
+  ],
+  "scope": "Three platforms: changed-file format, two exact AI fixtures and strict AI all-target Clippy. Linux: each of two production guards removed separately, expected first panic, byte-exact restoration and same test passes. No other suite/control runs or inherited new-head green claim."
+}

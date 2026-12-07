@@ -1,0 +1,112 @@
+name: Validate corrected rebuild fixtures
+
+'on':
+  push:
+    branches: [validation/20261207-lifecycle-rebuild-fixtures]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      packages: >-
+        libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+        libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 120
+      gate-timeout-minutes: 110
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=d568279b3f0f09487f0207da1d12b72a88e6b9b4
+        export LIFECYCLE_SOURCE_TREE=72b5289bea5341385b93c86c6e905b7d1c9973c4
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-rebuild-fixtures-logs-linux"
+        export CARGO_TERM_COLOR=never
+        task_harness_dir="$RUNNER_TEMP/lifecycle-rebuild-fixtures"
+        mkdir -p "$task_harness_dir"
+        for task_file in source_guard.py control_parser.py runner.py case.json; do
+          git show "HEAD:.github/lifecycle-rebuild-fixtures/$task_file" > "$task_harness_dir/$task_file"
+        done
+        git fetch --no-tags --depth=3 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$task_harness_dir/runner.py" linux
+
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["windows-2022"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 120
+      gate-timeout-minutes: 110
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=d568279b3f0f09487f0207da1d12b72a88e6b9b4
+        export LIFECYCLE_SOURCE_TREE=72b5289bea5341385b93c86c6e905b7d1c9973c4
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-rebuild-fixtures-logs-windows"
+        export CARGO_TERM_COLOR=never
+        task_harness_dir="$RUNNER_TEMP/lifecycle-rebuild-fixtures"
+        mkdir -p "$task_harness_dir"
+        for task_file in source_guard.py control_parser.py runner.py case.json; do
+          git show "HEAD:.github/lifecycle-rebuild-fixtures/$task_file" > "$task_harness_dir/$task_file"
+        done
+        git fetch --no-tags --depth=3 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$task_harness_dir/runner.py" windows
+
+  macos:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["macos-15-intel"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 120
+      gate-timeout-minutes: 110
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=d568279b3f0f09487f0207da1d12b72a88e6b9b4
+        export LIFECYCLE_SOURCE_TREE=72b5289bea5341385b93c86c6e905b7d1c9973c4
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-rebuild-fixtures-logs-macos"
+        export CARGO_TERM_COLOR=never
+        task_harness_dir="$RUNNER_TEMP/lifecycle-rebuild-fixtures"
+        mkdir -p "$task_harness_dir"
+        for task_file in source_guard.py control_parser.py runner.py case.json; do
+          git show "HEAD:.github/lifecycle-rebuild-fixtures/$task_file" > "$task_harness_dir/$task_file"
+        done
+        git fetch --no-tags --depth=3 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python3 "$task_harness_dir/runner.py" macos
+
