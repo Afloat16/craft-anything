@@ -197,6 +197,7 @@ fn load(ws: &Workspace) -> Result<Option<QueuedRequest>, ToolError> {
         // A dangling link also reads as not found. Only an absent path can be replaced without
         // losing a saved request or the person's link to it.
         Err(e) if e.code == ErrorCode::NotFound && std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+            identity.check_read(&ws.root)?;
             return Ok(None);
         }
         Err(e) => return Err(unreadable(e.message)),

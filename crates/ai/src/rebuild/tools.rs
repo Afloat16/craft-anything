@@ -543,9 +543,10 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let ws = if let Some(project) = p.project {
         let ws = open(&project)?;
         // An explicitly different project does not depend on the default project's current
-        // manifest. Compare the retained identity before trying to read that default again.
-        match bound.as_ref().map(|dir| dir.inbox.project_identity()).transpose()?.flatten() {
-            Some(identity) if identity.root() == ws.identity()?.root() => identity.workspace()?,
+        // manifest. Compare the retained root even when capturing its identity failed.
+        let root = ws.identity()?.root();
+        match bound.as_ref().filter(|dir| dir.inbox.project_root() == Some(root)).map(|dir| dir.inbox.project_identity()).transpose()?.flatten() {
+            Some(identity) => identity.workspace()?,
             _ => ws,
         }
     } else {
@@ -1003,6 +1004,48 @@ mod tests {
             assert_eq!(output["result"]["report"], "other project checked");
             assert!(!self_check::asks_dir(&old.root).exists(), "the original or replacement default receives nothing");
         }
+    }
+
+    #[test]
+    fn a_broken_default_identity_does_not_block_a_different_explicit_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let e = Engine::shared(craft_anything_engine::testing::session(), specs());
+        let bound = Workspace::create(directory.path(), "Bound", "Default project", TargetRef::None).unwrap();
+        let other = Workspace::create(directory.path(), "Other", "Explicit project", TargetRef::None).unwrap();
+        let manifest_path = bound.root.join(craft_anything_engine::workspace::MANIFEST);
+        let manifest = std::fs::read(&manifest_path).unwrap();
+        std::fs::write(&manifest_path, b"{incomplete").unwrap();
+        let inbox = InboxDir::new(bound.inbox_dir());
+        let error = inbox.inbox.project_identity().unwrap_err().code;
+        e.session().ext.insert(Arc::new(inbox));
+        std::fs::write(&manifest_path, &manifest).unwrap();
+
+        // Repairing that pathname cannot make a server with an unproven binding adopt it.
+        for params in [json!({"wait_minutes": 1}), json!({"project": bound.root, "wait_minutes": 1})] {
+            let cancel = CancelToken::default();
+            let stop_token = cancel.clone();
+            let stop = move |_: craft_anything_engine::tool::Progress| stop_token.cancel();
+            let result = e.call("rebuild_check", params, CallOptions::new(Caller::Mcp).with_cancel(cancel).with_progress(&stop));
+            assert_eq!(result.unwrap_err().code, error);
+            assert!(!self_check::asks_dir(&bound.root).exists());
+        }
+
+        let asks = Inbox::for_project(&other, self_check::asks_dir(&other.root));
+        let answerer = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(request) = asks.pending().first() {
+                    asks.answer(&request.id, &Answer { text: Some("explicit project checked".into()), ..Default::default() }).unwrap();
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        });
+        let result = e.call("rebuild_check", json!({"project": other.root, "wait_minutes": 1}), CallOptions::new(Caller::Mcp));
+        assert!(answerer.join().unwrap(), "the explicit destination receives its check despite the broken default binding");
+        assert_eq!(result.unwrap().to_json()["result"]["report"], "explicit project checked");
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+        assert!(!self_check::asks_dir(&bound.root).exists(), "the broken default receives nothing");
     }
 
     /// A check the run took but didn't finish isn't reported as "no build is running", and the

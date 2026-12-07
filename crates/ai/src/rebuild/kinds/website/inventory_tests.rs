@@ -19,6 +19,7 @@ fn record(ws: &Workspace, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn rejected(ws: &Workspace, name: &str) {
+    // The messages show the path with the platform's separators.
     let path: PathBuf = Path::new(name).components().collect();
     let name = path.to_string_lossy();
     let note = brief(ws);

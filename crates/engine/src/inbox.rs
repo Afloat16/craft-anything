@@ -328,7 +328,7 @@ impl Inbox {
     }
 
     /// The selected owner remains known even when its manifest could not supply an identity.
-    pub(crate) fn project_root(&self) -> Option<&Path> {
+    pub fn project_root(&self) -> Option<&Path> {
         self.owner.as_ref().map(|owner| owner.root.as_path())
     }
 

@@ -50,6 +50,8 @@ pub struct RunSet {
     runs: HashMap<PathBuf, RebuildRun>,
     /// Displaced owners keep their notes, previews and final events while a new generation
     /// uses the same path. A stopped worker still occupies its slot until it finishes.
+    /// Keep the latest displaced snapshot at each path for reopening. Older drained, finished
+    /// runs are released once no unacknowledged notes need their owner.
     retiring_runs: Vec<(PathBuf, RebuildRun)>,
     queue: VecDeque<(Workspace, RunOptions)>,
     deferred_events: Vec<ProjectEvent>,
@@ -238,17 +240,28 @@ impl RunSet {
                 event,
             }));
         }
-        for (root, run) in &mut self.retiring_runs {
+        let latest: HashMap<_, _> = self.retiring_runs.iter().enumerate().map(|(index, (root, _))| (root.clone(), index)).collect();
+        let mut index = 0;
+        self.retiring_runs.retain_mut(|(root, run)| {
             let project = run.project_identity().ok().cloned();
             let run_started = Some(run.started());
-            out.extend(run.poll().into_iter().map(|event| ProjectEvent {
+            // Observe completion before draining: the worker publishes its last events before
+            // clearing running. Keep the run through the poll that returns those events so
+            // callers can still inspect its feed and hand off its notes.
+            let running = run.is_running();
+            let events = run.poll();
+            let latest_snapshot = latest.get(root) == Some(&index);
+            index += 1;
+            let keep = latest_snapshot || running || !events.is_empty() || !run.notes.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+            out.extend(events.into_iter().map(|event| ProjectEvent {
                 root: root.clone(),
                 project: project.clone(),
                 run_started,
                 from_queue: false,
                 event,
             }));
-        }
+            keep
+        });
         while self.active() < self.limit {
             let Some((mut ws, opts)) = self.queue.pop_front() else { break };
             let project = ws.identity().ok().cloned();
@@ -1403,6 +1416,63 @@ mod tests {
         }
         assert_eq!(set.active(), 0);
         assert!(set.get_for_project(&a_owner).is_some() && set.get_for_project(&b_owner).is_some());
+    }
+
+    #[test]
+    fn older_retired_runs_release_their_state_after_their_events_and_notes_are_consumed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let hub = hub();
+        let mut set = RunSet::new(1);
+        let mut current = Workspace::create_at(&root, "First", "Original project", TargetRef::None, None).unwrap();
+        let mut fake = StandIns::new();
+        set.starter = fake.starter();
+        set.start(&hub, current.clone(), RunOptions::default()).unwrap();
+        let mut old_states = Vec::new();
+        let mut retained_note = None;
+
+        for generation in 0..4 {
+            let owner = current.identity().unwrap().clone();
+            let previous = set.get_for_project(&owner).unwrap();
+            let state = Arc::downgrade(&previous.notes);
+            if generation == 0 {
+                let note = previous.add_note("Keep this note".into(), "Keep this note".into(), Vec::new());
+                retained_note = Some((owner.clone(), note));
+            }
+            std::fs::rename(&root, directory.path().join(format!("parked-{generation}"))).unwrap();
+            current = Workspace::create_at(&root, "Next", "Replacement project", TargetRef::None, None).unwrap();
+            let next = StandIns::new();
+            set.starter = next.starter();
+            assert_eq!(set.start(&hub, current.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+            assert!(set.poll_with_identity(&hub).is_empty());
+            assert!(state.upgrade().is_some(), "a stopping worker still owns its state and slot");
+            assert!(next.started().is_empty());
+
+            assert!(fake.finish(&root));
+            let events = set.poll_with_identity(&hub);
+            assert!(events.iter().any(|event| event.project.as_ref() == Some(&owner) && matches!(event.event, RunEvent::Finished { .. })));
+            assert!(state.upgrade().is_some(), "completion consumers can inspect the original run during this poll");
+            assert!(set.get_for_project(current.identity().unwrap()).unwrap().is_running());
+            if generation == 1 {
+                let (note_owner, note) = retained_note.as_ref().unwrap();
+                for _ in 0..3 {
+                    assert!(set.poll_with_identity(&hub).is_empty());
+                    assert_eq!(set.get_for_project(note_owner).unwrap().waiting()[0].id, *note, "an older snapshot keeps its unacknowledged note");
+                }
+                set.get_for_project(note_owner).unwrap().acknowledge_notes(&[*note]);
+            }
+            assert!(set.poll_with_identity(&hub).is_empty(), "the old completion is not replayed");
+            for state in &old_states {
+                assert!(std::sync::Weak::upgrade(state).is_none(), "older drained runs release their retained state");
+            }
+            old_states.push(state);
+            assert!(set.get_for_project(&owner).is_some(), "the latest retired snapshot stays available for reopening");
+            assert_eq!(set.retiring_runs.len(), 1, "repeated replacements retain only the latest snapshot once notes are acknowledged");
+            fake = next;
+        }
+        assert!(fake.finish(&root));
+        set.poll_with_identity(&hub);
+        assert!(set.get_for_project(current.identity().unwrap()).is_some(), "the current generation keeps its finished display");
     }
 
     #[test]
