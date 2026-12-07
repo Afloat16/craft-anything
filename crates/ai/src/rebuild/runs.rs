@@ -1356,7 +1356,7 @@ mod tests {
             }),
             "the losing queue entry still explains why it did not start"
         );
-        assert_eq!(fake.started(), [blocker.root]);
+        assert_eq!(fake.started(), [blocker.identity().unwrap().root().to_path_buf()]);
         assert_eq!(set.waiting(), 0);
         assert_eq!(
             std::fs::read(ws.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(),
