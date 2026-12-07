@@ -1,0 +1,1007 @@
+{
+  "schema_version": 3,
+  "candidate_source": "237f35a0d496139b5652aa5aa59162b463041573",
+  "candidate_tree": "5d4a46cb12b665a2d52053108945fe619e52bd80",
+  "origin_manifests": [
+    {
+      "file": "craft2702-engine-review-followups-v3.json",
+      "sha256": "327b780d038ced163d52ab1fb6ace30b51dd83d3adcb38065e0faca88747469b",
+      "case_count": 5
+    },
+    {
+      "file": "craft2702-ai-review-followups-v3.json",
+      "sha256": "beed7e62578a37837f6f3913168889ec87b73366847e706996b759939f88cd1d",
+      "case_count": 6
+    },
+    {
+      "file": "craft2702-notes-review-followups-v3.json",
+      "sha256": "fef130ca18079ef921a7752e6318a897c072e192f58efa498c09d531f7fbae5e",
+      "case_count": 7
+    },
+    {
+      "file": "craft2702-ui-review-followups-v3.json",
+      "sha256": "cf57421e4cdb500f388d5209855f794f3e21c0dd4d9a87e5ffaf389bb6a8763a",
+      "case_count": 9
+    }
+  ],
+  "cases": [
+    {
+      "name": "question-history-regular-file-read",
+      "path": "crates/engine/src/questions.rs",
+      "selector": "questions::tests::a_pipe_history_cannot_hold_a_project_reservation",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "replacements": [
+        {
+          "before": "    let read = craft_anything_platform::fs::read_file_capped(&path, u64::MAX);",
+          "after": "    let read = std::fs::read(&path).map_err(|error| ToolError::io(path.display(), error));"
+        }
+      ],
+      "old_production_excerpt": "    let read = std::fs::read(&path);",
+      "mutation_note": "Restore the old ordinary read that blocks opening a FIFO, retaining the current ToolError conversion so the test interface and imports stay intact.",
+      "expected_failure": "The one parent Rust test panics after its own bounded fixture child is terminated for the blocking FIFO read; this is the targeted hang, not a compile/setup failure.",
+      "expected_first_panic": {
+        "test_path": "crates/engine/src/questions.rs",
+        "assertion_anchor": ".expect(\"a question update must reject a pipe and release its project reservation\");",
+        "line_at_draft": 206,
+        "message_contains": [
+          "a question update must reject a pipe and release its project reservation",
+          "TimedOut"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; anchor resolved against the exact mutated source",
+        "line_in_mutated_source": 206
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "ab68412387d7d1808c61366a416d41d710b979819983e30ef0fa3c11d813e258",
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "questions::tests::a_pipe_history_cannot_hold_a_project_reservation",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "crate": "craft-anything-engine",
+      "candidate_sha256": "32f2559ce45b15c3537bffd00bb089d2905c8f8ad49d54bc243c0ec15cc1d900",
+      "origin_manifest": "craft2702-engine-review-followups-v3.json"
+    },
+    {
+      "name": "project-inbox-read-directory-components",
+      "path": "crates/engine/src/inbox.rs",
+      "selector": "inbox::tests::a_project_inbox_does_not_read_requests_through_a_replaced_directory",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "replacements": [
+        {
+          "before": "            identity.check_read(identity.root())?;\n            self.check_directory_components(identity)?;",
+          "after": "            identity.check_read(identity.root())?;"
+        }
+      ],
+      "expected_failure": "pending() follows the linked nested inbox and returns the other directory request, making the first empty-result assertion fail.",
+      "expected_first_panic": {
+        "test_path": "crates/engine/src/inbox.rs",
+        "assertion_anchor": "assert!(inbox.pending().is_empty(), \"a linked inbox must not show another directory's request\");",
+        "line_at_draft": 1066,
+        "message_contains": [
+          "a linked inbox must not show another directory's request"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; anchor resolved against the exact mutated source",
+        "line_in_mutated_source": 1065
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "ae602587e02704ff9a1451997d46088edcf6b7c964695d13cfa761f5f9914518",
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "inbox::tests::a_project_inbox_does_not_read_requests_through_a_replaced_directory",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "crate": "craft-anything-engine",
+      "candidate_sha256": "049d213ff813947022b8f9b2953650fc5fb9c621f0920cc124f8b7b7f1287de2",
+      "origin_manifest": "craft2702-engine-review-followups-v3.json"
+    },
+    {
+      "name": "creation-activation-recovery-guidance",
+      "path": "crates/engine/src/workspace.rs",
+      "selector": "workspace::tests::an_activation_failure_keeps_the_project_inspectable_and_explains_recovery",
+      "platforms": [
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "replacements": [
+        {
+          "before": "        guard.activate(&manifest).map_err(|mut error| {\n            error.message = format!(\"Project creation did not finish: {}\", error.message);\n            let recovery = format!(\n                \"The project files remain at {}. An interrupted creation may be readable but refuse saves. Open it to inspect or delete it; delete it in Craft Anything before reusing this folder, or choose another folder.\",\n                root.display()\n            );\n            let guidance = error.remediation.take().map_or_else(|| recovery.clone(), |previous| format!(\"{previous} {recovery}\"));\n            error.with_remediation(guidance)\n        })?;\n",
+          "after": "        guard.activate(&manifest)?;\n"
+        }
+      ],
+      "old_production_excerpt": "        guard.activate(&manifest)?;",
+      "mutation_note": "Only the activation error disclosure is reverted. The later create_at retry guidance remains current; the first assertion already isolates the unhandled activation error.",
+      "expected_failure": "The actual lifecycle-record write failure has no recovery guidance, so the first disclosure assertion fails before the retry/repair checks.",
+      "expected_first_panic": {
+        "test_path": "crates/engine/src/workspace.rs",
+        "assertion_anchor": "assert!(error.remediation.as_deref().is_some_and(|guide| guide.contains(\"delete\")), \"the failed creator must explain recovery: {error:?}\");",
+        "line_at_draft": 3145,
+        "message_contains": [
+          "the failed creator must explain recovery"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; anchor resolved against the exact mutated source",
+        "line_in_mutated_source": 3137
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "74b91336ce3b2768de199eba55f3e8a61bce3e16c78d7de2fe5437cfc2fe80cd",
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "workspace::tests::an_activation_failure_keeps_the_project_inspectable_and_explains_recovery",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "crate": "craft-anything-engine",
+      "candidate_sha256": "cfc940701de0ea278d70429bb2397905bc54ec3286c99e32fa079bde268935b5",
+      "origin_manifest": "craft2702-engine-review-followups-v3.json"
+    },
+    {
+      "name": "successful-generation-unrecorded-cost",
+      "path": "crates/engine/src/workspace.rs",
+      "selector": "tools::asset_tools::tests::a_successful_generation_reports_an_unrecorded_charge_and_keeps_the_asset",
+      "platforms": [
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "replacements": [
+        {
+          "before": "    pub fn record_asset(&self, rec: AssetRecord) -> Result<(), ToolError> {\n        let cost_usd = rec.cost_usd;\n        (|| {\n            let _project = self.reserve_exclusive()?;\n            let mut all = self.assets();\n            all.push(rec);\n            let json = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;\n            write_atomic(&self.root.join(ASSETS), &json)\n        })()\n        .map_err(|mut error: ToolError| {\n            error.message = format!(\n                \"This asset's cost (${cost_usd}) was not counted against the project's asset budget. Do not repeat a paid generation to retry recording its cost. {}\",\n                error.message\n            );\n            error\n        })\n    }\n",
+          "after": "    pub fn record_asset(&self, rec: AssetRecord) -> Result<(), ToolError> {\n        let _project = self.reserve_exclusive()?;\n        let mut all = self.assets();\n        all.push(rec);\n        let json = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;\n        write_atomic(&self.root.join(ASSETS), &json)\n    }\n"
+        }
+      ],
+      "expected_failure": "The provider succeeds and the ledger returns its real IO error, but the returned error lacks the unrecorded-budget disclosure.",
+      "expected_first_panic": {
+        "test_path": "crates/engine/src/tools/asset_tools.rs",
+        "assertion_anchor": "assert!(error.message.contains(\"was not counted against the project's asset budget\"), \"{error:?}\");",
+        "line_at_draft": 655,
+        "message_contains": [
+          "ToolError",
+          "assets.json"
+        ],
+        "message_absent": [
+          "was not counted against the project's asset budget"
+        ],
+        "matching_scope": "first actual panic block only; anchor resolved against the exact mutated source",
+        "line_in_mutated_source": 655
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "590ba2b1bab0c1479035fbf7da2f54687aff613420147094b88c73fdcdfbe31b",
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "tools::asset_tools::tests::a_successful_generation_reports_an_unrecorded_charge_and_keeps_the_asset",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "crate": "craft-anything-engine",
+      "candidate_sha256": "cfc940701de0ea278d70429bb2397905bc54ec3286c99e32fa079bde268935b5",
+      "origin_manifest": "craft2702-engine-review-followups-v3.json"
+    },
+    {
+      "name": "deep-mode-bound-lookup-refusal",
+      "path": "crates/engine/src/tools/interaction_tools.rs",
+      "selector": "tools::interaction_tools::tests::both_modes_refuse_a_stale_bound_inbox_but_keep_standalone_web_access",
+      "platforms": [
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "replacements": [
+        {
+          "before": "        Err(error) => return Ok(Err(format!(\"The project's rules could not be read. {}\", error.message))),",
+          "after": "        Err(_) => None,"
+        }
+      ],
+      "expected_failure": "After deletion, the Deep/manual iteration discards the bound project lookup error and permits WebFetch using the standalone default.",
+      "expected_first_panic": {
+        "test_path": "crates/engine/src/tools/interaction_tools.rs",
+        "assertion_anchor": "assert!(\n                        approve_with(Some(bound.clone()), auto_mode, clean_room, \"WebFetch\", &input, &|| false, &mut || {}).unwrap().is_err(),\n                        \"a stale bound inbox must not discard its project's refusal in either mode\"\n                    );",
+        "line_at_draft": 1824,
+        "message_contains": [
+          "a stale bound inbox must not discard its project's refusal in either mode"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; anchor resolved against the exact mutated source",
+        "line_in_mutated_source": 1824
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "1a380228323407be4b6abecf9ff45327c7367981101ffa2277d1caa4cb186e0b",
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "tools::interaction_tools::tests::both_modes_refuse_a_stale_bound_inbox_but_keep_standalone_web_access",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "crate": "craft-anything-engine",
+      "candidate_sha256": "babf909e93e4798dfe5af74ff8530b25ded50974192b2f7cce55df7825ec8848",
+      "origin_manifest": "craft2702-engine-review-followups-v3.json"
+    },
+    {
+      "name": "retirement-owner-reservation",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "selector": "rebuild::runs::tests::a_stale_replacement_cannot_retire_a_restored_run_or_queue_entry",
+      "replacements": [
+        {
+          "before": "        let _project = project.reserve()?;\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "unwrap_err receives Ok: stale B wrongly retires restored A",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/runs.rs",
+        "assertion_anchor": "let error = set.retire_other_owners(b.identity().unwrap()).unwrap_err();",
+        "line_at_draft": 1426,
+        "message_contains": [
+          "called `Result::unwrap_err()` on an `Ok` value"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "224c873e04807b1ebd6aebfb5ad014f12f420939623ba451d532cadfa1f9072e",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+    },
+    {
+      "name": "explicit-replacement-after-consumed-backup",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "selector": "rebuild::runs::tests::an_explicit_request_can_start_after_another_window_consumes_its_old_backup",
+      "replacements": [
+        {
+          "before": "                queued_request::start_replacing(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))",
+          "after": "                queued_request::start(&ws, saved.as_ref(), || (self.starter)(hub, ws.clone(), opts))"
+        }
+      ],
+      "expected_failure": "B starter observations are empty instead of the explicit B message",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/runs.rs",
+        "assertion_anchor": "assert_eq!(*seen.lock().unwrap(), [Some(\"New explicit request B\".to_string())], \"A's receipt cannot suppress B's starter\");",
+        "line_at_draft": 1007,
+        "message_contains": [
+          "A's receipt cannot suppress B's starter"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "be24ba157cdc4ae14ee474496188e6658cf62f112159a9c748ec8f5e3dfe9b19",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+    },
+    {
+      "name": "replay-does-not-write-winner-status",
+      "path": "crates/ai/src/rebuild/runs.rs",
+      "selector": "rebuild::runs::tests::a_consumed_queue_entry_cannot_overwrite_the_winning_runs_status",
+      "replacements": [
+        {
+          "before": "                    if !queued_request::is_replay(&e) {\n                        let _ = keep.set_status(Status::NeedsYou, message.clone());\n                    }",
+          "after": "                    let _ = keep.set_status(Status::NeedsYou, message.clone());"
+        }
+      ],
+      "expected_failure": "winner manifest changes from Building to NeedsYou",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/runs.rs",
+        "assertion_anchor": "\"a replay rejection cannot change the winner's Building status\"",
+        "line_at_draft": 1364,
+        "message_contains": [
+          "a replay rejection cannot change the winner's Building status"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "3f3c1f1a4c31ac7e74275f3e4f68a4a81b3fb325e4a25fdb8f39c5cab0e0dc07",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+    },
+    {
+      "name": "linked-receipt-proof",
+      "path": "crates/ai/src/rebuild/queued_request.rs",
+      "selector": "rebuild::queued_request::tests::linked_start_receipts_block_replay_and_replacement",
+      "replacements": [
+        {
+          "before": "    match std::fs::symlink_metadata(&path) {\n        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}\n        Ok(_) => return Err(unreadable(\"its start receipt is not a regular, non-link file\")),\n        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {\n            identity.check_read(&ws.root)?;\n            return Ok(false);\n        }\n        Err(error) => return Err(unreadable(format!(\"its start receipt could not be inspected: {error}\"))),\n    }\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "valid linked receipt incorrectly makes restore return Ok(None); Unix only",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/queued_request.rs",
+        "assertion_anchor": "assert!(restore(&ws, &mut RunOptions::default()).is_err(), \"a link cannot prove that the original request started\");",
+        "line_at_draft": 1010,
+        "message_contains": [
+          "a link cannot prove that the original request started"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "2fea3147ebcf3fb80d01678bb6379e95fe91bc178c63151e8be76c900fbd76ee",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+    },
+    {
+      "name": "paid-question-usage-after-copy",
+      "path": "crates/ai/src/rebuild/tools.rs",
+      "selector": "rebuild::tools::tests::a_questions_cost_waits_for_a_copy_without_charging_a_replacement",
+      "replacements": [
+        {
+          "before": "    let recorded = ws.identity().and_then(|identity| {\n        loop {\n            // A copy can outlast one reservation attempt. Keep this already incurred charge\n            // against its captured owner; retrying a reservation never reruns the question.\n            match ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {\n                Err(error) if error.code == ErrorCode::TimedOut => delayed(),\n                result => break result,\n            }\n        }\n    });",
+          "after": "    let _ = &mut delayed;\n    let recorded = ws.identity().and_then(|identity| ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)));"
+        }
+      ],
+      "expected_failure": "retries is zero after actual exclusive reservation timeout; sample was discarded",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/tools.rs",
+        "assertion_anchor": "assert_eq!(retries, 1, \"a copy that exceeds one reservation attempt must not discard the sample\");",
+        "line_at_draft": 668,
+        "message_contains": [
+          "a copy that exceeds one reservation attempt must not discard the sample"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "28caaaa287c60b494576f6c7d79207024bf08e728b47d78e3633af241e825f84",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+    },
+    {
+      "name": "check-lifecycle-error-and-marker",
+      "path": "crates/ai/src/rebuild/tools.rs",
+      "selector": "rebuild::tools::tests::a_check_reports_replacement_during_its_wait_without_removing_the_new_marker",
+      "replacements": [
+        {
+          "before": "    let answer = asks.try_wait(&id, Duration::from_secs(p.wait_minutes.saturating_mul(60)), &|| cancel.is_cancelled())?;",
+          "after": "    let answer = asks.wait(&id, Duration::from_secs(p.wait_minutes.saturating_mul(60)), &|| cancel.is_cancelled());"
+        },
+        {
+          "before": "    // The run marks a request it has taken: without the mark, no run took it.\n    let _project = ws.reserve()?;",
+          "after": "    // The run marks a request it has taken: without the mark, no run took it."
+        }
+      ],
+      "expected_failure": "unanswered error replaces FileChanged, and replacement marker is removed",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux"
+      ],
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/tools.rs",
+        "assertion_anchor": "assert_eq!(error.code, ErrorCode::FileChanged, \"a lifecycle failure is not an unanswered check: {}\", error.message);",
+        "line_at_draft": 1056,
+        "message_contains": [
+          "a lifecycle failure is not an unanswered check"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "a16a6570b4295d5479a7f94b0fa34ddaa5bc02812f3b0c22f6ba7b8ac6c780e4",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+    },
+    {
+      "name": "prepared-delivery-conflict",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "selector": "rebuild::notes::tests::a_handover_preserves_the_prepared_delivery_when_its_text_changes",
+      "replacements": [
+        {
+          "before": "            if let Some(prepared) = recorded_file(dir, &prompt(dir, id), id)? {\n                matching_prepared_copy(dir, id)?;\n                if prepared.get(\"text\").and_then(serde_json::Value::as_str) != Some(text) {\n                    return Err(ToolError::new(ErrorCode::FileChanged, \"The prepared note has different delivery text and was left unchanged.\"));\n                }\n                // The prompt already owns this delivery. Keep its answers and return\n                // metadata instead of publishing a second, different pending copy.\n                return Ok(());\n            }\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "expect_err receives Ok: different delivery text is published next to the existing prepared copy",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/notes.rs",
+        "assertion_anchor": "different delivery text cannot be published beside a prepared note",
+        "line_in_mutated_source": 1711,
+        "message_contains": [
+          "different delivery text cannot be published beside a prepared note"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::notes::tests::a_handover_preserves_the_prepared_delivery_when_its_text_changes",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "legacy-read-marker-id-reservation",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "selector": "rebuild::notes::tests::legacy_read_markers_reserve_their_ids_without_inventing_acknowledgements",
+      "replacements": [
+        {
+          "before": "        // A hook-only legacy receipt has no acknowledgement payload, but its numeric\n        // slot is still occupied and must not be allocated to the next new note.\n        let next = id.checked_add(1).ok_or_else(|| ToolError::new(ErrorCode::OverLimit, \"The saved note identity is too large.\"))?;\n        super::NEXT_NOTE_ID.fetch_max(next, std::sync::atomic::Ordering::Relaxed);\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "a legacy read marker still reserves its numeric slot after restart",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/notes.rs",
+        "assertion_anchor": "a legacy read marker still reserves its numeric slot after restart",
+        "line_in_mutated_source": 1746,
+        "message_contains": [
+          "a legacy read marker still reserves its numeric slot after restart"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::notes::tests::legacy_read_markers_reserve_their_ids_without_inventing_acknowledgements",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "accepted-sending-recovery",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "selector": "rebuild::notes::tests::an_accepted_sending_record_recovers_without_replaying_its_note",
+      "replacements": [
+        {
+          "before": "fn check_handoffs_locked(dir: &Path) -> Result<(), ToolError> {\n    let entries = match std::fs::read_dir(dir) {\n        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),\n        result => result.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?,\n    };\n    let uncertain = || {\n        ToolError::new(\n            ErrorCode::FileChanged,\n            \"A previous note submission may already have reached the builder. Its saved request has been kept without sending it again.\",\n        )\n        .with_remediation(\"Check the builder's conversation before retrying or removing the saved note submission.\")\n    };\n    for entry in entries {\n        let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;\n        let name = entry.file_name();\n        let Some(number) = name.to_str().and_then(|name| name.strip_suffix(\".sending.json\")) else { continue };\n        let id = number.parse::<u64>().map_err(|_| uncertain())?;\n        let path = entry.path();\n        let file = recorded_file(dir, &path, id)?.ok_or_else(uncertain)?;\n        let note = serde_json::from_value(file.get(\"left\").cloned().unwrap_or(serde_json::Value::Null))\n            .map_err(|error| ToolError::invalid(format!(\"The submitting note cannot identify its request: {error}\")))?;\n        let identity = Carried { id, note };\n        let origin = original_identity(&file, &identity)?;\n        check_not_withdrawn(dir, &identity, origin.as_ref())?;\n        check_slot_owner(dir, &identity, origin.as_ref())?;\n        if !has_receipt(dir, &identity)? {\n            return Err(uncertain());\n        }\n        // Acceptance writes the runtime proof first. A crash can leave the original\n        // legacy identity unrecorded, so preserve it before retiring the last payload.\n        if let Some(origin) = &origin {\n            record_acceptance(dir, origin)?;\n        }\n        std::fs::remove_file(&path).map_err(|error| ToolError::io(path.display(), error))?;\n    }\n    Ok(())\n}\n",
+          "after": "fn check_handoffs_locked(dir: &Path) -> Result<(), ToolError> {\n    let entries = match std::fs::read_dir(dir) {\n        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),\n        result => result.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?,\n    };\n    for entry in entries {\n        let entry = entry.map_err(|error| craft_anything_evidence::ToolError::io(dir.display(), error))?;\n        if entry.file_name().to_str().is_some_and(|name| name.ends_with(\".sending.json\")) {\n            return Err(craft_anything_evidence::ToolError::new(\n                craft_anything_evidence::ErrorCode::FileChanged,\n                \"A previous note submission may already have reached the builder. Its saved request has been kept without sending it again.\",\n            )\n            .with_remediation(\"Check the builder's conversation before retrying or removing the saved note submission.\"));\n        }\n    }\n    Ok(())\n}\n"
+        }
+      ],
+      "expected_failure": "the worker's unlocked preflight also finishes a proven acceptance: Err(FileChanged)",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/notes.rs",
+        "assertion_anchor": "the worker's unlocked preflight also finishes a proven acceptance",
+        "line_in_mutated_source": 1761,
+        "message_contains": [
+          "the worker's unlocked preflight also finishes a proven acceptance",
+          "FileChanged"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::notes::tests::an_accepted_sending_record_recovers_without_replaying_its_note",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "accepted-sending-original-proof-completion",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "selector": "rebuild::notes::tests::acceptance_recovery_keeps_the_sending_payload_until_the_original_proof_is_readable",
+      "replacements": [
+        {
+          "before": "        // Acceptance writes the runtime proof first. A crash can leave the original\n        // legacy identity unrecorded, so preserve it before retiring the last payload.\n        if let Some(origin) = &origin {\n            record_acceptance(dir, origin)?;\n        }\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "an unreadable original proof cannot authorize disposal of its last payload: recovery wrongly returns Ok after deleting sending",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/notes.rs",
+        "assertion_anchor": "an unreadable original proof cannot authorize disposal of its last payload",
+        "line_in_mutated_source": 1808,
+        "message_contains": [
+          "an unreadable original proof cannot authorize disposal of its last payload"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::notes::tests::acceptance_recovery_keeps_the_sending_payload_until_the_original_proof_is_readable",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "return-supersedes-captured-receipt",
+      "path": "crates/ai/src/rebuild/notes.rs",
+      "selector": "rebuild::tests::note_receipt::a_superseded_hook_receipt_cannot_apply_settings_or_resume_stopped_analysis",
+      "replacements": [
+        {
+          "before": "        if let Some(prepared) = recorded_file(dir, &prompt(dir, id), id)? {\n            let returned: Option<Carried> = serde_json::from_value(prepared.get(\"returned\").cloned().unwrap_or(serde_json::Value::Null))\n                .map_err(|error| ToolError::invalid(format!(\"The returned note's identity cannot be read: {error}\")))?;\n            if let Some(returned) = returned {\n                let note = serde_json::from_value(prepared.get(\"left\").cloned().unwrap_or(serde_json::Value::Null))\n                    .map_err(|error| ToolError::invalid(format!(\"The returned note cannot identify its request: {error}\")))?;\n                let restored = Carried { id, note };\n                check_origin(&restored, Some(&returned))?;\n                if identity == &restored || identity == &returned {\n                    return Ok(false);\n                }\n            }\n        }\n",
+          "after": ""
+        }
+      ],
+      "expected_failure": "a superseded receipt cannot resume analysis for its old request (the old acknowledgement also applies website settings)",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/note_receipt_tests.rs",
+        "assertion_anchor": "a superseded receipt cannot resume analysis for its old request",
+        "line_in_mutated_source": 76,
+        "message_contains": [
+          "a superseded receipt cannot resume analysis for its old request"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::tests::note_receipt::a_superseded_hook_receipt_cannot_apply_settings_or_resume_stopped_analysis",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "only-current-acknowledgements-resume-analysis",
+      "path": "crates/ai/src/rebuild/mod.rs",
+      "selector": "rebuild::tests::note_receipt::a_superseded_hook_receipt_cannot_apply_settings_or_resume_stopped_analysis",
+      "replacements": [
+        {
+          "before": "            for note in &self.pending_read {\n                if notes::acknowledge_read_note(&dir, note, || {\n                    if let Some((kind, _)) = &self.self_check {\n                        kind.record_requests_reserved(ws, &[note.note.shown.as_str()], &project)?;\n                    }\n                    if !note.note.questions.is_empty() {\n                        craft_anything_engine::questions::mark_told_reserved(ws, &note.note.questions, &project)?;\n                    }\n                    Ok(())\n                })? {\n                    acknowledged.push(&note.note);\n                }\n            }\n",
+          "after": "            for note in &self.pending_read {\n                notes::acknowledge_read_note(&dir, note, || {\n                    if let Some((kind, _)) = &self.self_check {\n                        kind.record_requests_reserved(ws, &[note.note.shown.as_str()], &project)?;\n                    }\n                    if !note.note.questions.is_empty() {\n                        craft_anything_engine::questions::mark_told_reserved(ws, &note.note.questions, &project)?;\n                    }\n                    Ok(())\n                })?;\n                acknowledged.push(&note.note);\n            }\n"
+        }
+      ],
+      "expected_failure": "a superseded receipt cannot resume analysis for its old request even though the lower-level acknowledgement correctly returns false",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "34938441bb550d6bc6c94f7318e9634edb465078e05c51d1b31c36966db9a616",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/note_receipt_tests.rs",
+        "assertion_anchor": "a superseded receipt cannot resume analysis for its old request",
+        "line_in_mutated_source": 76,
+        "message_contains": [
+          "a superseded receipt cannot resume analysis for its old request"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::tests::note_receipt::a_superseded_hook_receipt_cannot_apply_settings_or_resume_stopped_analysis",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "partial-acknowledgement-effects-survive-retry",
+      "path": "crates/ai/src/rebuild/mod.rs",
+      "selector": "rebuild::tests::note_receipt::a_later_receipt_failure_does_not_drop_an_already_acknowledged_requests_effects",
+      "replacements": [
+        {
+          "before": "        resume_ghidra(ws, acknowledged);\n        if let Err(error) = result {\n            return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };\n        }\n",
+          "after": "        if let Err(error) = result {\n            return if error.code == ErrorCode::TimedOut { Ok(()) } else { Err(error) };\n        }\n        resume_ghidra(ws, acknowledged);\n"
+        }
+      ],
+      "expected_failure": "the already acknowledged request keeps its post-delivery effects despite the later failure",
+      "crate": "craft-anything-ai",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "candidate_sha256": "34938441bb550d6bc6c94f7318e9634edb465078e05c51d1b31c36966db9a616",
+      "expected_first_panic": {
+        "test_path": "crates/ai/src/rebuild/note_receipt_tests.rs",
+        "assertion_anchor": "the already acknowledged request keeps its post-delivery effects despite the later failure",
+        "line_in_mutated_source": 122,
+        "message_contains": [
+          "the already acknowledged request keeps its post-delivery effects despite the later failure"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic message block only; test_path required; anchor line is informational because macro statements can begin earlier"
+      },
+      "required_runtime_evidence": {
+        "cargo_exit_code": 101,
+        "exact_selected_tests": 1,
+        "failed": 1,
+        "passed": 0,
+        "ignored": 0,
+        "require_selector_failed": "rebuild::tests::note_receipt::a_later_receipt_failure_does_not_drop_an_already_acknowledged_requests_effects",
+        "reject_compile_errors": true,
+        "reject_zero_tests": true,
+        "require_matching_first_panic": true
+      },
+      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+    },
+    {
+      "name": "ui-question-badge-owner",
+      "path": "crates/ui-egui/src/project.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::a_retired_completion_cannot_clear_a_replacements_question_badge",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "                    if let Some(project) = project {\n                        self.asking.remove(&ProjectKey::from(project));\n                    }",
+          "after": "                    if let Some(project) = project {\n                        self.asking.retain(|key| key.0.root() != project.root());\n                    }"
+        }
+      ],
+      "mutation_note": "Restore the former root-only completion clearing, adapting only the set element type required by the current interface; retain all tests.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "assert!(app.asking.contains(&key), \"the retired owner's completion cannot clear the replacement's question\");",
+        "line_at_draft": 3300,
+        "message_contains": [
+          "the retired owner's completion cannot clear the replacement's question"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "9fc2c49048a64a02b57293c3577f7e4e6688b4bd1dabfd4989d478f4ac716f89",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-pending-pause-instance",
+      "path": "crates/ui-egui/src/project.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::a_pending_pause_follows_its_instance_across_aliases_but_not_replacements",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "        self.open_run().is_some_and(|run| {\n            run.is_running() && run.project_identity().is_ok_and(|project| self.pausing.contains(&(ProjectKey::from(project), run.started())))\n        })",
+          "after": "        self.workspace.as_ref().is_some_and(|ws| self.pausing.iter().any(|(key, _)| key.0.root() == run_root(ws)))"
+        }
+      ],
+      "mutation_note": "Restore path-only pending-Pause lookup without consulting the captured generation or run instance; adapt the current tuple type only.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "assert!(!app.pause_pending(), \"the replacement's Pause button remains available\");",
+        "line_at_draft": 3320,
+        "message_contains": [
+          "the replacement's Pause button remains available"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "42eeda67e1d2c886ff54746433e6ae2ed42e7826795fa66b11b45e8f34d8d772",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-raw-generation-streams",
+      "path": "crates/ui-egui/src/raw_view.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::raw_output_keeps_both_generations_separate_when_they_share_a_path",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "            let base = build_agent(project.root());\n            let mut name = base.clone();\n            let mut suffix = 2;\n            while raw.get(&name).is_some() || projects.values().any(|used| used == &name) {\n                name = format!(\"{base} ({suffix})\");\n                suffix += 1;\n            }",
+          "after": "            let name = build_agent(project.root());"
+        }
+      ],
+      "mutation_note": "Restore the former root-derived stream name so two generations at one path share a Raw stream; the current map interface and tests remain intact.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "assert_eq!(text(&first), \"Alpha's retained output and late output\");",
+        "line_at_draft": 3346,
+        "message_contains": [
+          "assertion `left == right` failed",
+          "Alpha's retained output",
+          "Beta's own output"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "36c1d52412a89ee22b79ae1d4e1b19333ccca2798b14718da1ae28e3e7d4d763",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-retired-usage-cache-lifetime",
+      "path": "crates/ui-egui/src/project.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::reclaiming_a_displaced_run_releases_its_usage_but_keeps_the_latest_snapshot",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "        let open_key = open.as_ref().and_then(|ws| ws.identity().ok()).map(ProjectKey::from);\n        self.usage.retain(|key, _| Some(key) == open_key.as_ref() || self.runs.get_for_project(&key.0).is_some());\n        self.last_run.retain(|key, _| Some(key) == open_key.as_ref() || self.runs.get_for_project(&key.0).is_some());\n",
+          "after": ""
+        }
+      ],
+      "mutation_note": "Restore the former absence of usage/last-run cache pruning, keeping RunSet reclamation and every regression assertion unchanged.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "assert!(!app.usage.contains_key(&first_key) && !app.last_run.contains_key(&first_key), \"reclaimed generations release both usage caches\");",
+        "line_at_draft": 3380,
+        "message_contains": [
+          "reclaimed generations release both usage caches"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "6798bfb562cd51efecaa8557cd0e699bfe5079d2cecaeafcb1794e1c71c61671",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-idle-usage-retry",
+      "path": "crates/ui-egui/src/project.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::an_idle_projects_usage_retries_after_its_first_manifest_read_fails",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "        if read_project_clock(&mut clock, project, Some(false)) {\n            entry.insert(clock);\n        }",
+          "after": "        read_project_clock(&mut clock, project, Some(false));\n        entry.insert(clock);"
+        }
+      ],
+      "mutation_note": "Restore the former unconditional first-read cache insertion even when the captured project cannot be read.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "assert!(!app.usage.contains_key(&ProjectKey::from(owner)), \"an unsuccessful first read is not cached as empty usage\");",
+        "line_at_draft": 3403,
+        "message_contains": [
+          "an unsuccessful first read is not cached as empty usage"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "b9ed5dc59a2e43f74725b22537e39dba78e94f72718c40cc854832c1d18326bb",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-failed-queued-display-after-reclaim",
+      "path": "crates/ui-egui/src/project.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::a_failed_queued_request_keeps_its_display_after_its_old_run_is_reclaimed",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "        self.conversation_jobs.queued.retain(|_, queued| self.runs.get_for_project(&queued.project).is_none_or(|run| Some(run.started()) == queued.before));",
+          "after": "        self.conversation_jobs.queued.retain(|_, queued| self.runs.get_for_project(&queued.project).map(RebuildRun::started) == queued.before);"
+        }
+      ],
+      "mutation_note": "Restore the previous queued-display retention expression, which treats disappearance of the old run as adoption and drops the saved failed request.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "            \"returning to its owner shows the saved failed request exactly once even without a live queue or retained run\"",
+        "line_at_draft": 3441,
+        "message_contains": [
+          "returning to its owner shows the saved failed request exactly once even without a live queue or retained run"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "41e6291e4cd5a7a2bb1143ae06b023f40a6ef14c4131bde41ec64c26d0de2d4b",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-immediate-retained-source-ack",
+      "path": "crates/ui-egui/src/project.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::an_immediate_handoff_acknowledges_the_exact_retained_source_run",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "            if let Some(run) = self.runs.get_instance_for_project(&project, before) {\n                run.acknowledge_notes(&ids);\n            }",
+          "after": "            if matches!(started, Started::Queued { .. }) {\n                if let Some(run) = self.runs.get_instance_for_project(&project, before) {\n                    run.acknowledge_notes(&ids);\n                }\n            }"
+        }
+      ],
+      "mutation_note": "Restore the former queue-only acknowledgement condition while retaining the new exact-instance lookup; isolate the missing immediate-start path.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "            \"an accepted immediate start acknowledges the retained source, not only queued starts\"",
+        "line_at_draft": 3463,
+        "message_contains": [
+          "an accepted immediate start acknowledges the retained source, not only queued starts"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "b9cb6409545e6ebad517ea83615e1103d7f198c11e1e8486391042f6cb98542b",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-failed-message-preferences",
+      "path": "crates/ui-egui/src/lib.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::failed_message_text_survives_restart_beside_newer_drafts_and_recovers_in_order",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "        let mut failed_project_messages = self.restored_failed_messages.clone();\n        failed_project_messages.extend(\n            self.failed_messages\n                .iter()\n                .map(|message| SavedProjectDraft::capture(message.project.root().to_path_buf(), Some(&message.project), message.text.clone(), Vec::new())),\n        );",
+          "after": "        let failed_project_messages = Vec::new();"
+        }
+      ],
+      "mutation_note": "Restore the former absence of failed-message persistence in preferences without changing the updated Prefs schema or test bytes.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "            \"the older failed text survives preferences and precedes this session's newer failure\"",
+        "line_at_draft": 3493,
+        "message_contains": [
+          "the older failed text survives preferences and precedes this session's newer failure"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "a0a1bfa025f35697677bd6e8b045c26c10606960964f8ad9a4052106fb33d8ce",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    },
+    {
+      "name": "ui-activity-popout-instance",
+      "path": "crates/ui-egui/src/activity_box.rs",
+      "crate": "craft-anything-ui-egui",
+      "selector": "project::tests::an_activity_popout_keeps_the_retained_run_shown_inline",
+      "platforms": [
+        "linux"
+      ],
+      "replacements": [
+        {
+          "before": "        let Some(run) = app.runs.get_instance_for_project(&w.project, w.started) else {",
+          "after": "        let Some(run) = app.runs.get(w.project.root()) else {"
+        }
+      ],
+      "mutation_note": "Restore the former path-only popout run lookup while retaining the current window identity type; the displayed displaced owner must not resolve to its replacement.",
+      "expected_first_panic": {
+        "test_path": "crates/ui-egui/src/project.rs",
+        "assertion_anchor": "            \"the activity window must resolve Alpha's retained run\"",
+        "line_at_draft": 3524,
+        "message_contains": [
+          "the activity window must resolve Alpha's retained run"
+        ],
+        "message_absent": [],
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+      },
+      "test_bytes_invariant_checked": true,
+      "mutated_file_sha256_at_draft": "5b0edf0720afebe97c63e720043d54a5a9e8d5eb214e429442165d9c2f8bca8a",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+    }
+  ],
+  "static_validation": {
+    "executed": false,
+    "note": "Only in-memory exact replacement and test-byte checks have run. Hosted negative and restored-positive results remain pending.",
+    "all_27_unique_replacements_and_test_tails_checked": true,
+    "distinct_test_selectors": 26
+  },
+  "source_file_sha256": {
+    "crates/engine/src/questions.rs": "32f2559ce45b15c3537bffd00bb089d2905c8f8ad49d54bc243c0ec15cc1d900",
+    "crates/engine/src/inbox.rs": "049d213ff813947022b8f9b2953650fc5fb9c621f0920cc124f8b7b7f1287de2",
+    "crates/engine/src/workspace.rs": "cfc940701de0ea278d70429bb2397905bc54ec3286c99e32fa079bde268935b5",
+    "crates/engine/src/tools/asset_tools.rs": "788d799d35264e5c5700d3c415b532a918262e961762250cd5e9947abfc7cdf0",
+    "crates/engine/src/tools/interaction_tools.rs": "babf909e93e4798dfe5af74ff8530b25ded50974192b2f7cce55df7825ec8848",
+    "crates/ai/src/rebuild/runs.rs": "ce677143b174c06f548d125c7febde76831f425a3a9e795d9a0df05d9abcbd74",
+    "crates/ai/src/rebuild/queued_request.rs": "6939df06c2e664d4844730084350663d93e553b144dc50b5a1e7aafe1f7c1db4",
+    "crates/ai/src/rebuild/tools.rs": "d7f8bcbe79760a07d4abafae70029c84ca3b44a792eedbd7153c9c6dc8a322a3",
+    "crates/ai/src/rebuild/notes.rs": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
+    "crates/ai/src/rebuild/note_receipt_tests.rs": "e049ab7040f661264dbf2fcd10696ae5ed91026280206f753bba78679369fe6c",
+    "crates/ai/src/rebuild/mod.rs": "34938441bb550d6bc6c94f7318e9634edb465078e05c51d1b31c36966db9a616",
+    "crates/ui-egui/src/project.rs": "46d2f71013f49186fd6d119b788f7340b3ff4a89d735f5129923acb8ef4a04d3",
+    "crates/ui-egui/src/raw_view.rs": "beeddeaaadb1cb909ab2d8fe41566b066599f15230cb5819ef207baeb040ce7a",
+    "crates/ui-egui/src/lib.rs": "c6440aac8ed5061ba476438eed75c29efecd82c9b72d4eb37992078ee87ec92b",
+    "crates/ui-egui/src/activity_box.rs": "989e4d8ced0dab315ea9bc1d6af5c9bf4d6a26ee2a2c8120d6bbdabdac31c0a2"
+  }
+}
