@@ -31,8 +31,8 @@ jobs:
       gate-timeout-minutes: 170
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=237f35a0d496139b5652aa5aa59162b463041573
-        export LIFECYCLE_SOURCE_TREE=5d4a46cb12b665a2d52053108945fe619e52bd80
+        export LIFECYCLE_SOURCE_SHA=12ec3fc81c1e482ee8ee7b4b07546906d747dcdb
+        export LIFECYCLE_SOURCE_TREE=e4b5278267884d22a28204fb92f112a989beefbf
         export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-boundary-negative-v3-logs-linux"
         export CARGO_TERM_COLOR=never
         task_harness_dir="$RUNNER_TEMP/lifecycle-boundary-negative-v3"

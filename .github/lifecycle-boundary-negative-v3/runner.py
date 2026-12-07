@@ -363,7 +363,7 @@ def main():
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     args = parser.parse_args()
-    report = {"schema": 3, "source": args.source, "tree": args.tree, "negative": [], "positive_builds": [], "restored_positive": [], "errors": [], "passed": False}
+    report = {"schema": 3, "source": args.source, "tree": args.tree, "preflight_builds": [], "negative": [], "positive_builds": [], "restored_positive": [], "errors": [], "passed": False}
     checkout = None
     logs = None
     cases = []
@@ -391,6 +391,19 @@ def main():
         (logs / "test-hashes-before.json").write_text(manifest, encoding="utf-8")
         report["test_hashes_manifest"] = {"path": str(logs / "test-hashes-before.json"), "count": len(checkout.tests), "sha256": digest(manifest.encode("utf-8"))}
         emit("NEGATIVE_CONTROL_INPUT", {key: value for key, value in report.items() if key not in ("initial_test_hashes", "negative", "restored_positive", "positive_builds")})
+        # Compile every original library test target before changing production. An
+        # unrelated source error must stop the run before it can obscure any control.
+        for crate in report["crates"]:
+            checkout.guard("before-preflight-build-" + crate)
+            command = ["cargo", "test", "--locked", "-p", crate, "--lib", "--no-run"]
+            emit("SOURCE_PREFLIGHT_BUILD_RUN", {"crate": crate, "command": command})
+            result, output = run_process(command, root, logs / ("preflight-build-" + crate + ".log"), args.timeout_seconds)
+            compiler_errors = [match.group(0).strip() for match in COMPILER_ERROR.finditer(output)]
+            result.update({"crate": crate, "compiler_errors": compiler_errors, "passed": result["returncode"] == 0 and not result["timed_out"] and not compiler_errors})
+            report["preflight_builds"].append(result)
+            emit("SOURCE_PREFLIGHT_BUILD", result)
+            checkout.guard("after-preflight-build-" + crate)
+            require(result["passed"], "original-source test compilation failed for " + crate + "; no production controls were run")
         for case in cases:
             result = {"case": case["name"], "test": case["selector"], "crate": case["crate"], "passed": False}
             try:
@@ -452,8 +465,9 @@ def main():
             except Exception as error:
                 report.update({"final_source_guard_passed": False, "final_guard_error": type(error).__name__ + ": " + str(error)})
         complete = len(report["negative"]) == len(cases) == len(report["restored_positive"]) and bool(cases)
+        preflight = len(report["preflight_builds"]) == len(report.get("crates", [])) and all(item["passed"] for item in report["preflight_builds"])
         builds = len(report["positive_builds"]) == len(report.get("crates", [])) and all(item["passed"] for item in report["positive_builds"])
-        report["passed"] = complete and builds and not report["errors"] and bool(report.get("final_source_guard_passed")) and all(item["passed"] for item in report["negative"] + report["restored_positive"])
+        report["passed"] = complete and preflight and builds and not report["errors"] and bool(report.get("final_source_guard_passed")) and all(item["passed"] for item in report["negative"] + report["restored_positive"])
         if logs is not None:
             (logs / "negative-summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         emit("NEGATIVE_CONTROL_COMPLETE", report)

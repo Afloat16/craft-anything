@@ -1,26 +1,26 @@
 {
   "schema_version": 3,
-  "candidate_source": "237f35a0d496139b5652aa5aa59162b463041573",
-  "candidate_tree": "5d4a46cb12b665a2d52053108945fe619e52bd80",
+  "candidate_source": "12ec3fc81c1e482ee8ee7b4b07546906d747dcdb",
+  "candidate_tree": "e4b5278267884d22a28204fb92f112a989beefbf",
   "origin_manifests": [
     {
       "file": "craft2702-engine-review-followups-v3.json",
-      "sha256": "327b780d038ced163d52ab1fb6ace30b51dd83d3adcb38065e0faca88747469b",
+      "sha256": "2013430441c4276941918eecec4157859c884b1ebc0e810502d0181c5d77e4c2",
       "case_count": 5
     },
     {
       "file": "craft2702-ai-review-followups-v3.json",
-      "sha256": "beed7e62578a37837f6f3913168889ec87b73366847e706996b759939f88cd1d",
+      "sha256": "f2353dc702f26d19e00cb92c05799878d04a37ed7323ce7a5cb9676c26aaac7d",
       "case_count": 6
     },
     {
       "file": "craft2702-notes-review-followups-v3.json",
-      "sha256": "fef130ca18079ef921a7752e6318a897c072e192f58efa498c09d531f7fbae5e",
+      "sha256": "bbb6d000482bd9348b8f3ae40ba46223af7adf569ab481c7c469a33f148bef73",
       "case_count": 7
     },
     {
       "file": "craft2702-ui-review-followups-v3.json",
-      "sha256": "cf57421e4cdb500f388d5209855f794f3e21c0dd4d9a87e5ffaf389bb6a8763a",
+      "sha256": "958d9018feff89cdee6a0e1ce299e0285def0043ff153b8c94699ad2e19ba320",
       "case_count": 9
     }
   ],
@@ -89,7 +89,7 @@
       "expected_first_panic": {
         "test_path": "crates/engine/src/inbox.rs",
         "assertion_anchor": "assert!(inbox.pending().is_empty(), \"a linked inbox must not show another directory's request\");",
-        "line_at_draft": 1066,
+        "line_at_draft": 1065,
         "message_contains": [
           "a linked inbox must not show another directory's request"
         ],
@@ -135,7 +135,7 @@
       "expected_first_panic": {
         "test_path": "crates/engine/src/workspace.rs",
         "assertion_anchor": "assert!(error.remediation.as_deref().is_some_and(|guide| guide.contains(\"delete\")), \"the failed creator must explain recovery: {error:?}\");",
-        "line_at_draft": 3145,
+        "line_at_draft": 3137,
         "message_contains": [
           "the failed creator must explain recovery"
         ],
@@ -269,16 +269,18 @@
       "expected_first_panic": {
         "test_path": "crates/ai/src/rebuild/runs.rs",
         "assertion_anchor": "let error = set.retire_other_owners(b.identity().unwrap()).unwrap_err();",
-        "line_at_draft": 1426,
+        "line_at_draft": 1425,
         "message_contains": [
           "called `Result::unwrap_err()` on an `Ok` value"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1425
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "224c873e04807b1ebd6aebfb5ad014f12f420939623ba451d532cadfa1f9072e",
-      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+      "origin_manifest": "craft2702-ai-review-followups-v3.json",
+      "candidate_sha256": "ce677143b174c06f548d125c7febde76831f425a3a9e795d9a0df05d9abcbd74"
     },
     {
       "name": "explicit-replacement-after-consumed-backup",
@@ -303,11 +305,13 @@
           "A's receipt cannot suppress B's starter"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1007
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "be24ba157cdc4ae14ee474496188e6658cf62f112159a9c748ec8f5e3dfe9b19",
-      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+      "origin_manifest": "craft2702-ai-review-followups-v3.json",
+      "candidate_sha256": "ce677143b174c06f548d125c7febde76831f425a3a9e795d9a0df05d9abcbd74"
     },
     {
       "name": "replay-does-not-write-winner-status",
@@ -327,16 +331,18 @@
       "expected_first_panic": {
         "test_path": "crates/ai/src/rebuild/runs.rs",
         "assertion_anchor": "\"a replay rejection cannot change the winner's Building status\"",
-        "line_at_draft": 1364,
+        "line_at_draft": 1362,
         "message_contains": [
           "a replay rejection cannot change the winner's Building status"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1362
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "3f3c1f1a4c31ac7e74275f3e4f68a4a81b3fb325e4a25fdb8f39c5cab0e0dc07",
-      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+      "origin_manifest": "craft2702-ai-review-followups-v3.json",
+      "candidate_sha256": "ce677143b174c06f548d125c7febde76831f425a3a9e795d9a0df05d9abcbd74"
     },
     {
       "name": "linked-receipt-proof",
@@ -356,16 +362,18 @@
       "expected_first_panic": {
         "test_path": "crates/ai/src/rebuild/queued_request.rs",
         "assertion_anchor": "assert!(restore(&ws, &mut RunOptions::default()).is_err(), \"a link cannot prove that the original request started\");",
-        "line_at_draft": 1010,
+        "line_at_draft": 1001,
         "message_contains": [
           "a link cannot prove that the original request started"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1001
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "2fea3147ebcf3fb80d01678bb6379e95fe91bc178c63151e8be76c900fbd76ee",
-      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+      "origin_manifest": "craft2702-ai-review-followups-v3.json",
+      "candidate_sha256": "6939df06c2e664d4844730084350663d93e553b144dc50b5a1e7aafe1f7c1db4"
     },
     {
       "name": "paid-question-usage-after-copy",
@@ -385,16 +393,18 @@
       "expected_first_panic": {
         "test_path": "crates/ai/src/rebuild/tools.rs",
         "assertion_anchor": "assert_eq!(retries, 1, \"a copy that exceeds one reservation attempt must not discard the sample\");",
-        "line_at_draft": 668,
+        "line_at_draft": 660,
         "message_contains": [
           "a copy that exceeds one reservation attempt must not discard the sample"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 660
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "28caaaa287c60b494576f6c7d79207024bf08e728b47d78e3633af241e825f84",
-      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "5201ddf45bada171fa7e26e8acf71a125e16e42ae98f936b966ef11c983ec6ab",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json",
+      "candidate_sha256": "9fbf38a0fb299e5a4270f2b80e20e767be7fafef612023ded4481b7c1717edcf"
     },
     {
       "name": "check-lifecycle-error-and-marker",
@@ -418,16 +428,18 @@
       "expected_first_panic": {
         "test_path": "crates/ai/src/rebuild/tools.rs",
         "assertion_anchor": "assert_eq!(error.code, ErrorCode::FileChanged, \"a lifecycle failure is not an unanswered check: {}\", error.message);",
-        "line_at_draft": 1056,
+        "line_at_draft": 1055,
         "message_contains": [
           "a lifecycle failure is not an unanswered check"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block; source line metadata must account for production removals"
+        "matching_scope": "first actual panic block; source line metadata must account for production removals",
+        "line_in_mutated_source": 1055
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "a16a6570b4295d5479a7f94b0fa34ddaa5bc02812f3b0c22f6ba7b8ac6c780e4",
-      "origin_manifest": "craft2702-ai-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "8c9f45a6647e4a699abe176822744de53f45fc7c1708be1650567d3858f5eb7f",
+      "origin_manifest": "craft2702-ai-review-followups-v3.json",
+      "candidate_sha256": "9fbf38a0fb299e5a4270f2b80e20e767be7fafef612023ded4481b7c1717edcf"
     },
     {
       "name": "prepared-delivery-conflict",
@@ -468,7 +480,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "5723497f1100b97fd8e76f8a0bc977dd9c26c0b6d778758d68a128e33e952c8d",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "legacy-read-marker-id-reservation",
@@ -509,7 +523,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "fc933c7a2aa7ce5d059374650d54f46ced469eaf2f2156c992715c014aaf481f",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "accepted-sending-recovery",
@@ -551,7 +567,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "3a45a7c4fc2814c37d206f88e62e0cd88fbf1c3178cfc2cb26f33bea9f394d5c",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "accepted-sending-original-proof-completion",
@@ -592,7 +610,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "ab7e8f003effcced195387d8a3a7a6c79303ebf6b54504e4ff6f72bde8c7338f",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "return-supersedes-captured-receipt",
@@ -633,7 +653,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "27450dcbd4cea9fe2616d1630a040fa226c50d7886f3c8d9893e977216e01797",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "only-current-acknowledgements-resume-analysis",
@@ -674,7 +696,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "1aac30e632affa9c8448128b26ac19d44095dd878adadcd3aa17dbed9399dad2",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "partial-acknowledgement-effects-survive-retry",
@@ -715,7 +739,9 @@
         "reject_zero_tests": true,
         "require_matching_first_panic": true
       },
-      "origin_manifest": "craft2702-notes-review-followups-v3.json"
+      "origin_manifest": "craft2702-notes-review-followups-v3.json",
+      "mutated_file_sha256_at_draft": "bdd053bd305654d7b8845f0319695b402414a10c703e6f50ad1f4831e1c9eca0",
+      "test_bytes_invariant_checked": true
     },
     {
       "name": "ui-question-badge-owner",
@@ -735,16 +761,18 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "assert!(app.asking.contains(&key), \"the retired owner's completion cannot clear the replacement's question\");",
-        "line_at_draft": 3300,
+        "line_at_draft": 3302,
         "message_contains": [
           "the retired owner's completion cannot clear the replacement's question"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3302
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "9fc2c49048a64a02b57293c3577f7e4e6688b4bd1dabfd4989d478f4ac716f89",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "817c3bd9391a1c693a5b122e8ba4aeb9c618442c39111ad2d9c2f2abd477cc4f",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d"
     },
     {
       "name": "ui-pending-pause-instance",
@@ -769,11 +797,13 @@
           "the replacement's Pause button remains available"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3320
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "42eeda67e1d2c886ff54746433e6ae2ed42e7826795fa66b11b45e8f34d8d772",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "7e15c1da3b93f9fc1cc4c49f87527b2bbc3c1741a35a8c410b93cfc375a2dd5c",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d"
     },
     {
       "name": "ui-raw-generation-streams",
@@ -793,18 +823,20 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "assert_eq!(text(&first), \"Alpha's retained output and late output\");",
-        "line_at_draft": 3346,
+        "line_at_draft": 3348,
         "message_contains": [
           "assertion `left == right` failed",
           "Alpha's retained output",
           "Beta's own output"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3348
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "36c1d52412a89ee22b79ae1d4e1b19333ccca2798b14718da1ae28e3e7d4d763",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "beeddeaaadb1cb909ab2d8fe41566b066599f15230cb5819ef207baeb040ce7a"
     },
     {
       "name": "ui-retired-usage-cache-lifetime",
@@ -824,16 +856,18 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "assert!(!app.usage.contains_key(&first_key) && !app.last_run.contains_key(&first_key), \"reclaimed generations release both usage caches\");",
-        "line_at_draft": 3380,
+        "line_at_draft": 3379,
         "message_contains": [
           "reclaimed generations release both usage caches"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3379
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "6798bfb562cd51efecaa8557cd0e699bfe5079d2cecaeafcb1794e1c71c61671",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "dbed63fe7aee352e03ef61bd8664d78b8a001beaa3acb63f306ab571668406ab",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d"
     },
     {
       "name": "ui-idle-usage-retry",
@@ -853,16 +887,18 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "assert!(!app.usage.contains_key(&ProjectKey::from(owner)), \"an unsuccessful first read is not cached as empty usage\");",
-        "line_at_draft": 3403,
+        "line_at_draft": 3404,
         "message_contains": [
           "an unsuccessful first read is not cached as empty usage"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3404
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "b9ed5dc59a2e43f74725b22537e39dba78e94f72718c40cc854832c1d18326bb",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "c4ac791c893725cbc9f92fe0f43733f68ef1cd4ca8addaa45ca7ff57e71ab00b",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d"
     },
     {
       "name": "ui-failed-queued-display-after-reclaim",
@@ -882,16 +918,18 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "            \"returning to its owner shows the saved failed request exactly once even without a live queue or retained run\"",
-        "line_at_draft": 3441,
+        "line_at_draft": 3443,
         "message_contains": [
           "returning to its owner shows the saved failed request exactly once even without a live queue or retained run"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3443
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "41e6291e4cd5a7a2bb1143ae06b023f40a6ef14c4131bde41ec64c26d0de2d4b",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "d7da29085cea20742137272aee13e2f4018ceffd3bd3b8c520dc27b3941b6586",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d"
     },
     {
       "name": "ui-immediate-retained-source-ack",
@@ -911,16 +949,18 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "            \"an accepted immediate start acknowledges the retained source, not only queued starts\"",
-        "line_at_draft": 3463,
+        "line_at_draft": 3467,
         "message_contains": [
           "an accepted immediate start acknowledges the retained source, not only queued starts"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3467
       },
       "test_bytes_invariant_checked": true,
-      "mutated_file_sha256_at_draft": "b9cb6409545e6ebad517ea83615e1103d7f198c11e1e8486391042f6cb98542b",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "mutated_file_sha256_at_draft": "f4c608e1a6b46293b12818c10a1ebfb502ccf5f9201ab6438e87db7c6f4e9d80",
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d"
     },
     {
       "name": "ui-failed-message-preferences",
@@ -940,16 +980,18 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "            \"the older failed text survives preferences and precedes this session's newer failure\"",
-        "line_at_draft": 3493,
+        "line_at_draft": 3495,
         "message_contains": [
           "the older failed text survives preferences and precedes this session's newer failure"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3495
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "a0a1bfa025f35697677bd6e8b045c26c10606960964f8ad9a4052106fb33d8ce",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "c6440aac8ed5061ba476438eed75c29efecd82c9b72d4eb37992078ee87ec92b"
     },
     {
       "name": "ui-activity-popout-instance",
@@ -969,21 +1011,23 @@
       "expected_first_panic": {
         "test_path": "crates/ui-egui/src/project.rs",
         "assertion_anchor": "            \"the activity window must resolve Alpha's retained run\"",
-        "line_at_draft": 3524,
+        "line_at_draft": 3526,
         "message_contains": [
           "the activity window must resolve Alpha's retained run"
         ],
         "message_absent": [],
-        "matching_scope": "first actual panic block only; resolve source line after the production mutation"
+        "matching_scope": "first actual panic block only; resolve source line after the production mutation",
+        "line_in_mutated_source": 3526
       },
       "test_bytes_invariant_checked": true,
       "mutated_file_sha256_at_draft": "5b0edf0720afebe97c63e720043d54a5a9e8d5eb214e429442165d9c2f8bca8a",
-      "origin_manifest": "craft2702-ui-review-followups-v3.json"
+      "origin_manifest": "craft2702-ui-review-followups-v3.json",
+      "candidate_sha256": "989e4d8ced0dab315ea9bc1d6af5c9bf4d6a26ee2a2c8120d6bbdabdac31c0a2"
     }
   ],
   "static_validation": {
     "executed": false,
-    "note": "Only in-memory exact replacement and test-byte checks have run. Hosted negative and restored-positive results remain pending.",
+    "note": "Exact replacement and inline-test byte checks only; Rust preflight, all 27 negatives and all restored positives remain pending for this new source.",
     "all_27_unique_replacements_and_test_tails_checked": true,
     "distinct_test_selectors": 26
   },
@@ -995,11 +1039,11 @@
     "crates/engine/src/tools/interaction_tools.rs": "babf909e93e4798dfe5af74ff8530b25ded50974192b2f7cce55df7825ec8848",
     "crates/ai/src/rebuild/runs.rs": "ce677143b174c06f548d125c7febde76831f425a3a9e795d9a0df05d9abcbd74",
     "crates/ai/src/rebuild/queued_request.rs": "6939df06c2e664d4844730084350663d93e553b144dc50b5a1e7aafe1f7c1db4",
-    "crates/ai/src/rebuild/tools.rs": "d7f8bcbe79760a07d4abafae70029c84ca3b44a792eedbd7153c9c6dc8a322a3",
+    "crates/ai/src/rebuild/tools.rs": "9fbf38a0fb299e5a4270f2b80e20e767be7fafef612023ded4481b7c1717edcf",
     "crates/ai/src/rebuild/notes.rs": "0e10dac66976fb12b13d42fc494ddfaa6badb19672dccca3adc5c30c3b1d3d8c",
     "crates/ai/src/rebuild/note_receipt_tests.rs": "e049ab7040f661264dbf2fcd10696ae5ed91026280206f753bba78679369fe6c",
     "crates/ai/src/rebuild/mod.rs": "34938441bb550d6bc6c94f7318e9634edb465078e05c51d1b31c36966db9a616",
-    "crates/ui-egui/src/project.rs": "46d2f71013f49186fd6d119b788f7340b3ff4a89d735f5129923acb8ef4a04d3",
+    "crates/ui-egui/src/project.rs": "acf44ed3383a55a3ddcce24cd0a970a6a84b3fc5be13ca805f4276c911760d5d",
     "crates/ui-egui/src/raw_view.rs": "beeddeaaadb1cb909ab2d8fe41566b066599f15230cb5819ef207baeb040ce7a",
     "crates/ui-egui/src/lib.rs": "c6440aac8ed5061ba476438eed75c29efecd82c9b72d4eb37992078ee87ec92b",
     "crates/ui-egui/src/activity_box.rs": "989e4d8ced0dab315ea9bc1d6af5c9bf4d6a26ee2a2c8120d6bbdabdac31c0a2"
