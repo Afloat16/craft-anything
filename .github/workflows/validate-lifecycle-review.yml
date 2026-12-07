@@ -1,0 +1,103 @@
+name: Validate remaining lifecycle review
+
+'on':
+  push:
+    branches: [validation/20261207-lifecycle-review]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["ubuntu-24.04"]'
+      toolchain: '1.100.1'
+      targets: 'wasm32-unknown-unknown'
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      packages: >-
+        libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+        libgl1-mesa-dev libgtk-3-dev
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=c4d42dad8e7a9fbff27e6df333af51daba91b43d
+        export LIFECYCLE_SOURCE_TREE=6c512e237b3d74864033a25619732732b71223e9
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-linux"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-review-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        export LIFECYCLE_NEGATIVE_SCRIPT="$RUNNER_TEMP/lifecycle-review-negative.py"
+        git show HEAD:.github/lifecycle-review-followup/negative.py > "$LIFECYCLE_NEGATIVE_SCRIPT"
+        git fetch --no-tags --depth=1 origin d234119f0bfa1f072ff33592899cdaf4d3e676e1
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-review-runner.py" linux
+
+  windows:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["windows-2022"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=c4d42dad8e7a9fbff27e6df333af51daba91b43d
+        export LIFECYCLE_SOURCE_TREE=6c512e237b3d74864033a25619732732b71223e9
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-windows"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-review-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python "$RUNNER_TEMP/lifecycle-review-runner.py" windows
+
+  macos:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
+    with:
+      os: '["macos-15-intel"]'
+      toolchain: '1.100.1'
+      targets: ''
+      tools: ''
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      require-craft-fonts: true
+      env: |
+        CARGO_BUILD_JOBS=2
+        CARGO_PROFILE_TEST_DEBUG=0
+        CARGO_INCREMENTAL=0
+      dev-debug: '0'
+      dev-strip: true
+      cache-save-on-dispatch: false
+      timeout-minutes: 180
+      gate-timeout-minutes: 170
+      command: |
+        set -euo pipefail
+        export LIFECYCLE_SOURCE_SHA=c4d42dad8e7a9fbff27e6df333af51daba91b43d
+        export LIFECYCLE_SOURCE_TREE=6c512e237b3d74864033a25619732732b71223e9
+        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-review-logs-macos"
+        export CARGO_TERM_COLOR=never
+        git show HEAD:.github/lifecycle-review-followup/runner.py > "$RUNNER_TEMP/lifecycle-review-runner.py"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
+        git checkout --detach "$LIFECYCLE_SOURCE_SHA"
+        python3 "$RUNNER_TEMP/lifecycle-review-runner.py" macos
+
