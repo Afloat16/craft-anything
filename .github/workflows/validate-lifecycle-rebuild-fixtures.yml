@@ -1,4 +1,4 @@
-name: Validate corrected rebuild fixtures
+name: Validate lifecycle review follow-up
 
 'on':
   push:
@@ -31,18 +31,26 @@ jobs:
       gate-timeout-minutes: 110
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=d568279b3f0f09487f0207da1d12b72a88e6b9b4
-        export LIFECYCLE_SOURCE_TREE=72b5289bea5341385b93c86c6e905b7d1c9973c4
-        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-rebuild-fixtures-logs-linux"
+        export LIFECYCLE_SOURCE_SHA=0e007a22cf3a48b37be12ccc0f6664920ca00d78
+        export LIFECYCLE_SOURCE_TREE=56e7d405812d48887e950426b11e89103ff1e5fd
         export CARGO_TERM_COLOR=never
-        task_harness_dir="$RUNNER_TEMP/lifecycle-rebuild-fixtures"
-        mkdir -p "$task_harness_dir"
-        for task_file in source_guard.py control_parser.py runner.py case.json; do
-          git show "HEAD:.github/lifecycle-rebuild-fixtures/$task_file" > "$task_harness_dir/$task_file"
-        done
-        git fetch --no-tags --depth=3 origin "$LIFECYCLE_SOURCE_SHA"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
-        python "$task_harness_dir/runner.py" linux
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$LIFECYCLE_SOURCE_TREE"
+        git show --no-patch --format='Source commit: %H%nSource tree: %T'
+        task_validation_status=0
+        if ! rustfmt --edition 2024 --check crates/ai/src/rebuild/mod.rs crates/ai/src/rebuild/queued_request.rs crates/ai/src/rebuild/runs.rs crates/ai/src/rebuild/tools.rs; then
+          task_validation_status=1
+        fi
+        if ! cargo test --locked -p craft-anything-ai --lib; then
+          task_validation_status=1
+        fi
+        if ! cargo clippy --locked -p craft-anything-ai --all-targets -- -D warnings; then
+          task_validation_status=1
+        fi
+        git diff --exit-code
+        exit "$task_validation_status"
 
   windows:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
@@ -64,18 +72,26 @@ jobs:
       gate-timeout-minutes: 110
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=d568279b3f0f09487f0207da1d12b72a88e6b9b4
-        export LIFECYCLE_SOURCE_TREE=72b5289bea5341385b93c86c6e905b7d1c9973c4
-        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-rebuild-fixtures-logs-windows"
+        export LIFECYCLE_SOURCE_SHA=0e007a22cf3a48b37be12ccc0f6664920ca00d78
+        export LIFECYCLE_SOURCE_TREE=56e7d405812d48887e950426b11e89103ff1e5fd
         export CARGO_TERM_COLOR=never
-        task_harness_dir="$RUNNER_TEMP/lifecycle-rebuild-fixtures"
-        mkdir -p "$task_harness_dir"
-        for task_file in source_guard.py control_parser.py runner.py case.json; do
-          git show "HEAD:.github/lifecycle-rebuild-fixtures/$task_file" > "$task_harness_dir/$task_file"
-        done
-        git fetch --no-tags --depth=3 origin "$LIFECYCLE_SOURCE_SHA"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
-        python "$task_harness_dir/runner.py" windows
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$LIFECYCLE_SOURCE_TREE"
+        git show --no-patch --format='Source commit: %H%nSource tree: %T'
+        task_validation_status=0
+        if ! rustfmt --edition 2024 --check crates/ai/src/rebuild/mod.rs crates/ai/src/rebuild/queued_request.rs crates/ai/src/rebuild/runs.rs crates/ai/src/rebuild/tools.rs; then
+          task_validation_status=1
+        fi
+        if ! cargo test --locked -p craft-anything-ai --lib; then
+          task_validation_status=1
+        fi
+        if ! cargo clippy --locked -p craft-anything-ai --all-targets -- -D warnings; then
+          task_validation_status=1
+        fi
+        git diff --exit-code
+        exit "$task_validation_status"
 
   macos:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9
@@ -97,16 +113,24 @@ jobs:
       gate-timeout-minutes: 110
       command: |
         set -euo pipefail
-        export LIFECYCLE_SOURCE_SHA=d568279b3f0f09487f0207da1d12b72a88e6b9b4
-        export LIFECYCLE_SOURCE_TREE=72b5289bea5341385b93c86c6e905b7d1c9973c4
-        export LIFECYCLE_LOG_DIR="$RUNNER_TEMP/lifecycle-rebuild-fixtures-logs-macos"
+        export LIFECYCLE_SOURCE_SHA=0e007a22cf3a48b37be12ccc0f6664920ca00d78
+        export LIFECYCLE_SOURCE_TREE=56e7d405812d48887e950426b11e89103ff1e5fd
         export CARGO_TERM_COLOR=never
-        task_harness_dir="$RUNNER_TEMP/lifecycle-rebuild-fixtures"
-        mkdir -p "$task_harness_dir"
-        for task_file in source_guard.py control_parser.py runner.py case.json; do
-          git show "HEAD:.github/lifecycle-rebuild-fixtures/$task_file" > "$task_harness_dir/$task_file"
-        done
-        git fetch --no-tags --depth=3 origin "$LIFECYCLE_SOURCE_SHA"
+        git fetch --no-tags --depth=1 origin "$LIFECYCLE_SOURCE_SHA"
         git checkout --detach "$LIFECYCLE_SOURCE_SHA"
-        python3 "$task_harness_dir/runner.py" macos
+        test "$(git rev-parse HEAD)" = "$LIFECYCLE_SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$LIFECYCLE_SOURCE_TREE"
+        git show --no-patch --format='Source commit: %H%nSource tree: %T'
+        task_validation_status=0
+        if ! rustfmt --edition 2024 --check crates/ai/src/rebuild/mod.rs crates/ai/src/rebuild/queued_request.rs crates/ai/src/rebuild/runs.rs crates/ai/src/rebuild/tools.rs; then
+          task_validation_status=1
+        fi
+        if ! cargo test --locked -p craft-anything-ai --lib; then
+          task_validation_status=1
+        fi
+        if ! cargo clippy --locked -p craft-anything-ai --all-targets -- -D warnings; then
+          task_validation_status=1
+        fi
+        git diff --exit-code
+        exit "$task_validation_status"
 

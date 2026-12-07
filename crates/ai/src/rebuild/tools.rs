@@ -7,7 +7,7 @@ use super::*;
 use craft_anything_engine::EngineRef;
 use craft_anything_engine::questions::{self, AskedQuestion};
 use craft_anything_engine::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_engine::workspace::ProjectUsage;
+use craft_anything_engine::workspace::{ProjectIdentity, ProjectUsage};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -325,23 +325,44 @@ fn rebuild_question_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 
 /// Add a question's reported cost to the project's usage, as a build turn's cost is added.
 fn record_question_usage(ws: &Workspace, answered: &super::question::Answered) {
-    record_question_usage_after_retry(ws, answered, || {});
-}
-
-fn record_question_usage_after_retry(ws: &Workspace, answered: &super::question::Answered, mut delayed: impl FnMut()) {
-    let Some(cost) = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0) else { return };
-    let recorded = ws.identity().and_then(|identity| {
-        loop {
-            // A copy can outlast one reservation attempt. Keep this already incurred charge
-            // against its captured owner; retrying a reservation never reruns the question.
-            match ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {
-                Err(error) if error.code == ErrorCode::TimedOut => delayed(),
-                result => break result,
-            }
+    record_question_usage_or_defer(ws, answered, |identity, cost, estimate| {
+        let deferred = std::thread::Builder::new().name("question-usage".into()).spawn(move || {
+            record_deferred_question_usage(&identity, cost, estimate);
+        });
+        if let Err(error) = deferred {
+            log::warn!("Couldn't defer the question's cost in {}: {error}", ws.root.display());
         }
     });
-    if let Err(e) = recorded {
-        log::warn!("Couldn't record the question's cost in {}: {}", ws.root.display(), e.message);
+}
+
+fn record_question_usage_or_defer(ws: &Workspace, answered: &super::question::Answered, defer: impl FnOnce(ProjectIdentity, f64, bool)) {
+    let Some(cost) = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0) else { return };
+    let recorded = ws.identity().and_then(|identity| {
+        match ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {
+            Err(error) if error.code == ErrorCode::TimedOut => {
+                // The reservation failed before updating usage. Return the paid answer after
+                // one attempt; only its captured owner and charge move to the deferred writer.
+                defer(identity.clone(), cost, answered.cost_is_estimate);
+                Ok(())
+            }
+            result => result,
+        }
+    });
+    if let Err(error) = recorded {
+        log::warn!("Couldn't record the question's cost in {}: {}", ws.root.display(), error.message);
+    }
+}
+
+fn record_deferred_question_usage(identity: &ProjectIdentity, cost: f64, estimate: bool) {
+    loop {
+        match ProjectUsage::update_project(identity, |u| u.add_turn(0, 0, Some(cost), estimate)) {
+            Err(error) if error.code == ErrorCode::TimedOut => continue,
+            Err(error) => {
+                log::warn!("Couldn't record the deferred question's cost in {}: {}", identity.root().display(), error.message);
+                break;
+            }
+            Ok(()) => break,
+        }
     }
 }
 
@@ -579,17 +600,32 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     ctx.report(None, "Checking the build against the original…");
     let cancel = ctx.cancel.clone();
     let answer = asks.try_wait(&id, Duration::from_secs(p.wait_minutes.saturating_mul(60)), &|| cancel.is_cancelled())?;
+    finish_check(&ws, &id, answer, p.wait_minutes, &|| cancel.is_cancelled())
+}
+
+fn finish_check(ws: &Workspace, id: &str, answer: Option<Answer>, minutes: u64, cancelled: &dyn Fn() -> bool) -> Result<ToolOutput, ToolError> {
     // The run marks a request it has taken: without the mark, no run took it.
-    let _project = ws.reserve()?;
-    let mark = self_check::taken_mark(&ws.root, &id);
-    let taken = mark.as_ref().is_some_and(|m| m.is_file());
-    if let Some(mark) = &mark {
-        let _ = std::fs::remove_file(mark);
-    }
+    let taken = ws.reserve().map(|_project| {
+        let mark = self_check::taken_mark(&ws.root, id);
+        let taken = mark.as_ref().is_some_and(|m| m.is_file());
+        if let Some(mark) = &mark {
+            let _ = std::fs::remove_file(mark);
+        }
+        taken
+    });
     match answer {
-        Some(a) => Ok(ToolOutput::Value(json!({"project": ws.root.display().to_string(), "report": a.text.unwrap_or_default()}))),
-        None if ctx.cancel.is_cancelled() => Err(ToolError::new(ErrorCode::Cancelled, "Stopped.")),
-        None => Err(unanswered(taken, p.wait_minutes)),
+        Some(answer) => {
+            // try_wait already consumed this report under its original identity. A busy or
+            // replaced project can defer marker cleanup, but cannot take that report away.
+            if let Err(error) = taken {
+                log::warn!("Couldn't clear the completed check's marker in {}: {}", ws.root.display(), error.message);
+            }
+            Ok(ToolOutput::Value(json!({"project": ws.root.display().to_string(), "report": answer.text.unwrap_or_default()})))
+        }
+        None => {
+            let taken = taken?;
+            if cancelled() { Err(ToolError::new(ErrorCode::Cancelled, "Stopped.")) } else { Err(unanswered(taken, minutes)) }
+        }
     }
 }
 
@@ -636,8 +672,8 @@ mod tests {
         assert!((ws.usage().known().unwrap().cost_usd - 0.05).abs() < 1e-9, "no cost is no change");
     }
 
-    // Exercise the real two-second reservation timeout before releasing the copy;
-    // the delay belongs to the production lock budget, not a timing assertion.
+    // Exercise the real two-second reservation timeout; the caller returns while the copy
+    // still owns its guard. Execute the captured deferred charge only after that boundary.
     #[test]
     fn a_questions_cost_waits_for_a_copy_without_charging_a_replacement() {
         for replaced in [false, true] {
@@ -652,20 +688,31 @@ mod tests {
                 builder_notice: None,
                 builder_replacement: None,
             };
-            let mut copy = Some(ws.identity().unwrap().reserve_exclusive().unwrap());
-            let mut retries = 0;
-            let mut replacement = None;
-            record_question_usage_after_retry(&ws, &answered, || {
-                retries += 1;
-                assert!(copy.is_some(), "one real reservation timeout reaches the retry boundary");
-                drop(copy.take());
-                if replaced {
-                    ws.clone().delete().unwrap();
-                    replacement =
-                        Some(Workspace::create_at(&ws.root, "Replacement", "Do not inherit another project's charge", TargetRef::None, None).unwrap());
-                }
+            let copy = ws.identity().unwrap().reserve_exclusive().unwrap();
+            let waiting = ws.clone();
+            let (sent, received) = std::sync::mpsc::channel();
+            let caller = std::thread::spawn(move || {
+                let mut deferred = None;
+                record_question_usage_or_defer(&waiting, &answered, |identity, cost, estimate| {
+                    assert!(deferred.is_none(), "one paid answer must queue only one charge");
+                    deferred = Some((identity, cost, estimate));
+                });
+                sent.send((deferred, answered)).unwrap();
             });
-            assert_eq!(retries, 1, "a copy that exceeds one reservation attempt must not discard the sample");
+            let returned = received.recv_timeout(Duration::from_secs(15));
+            assert_eq!(ProjectUsage::read(&ws.root).known().unwrap().cost_usd, 0.0, "the busy reservation has not recorded the sample");
+            drop(copy);
+            caller.join().unwrap();
+            let (deferred, answered) = returned.expect("the paid answer must return while the copy still holds its reservation");
+            let (identity, cost, estimate) = deferred.expect("a timed-out reservation keeps the incurred charge for later");
+            assert_eq!(&identity, ws.identity().unwrap(), "deferred work retains the original identity, not just its path");
+            let replacement = if replaced {
+                ws.clone().delete().unwrap();
+                Some(Workspace::create_at(&ws.root, "Replacement", "Do not inherit another project's charge", TargetRef::None, None).unwrap())
+            } else {
+                None
+            };
+            record_deferred_question_usage(&identity, cost, estimate);
             if let Some(replacement) = replacement {
                 assert_eq!(replacement.usage().known().unwrap().cost_usd, 0.0, "the captured original owner cannot charge its replacement");
             } else {
@@ -1007,6 +1054,76 @@ mod tests {
         let _here = self_check::BuildingHere::new(&ws.root);
         let err = e.call("rebuild_check", json!({"project": ws.root}), ok()).err().unwrap();
         assert_eq!(err.code, ErrorCode::FeatureMissing);
+    }
+
+    #[test]
+    fn a_consumed_check_report_survives_busy_or_replaced_marker_cleanup() {
+        for cleanup in ["ready", "busy", "replaced"] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create_at(directory.path(), "Original", "Keep the completed report", TargetRef::None, None).unwrap();
+            let asks = Inbox::for_project(&ws, self_check::asks_dir(&ws.root));
+            let id = asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check", "", Vec::new(), false, None).unwrap();
+            asks.answer(&id, &Answer { text: Some("The completed check report.".into()), ..Default::default() }).unwrap();
+            let answer = asks.try_wait(&id, Duration::from_secs(1), &|| false).unwrap();
+            assert!(answer.is_some() && asks.pending().is_empty(), "the real wait has already consumed its saved report");
+            assert!(!asks.dir().join(format!("{id}.answer.json")).exists());
+
+            let replacement = if cleanup == "replaced" {
+                ws.clone().delete().unwrap();
+                Some(Workspace::create_at(&ws.root, "Replacement", "Keep this marker", TargetRef::None, None).unwrap())
+            } else {
+                None
+            };
+            let current = replacement.as_ref().unwrap_or(&ws);
+            let mark = self_check::taken_mark(&current.root, &id).unwrap();
+            std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+            std::fs::write(&mark, b"keep unless reserved").unwrap();
+            let manifest = std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap();
+            let copy = if cleanup == "busy" { Some(ws.identity().unwrap().reserve_exclusive().unwrap()) } else { None };
+            let ToolOutput::Value(output) = finish_check(&ws, &id, answer, 1, &|| true).unwrap() else { panic!("a report is a value") };
+            assert_eq!(output["report"], "The completed check report.", "{cleanup}: even cancellation cannot discard a consumed answer");
+            if cleanup == "ready" {
+                assert!(!mark.exists(), "ordinary cleanup removes the original marker");
+            } else {
+                assert_eq!(std::fs::read(&mark).unwrap(), b"keep unless reserved", "failed reservations cannot access the marker");
+                let error = finish_check(&ws, &id, None, 1, &|| false).unwrap_err();
+                assert_eq!(error.code, if cleanup == "busy" { ErrorCode::TimedOut } else { ErrorCode::FileChanged });
+            }
+            assert_eq!(std::fs::read(current.root.join(craft_anything_engine::workspace::MANIFEST)).unwrap(), manifest);
+            drop(copy);
+        }
+    }
+
+    #[test]
+    fn a_check_reports_its_wait_error_before_marker_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let e = Engine::shared(craft_anything_engine::testing::session(), specs());
+        let ws = Workspace::create(directory.path(), "Check", "Preserve the actual wait failure", TargetRef::None).unwrap();
+        e.session().ext.insert(Arc::new(InboxDir::for_project(&ws)));
+        let retained = Arc::new(Mutex::new(None));
+        let retained_by_progress = retained.clone();
+        let progress = move |_: craft_anything_engine::tool::Progress| {
+            let asks = Inbox::for_project(&ws, self_check::asks_dir(&ws.root));
+            let pending = asks.pending();
+            assert_eq!(pending.len(), 1);
+            let id = &pending[0].id;
+            let published = Answer { text: Some("The published report.".into()), ..Default::default() };
+            asks.answer_with(id, &published, "The published report.", |_, _, _| Ok(())).unwrap();
+            let changed = serde_json::to_vec(&Answer { text: Some("A different report.".into()), ..Default::default() }).unwrap();
+            let answer = asks.dir().join(format!("{id}.answer.json"));
+            std::fs::write(&answer, &changed).unwrap();
+            let mark = self_check::taken_mark(&ws.root, id).unwrap();
+            std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+            std::fs::write(&mark, b"cleanup has not run").unwrap();
+            *retained_by_progress.lock().unwrap() = Some((mark, answer, changed));
+        };
+        let error = e.call("rebuild_check", json!({"wait_minutes": 1}), CallOptions::new(Caller::Mcp).with_progress(&progress)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::GarbledOutput, "the wait's receipt mismatch cannot become an unanswered check");
+        assert!(error.message.contains("saved delivery record"), "{}", error.message);
+        let retained = retained.lock().unwrap();
+        let (mark, answer, changed) = retained.as_ref().unwrap();
+        assert_eq!(std::fs::read(mark).unwrap(), b"cleanup has not run", "a wait failure must return before marker cleanup");
+        assert_eq!(&std::fs::read(answer).unwrap(), changed, "the conflicting saved answer remains available for recovery");
     }
 
     #[test]

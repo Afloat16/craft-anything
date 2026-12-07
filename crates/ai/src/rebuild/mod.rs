@@ -377,7 +377,11 @@ impl RebuildRun {
     }
 
     /// Start a run on a worker thread. Fails fast (before any work) when no coding agent is set up.
-    pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
+    pub fn start(hub: &AiHub, ws: Workspace, opts: RunOptions) -> Result<RebuildRun, ToolError> {
+        Self::start_after_restore(hub, ws, opts, || {})
+    }
+
+    fn start_after_restore(hub: &AiHub, ws: Workspace, mut opts: RunOptions, restored: impl FnOnce()) -> Result<RebuildRun, ToolError> {
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
@@ -385,8 +389,9 @@ impl RebuildRun {
         ws.reload()?;
         let explicit = opts.message.is_some();
         let queued = queued_request::restore(&ws, &mut opts)?;
+        restored();
         if explicit {
-            queued_request::start(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
+            queued_request::start_replacing(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
         } else {
             queued_request::start_continued(&ws, queued.as_ref(), || Self::start_prepared(hub, ws.clone(), opts))
         }
