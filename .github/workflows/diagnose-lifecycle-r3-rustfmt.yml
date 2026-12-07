@@ -1,0 +1,68 @@
+{
+  "name": "Diagnose current lifecycle review formatting",
+  "on": {
+    "push": {
+      "branches": [
+        "validation/20261207-r3-rustfmt-01"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "lifecycle-r3-rustfmt-${{ github.ref }}",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "format": {
+      "name": "Rust 1.100.1: selected candidate files only",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 10,
+      "env": {
+        "FORMAT_SOURCE_SHA": "23a0be31ef5085b678baf1d9dff52a1e1f603491",
+        "FORMAT_SOURCE_TREE": "836a3bb4fbd3cd629e3a8332499e8e1bcd544d7d",
+        "FORMAT_BASE_SHA": "6a20c99a2e8346ceb560d0a23c11e6c708b1d424",
+        "RUSTUP_TOOLCHAIN": "1.100.1"
+      },
+      "steps": [
+        {
+          "name": "Read the exact candidate",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "repository": "Afloat16/craft-anything",
+            "ref": "${{ env.FORMAT_SOURCE_SHA }}",
+            "fetch-depth": 1,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Verify source identity and fetch comparison base",
+          "shell": "bash",
+          "run": "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = \"$FORMAT_SOURCE_SHA\"\ntest \"$(git rev-parse HEAD^{tree})\" = \"$FORMAT_SOURCE_TREE\"\ntest -z \"$(git status --porcelain)\"\ngit fetch --no-tags --depth=1 origin \"$FORMAT_BASE_SHA\""
+        },
+        {
+          "name": "Install only the pinned formatter toolchain",
+          "shell": "bash",
+          "run": "set -euo pipefail\nrustup toolchain install 1.100.1 --profile minimal --component rustfmt --no-self-update\nrustc --version\nrustfmt --version"
+        },
+        {
+          "name": "Compare selected files and export any formatting patch",
+          "shell": "bash",
+          "run": "python3 - <<'PY'\n\"\"\"Format only the candidate's changed Rust files; never compile or publish source.\"\"\"\n\nimport hashlib\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport subprocess\nimport sys\n\n\ndef git(*args):\n    return subprocess.check_output([\"git\", *args]).decode().strip()\n\n\nroot = Path.cwd()\noutput = Path(os.environ[\"RUNNER_TEMP\"]) / \"craft2702-r3-rustfmt\"\noutput.mkdir(parents=True, exist_ok=True)\nsource = os.environ[\"FORMAT_SOURCE_SHA\"]\nexpected_tree = os.environ[\"FORMAT_SOURCE_TREE\"]\nbase = os.environ[\"FORMAT_BASE_SHA\"]\nassert all(re.fullmatch(r\"[0-9a-f]{40}\", value) for value in (source, expected_tree, base))\nassert git(\"rev-parse\", \"HEAD\") == source\nassert git(\"rev-parse\", \"HEAD^{tree}\") == expected_tree\nassert git(\"status\", \"--porcelain\") == \"\"\nprint(\"SOURCE_CHECK\", source, expected_tree, \"clean\", flush=True)\n\npaths = subprocess.check_output(\n    [\"git\", \"diff\", \"--name-only\", \"--diff-filter=ACMR\", \"-z\", base, source, \"--\", \"*.rs\"]\n).decode().split(\"\\0\")\npaths = sorted(path for path in paths if path)\nassert paths, \"The candidate has no changed Rust files to diagnose.\"\nassert all(Path(path).suffix == \".rs\" and not path.startswith(\"vendor/\") for path in paths)\nassert all((root / path).resolve().is_relative_to(root) and (root / path).is_file() for path in paths)\n(output / \"selected-files.json\").write_text(json.dumps(paths, indent=2) + \"\\n\")\nprint(\"SELECTED_FILES\", json.dumps(paths), flush=True)\n\n# Stdin is deliberate: rustfmt does not resolve child modules in this mode. Passing a\n# changed lib.rs or mod.rs as a filename would format its unchanged modules as well;\n# skip_children is not a stable rustfmt setting. Compare the exact formatter output.\ncommand = [\"rustfmt\", \"--edition\", \"2024\", \"--config-path\", str(root / \"rustfmt.toml\"), \"--emit\", \"stdout\"]\nresults = []\nformatted = {}\nlog = []\nfor path in paths:\n    before = (root / path).read_bytes()\n    result = subprocess.run(command, input=before, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)\n    record = {\n        \"path\": path,\n        \"returncode\": result.returncode,\n        \"matches\": result.returncode == 0 and result.stdout == before,\n        \"before_sha256\": hashlib.sha256(before).hexdigest(),\n        \"after_sha256\": hashlib.sha256(result.stdout).hexdigest() if result.returncode == 0 else None,\n    }\n    results.append(record)\n    print(\"COMMAND_RESULT\", json.dumps(record), flush=True)\n    if result.stderr:\n        message = result.stderr.decode(errors=\"replace\")\n        log.append(f\"FILE {path}\\n{message}\")\n        print(message, end=\"\" if message.endswith(\"\\n\") else \"\\n\", flush=True)\n    if result.returncode == 0 and not record[\"matches\"]:\n        formatted[path] = result.stdout\n\n# All formatter calls above are read-only. Only after collecting every result write the\n# already captured output for selected paths, then export a reviewable patch and tree.\nassert git(\"status\", \"--porcelain\") == \"\", \"The read-only formatter pass changed source.\"\nfor path, contents in formatted.items():\n    (root / path).write_bytes(contents)\n\nchanged = git(\"diff\", \"--name-only\").splitlines()\nassert set(changed) == set(formatted)\nassert set(changed).issubset(paths)\nsubprocess.run([\"git\", \"diff\", \"--check\"], check=True)\nsubprocess.run([\"git\", \"add\", \"--update\"], check=True)\nformatted_tree = git(\"write-tree\")\npatch = subprocess.check_output([\"git\", \"diff\", \"--cached\", \"--full-index\", \"--binary\", source, \"--\"])\n(output / \"formatting.patch\").write_bytes(patch)\n(output / \"format.log\").write_text(\"\\n\".join(log))\nsummary = {\n    \"source_sha\": source,\n    \"source_tree\": expected_tree,\n    \"base_sha\": base,\n    \"rust_toolchain\": os.environ[\"RUSTUP_TOOLCHAIN\"],\n    \"rustfmt_version\": subprocess.check_output([\"rustfmt\", \"--version\"]).decode().strip(),\n    \"command\": command,\n    \"mode\": \"one selected file's bytes via stdin; compare formatted stdout to original bytes\",\n    \"selected_files\": paths,\n    \"changed_files\": changed,\n    \"formatted_tree\": formatted_tree,\n    \"results\": results,\n}\n(output / \"result.json\").write_text(json.dumps(summary, indent=2) + \"\\n\")\nassert git(\"rev-parse\", \"HEAD\") == source\nassert git(\"rev-parse\", \"HEAD^{tree}\") == expected_tree\nassert git(\"diff\", \"--name-only\") == \"\"\nprint(\"FORMATTED_TREE\", formatted_tree, flush=True)\nprint(\"FORMAT_PATCH_BEGIN\", flush=True)\nsys.stdout.buffer.write(patch)\nsys.stdout.buffer.flush()\nprint(\"FORMAT_PATCH_END\", flush=True)\nfailed = any(not result[\"matches\"] for result in results)\nprint(\"FORMAT_CHECK\", \"FAIL\" if failed else \"PASS\", flush=True)\nsys.exit(1 if failed else 0)\nPY\n"
+        },
+        {
+          "name": "Keep exact formatter diagnostics",
+          "if": "always()",
+          "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+          "with": {
+            "name": "craft2702-r3-rustfmt-${{ github.run_id }}",
+            "path": "${{ runner.temp }}/craft2702-r3-rustfmt/",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ]
+    }
+  }
+}
