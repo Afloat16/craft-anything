@@ -1,0 +1,73 @@
+{
+  "name": "Validate OpenMausBot stopped cache diagnostics",
+  "on": {
+    "push": {
+      "branches": [
+        "validation/openmaus-8628-stopped-20261207"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "fixture": {
+      "name": "Stopped diagnostics: old failure and current isolated controls",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 20,
+      "env": {
+        "VALIDATION_SOURCE_SHA": "4ca6a7673690a8acecca994453d502c9dfdd195a",
+        "VALIDATION_SOURCE_TREE": "8529eb456ff066d791278f1e49f6f22c5b0ecda0",
+        "ELECTRON_SKIP_BINARY_DOWNLOAD": "1",
+        "OMB_VITEST_WORKERS": "1"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "4ca6a7673690a8acecca994453d502c9dfdd195a",
+            "persist-credentials": false,
+            "repository": "Afloat16/OpenMausBot"
+          }
+        },
+        {
+          "uses": "pnpm/action-setup@ff378ebe6b225b0680b81c1ad4498ae0d1d3a5e3"
+        },
+        {
+          "uses": "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
+          "with": {
+            "node-version": 24,
+            "cache": "pnpm"
+          }
+        },
+        {
+          "name": "Install the locked test runtime",
+          "run": "pnpm install --frozen-lockfile"
+        },
+        {
+          "name": "Lint changed fixture code",
+          "run": "pnpm exec oxlint --deny-warnings scripts/control-omb.ts server/cache-keepwarm-stopped.e2e.test.ts server/testing/keepwarm-clock-hooks.mjs"
+        },
+        {
+          "name": "Verify old failure and exact-source isolated fixtures",
+          "run": "node --input-type=module <<'JS'\nimport assert from 'node:assert/strict';\nimport { createHash } from 'node:crypto';\nimport { readFileSync, writeFileSync } from 'node:fs';\nimport { join } from 'node:path';\nimport { execFileSync, spawnSync } from 'node:child_process';\n\nconst tracked = [\n  'scripts/control-omb.ts',\n  'server/cache-keepwarm-stopped.e2e.test.ts',\n  'server/testing/keepwarm-clock-hooks.mjs',\n];\nconst sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');\nconst originalTestHashes = Object.fromEntries(tracked.map(path => [path, sha256(path)]));\nconst git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();\nconst sourceCheck = label => {\n  assert.equal(git('rev-parse', 'HEAD'), process.env.VALIDATION_SOURCE_SHA);\n  assert.equal(git('rev-parse', 'HEAD^{tree}'), process.env.VALIDATION_SOURCE_TREE);\n  assert.equal(git('status', '--porcelain', '--untracked-files=no'), '');\n  assert.deepEqual(Object.fromEntries(tracked.map(path => [path, sha256(path)])), originalTestHashes);\n  console.log('SOURCE_CHECK', label, process.env.VALIDATION_SOURCE_SHA, process.env.VALIDATION_SOURCE_TREE, 'clean', JSON.stringify(originalTestHashes));\n};\nconst run = (label, files) => {\n  const output = join(process.env.RUNNER_TEMP, 'keepwarm-' + label + '.json');\n  const command = ['exec', 'vitest', 'run', ...files, '--retry', '0', '--reporter', 'default', '--reporter', 'json', '--outputFile', output];\n  console.log('COMMAND_START', label, JSON.stringify(command));\n  const started = Date.now();\n  const child = spawnSync('pnpm', command, { stdio: 'inherit', env: process.env });\n  const report = JSON.parse(readFileSync(output, 'utf8'));\n  console.log('COMMAND_RESULT', JSON.stringify({\n    label, returncode: child.status, signal: child.signal,\n    elapsed_seconds: (Date.now() - started) / 1000,\n    passed: report.numPassedTests, failed: report.numFailedTests,\n    pending: report.numPendingTests, success: report.success,\n  }));\n  return { code: child.status, report };\n};\nsourceCheck('before-negative');\nconst path = 'server/cache-keepwarm.ts';\nconst original = readFileSync(path, 'utf8');\nconst current = [\n  '    cancelThread(threadId: string): void {',\n  '      const w = windows.get(threadId);',\n  '      if (!w) return;',\n  '      stoppedWhy.delete(threadId);',\n  '      lastPing.delete(threadId);',\n  '      end(w, null);',\n  '    },',\n].join('\\n');\nconst previous = [\n  '    cancelThread(threadId: string): void {',\n  '      stoppedWhy.delete(threadId);',\n  '      lastPing.delete(threadId);',\n  '      const w = windows.get(threadId);',\n  '      if (w) end(w, null);',\n  '    },',\n].join('\\n');\nassert.equal(original.split(current).length, 2);\nlet negative;\ntry {\n  writeFileSync(path, original.replace(current, previous));\n  assert.equal(git('diff', '--name-only'), path);\n  assert.deepEqual(Object.fromEntries(tracked.map(path => [path, sha256(path)])), originalTestHashes);\n  console.log('NEGATIVE_PRODUCTION_DIFF\\n' + git('diff', '--', path));\n  negative = run('negative', ['server/cache-keepwarm-stopped.e2e.test.ts']);\n} finally {\n  writeFileSync(path, original);\n}\nsourceCheck('after-negative');\nassert.notEqual(negative.code, 0);\nassert.equal(negative.report.numFailedTests, 1);\nconst assertion = negative.report.testResults.flatMap(result => result.assertionResults).find(result =>\n  result.fullName.includes(\"preserves a stopped cache window's diagnostics in the task projection after an automated turn\"));\nassert.equal(assertion?.status, 'failed');\nassert.ok(assertion.failureMessages.some(message => /expected undefined to deeply equal/i.test(message)),\n  'The negative control must fail at the stopped task-projection assertion, not during fixture setup.');\nconsole.log('NEGATIVE_CONTROL_EXPECTED_FAILURE', JSON.stringify(assertion.failureMessages));\n\nconst positive = run('positive', [\n  'server/cache-keepwarm-stopped.e2e.test.ts',\n  'server/cache-keepwarm-waits.e2e.test.ts',\n  'server/cache-keepwarm.test.ts',\n  'server/cache-keepwarm-target.test.ts',\n  'scripts/control-omb.test.ts',\n  'scripts/testing/file-size-ratchet.test.ts',\n  'scripts/testing/index-route-ratchet.test.ts',\n]);\nassert.equal(positive.code, 0);\nassert.equal(positive.report.numFailedTests, 0);\nassert.equal(positive.report.success, true);\nconst cases = positive.report.testResults.flatMap(result => result.assertionResults);\nfor (const name of [\n  \"preserves a stopped cache window's diagnostics in the task projection after an automated turn\",\n  \"ends a wait follow-up's paused cache window and keeps the person's next turn warm\",\n  \"ends a check-back's cache window without a routine run and re-arms for the next person turn\",\n]) {\n  const result = cases.find(result => result.fullName.includes(name));\n  assert.equal(result?.status, 'passed', name);\n  console.log('ISOLATED_FIXTURE_PASS', JSON.stringify({ name, duration: result.duration }));\n}\nsourceCheck('after-positive');\nconsole.log('VALIDATION_PASS');\nJS"
+        },
+        {
+          "name": "Upload exact fixture reports",
+          "if": "always()",
+          "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+          "with": {
+            "name": "stopped-cache-diagnostics",
+            "path": "${{ runner.temp }}/keepwarm-*.json",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ]
+    }
+  },
+  "concurrency": {
+    "group": "openmaus-8628-stopped-${{ github.ref }}",
+    "cancel-in-progress": false
+  }
+}
