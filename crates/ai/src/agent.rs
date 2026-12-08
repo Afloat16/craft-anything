@@ -293,7 +293,7 @@ pub struct LoopConfig {
     /// this same mode.
     pub transcript: Option<std::path::PathBuf>,
     /// The original build project for transcript and note I/O. Ordinary chats have none.
-    pub project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    pub project_identity: Option<craft_anything_engine::workspace::ProjectIdentity>,
     /// The mode the conversation runs in (`true`: Deep). A kept transcript from the other mode
     /// isn't loaded, since it may carry what a Deep run read. Must be set whenever `transcript`
     /// is `Some`; `Default` is Deep, the safe direction.
@@ -325,7 +325,7 @@ impl Default for LoopConfig {
             beginner: false,
             prices: BTreeMap::new(),
             transcript: None,
-            project: None,
+            project_identity: None,
             deep: true,
             context_tokens: 0,
             lean_for_local: false,
@@ -634,7 +634,7 @@ impl AgentLoop {
                     // Notes the person added meanwhile go with the results, after them (every call
                     // keeps its result first); the build relays them to the feed as read.
                     let notes = (|| {
-                        let _project = self.cfg.project.as_ref().map(|project| project.reserve()).transpose().ok()?;
+                        let _project = self.cfg.project_identity.as_ref().map(|project| project.reserve()).transpose().ok()?;
                         let dir = self.cfg.notes.as_deref()?;
                         crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))
                     })();
@@ -711,7 +711,7 @@ impl AgentLoop {
     fn save_transcript(&self) {
         if let Some(p) = &self.cfg.transcript {
             let saved = (|| {
-                let _project = self.cfg.project.as_ref().map(|project| project.reserve()).transpose()?;
+                let _project = self.cfg.project_identity.as_ref().map(|project| project.reserve()).transpose()?;
                 context::save(p, &self.history, self.cfg.deep)
             })();
             if let Err(e) = saved {
@@ -828,7 +828,11 @@ impl AgentLoop {
     }
 
     fn tag(&self) -> crate::requests::Tag {
-        crate::requests::Tag { project: self.cfg.project.clone().or_else(|| self.host.project_root()), ..Default::default() }
+        crate::requests::Tag {
+            project: self.cfg.project.clone().or_else(|| self.host.project_root()),
+            project_identity: self.cfg.project_identity.clone(),
+            ..Default::default()
+        }
     }
 
     /// The system prompt and tools for the backend now in use, its tool list chosen afresh.
@@ -1104,7 +1108,7 @@ impl ApiConversation {
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
         // A kept conversation continues where it stopped, in the mode it ran in.
         let history = {
-            let _project = cfg.project.as_ref().map(|project| project.reserve()).transpose()?;
+            let _project = cfg.project_identity.as_ref().map(|project| project.reserve()).transpose()?;
             cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default()
         };
         let resumed = !history.is_empty();
@@ -1726,7 +1730,12 @@ pub(crate) mod tests {
         let mut conversation = ApiConversation::start(
             host,
             vec![slot],
-            LoopConfig { transcript: Some(path.clone()), notes: Some(dir.clone()), project: Some(old.identity().unwrap().clone()), ..LoopConfig::default() },
+            LoopConfig {
+                transcript: Some(path.clone()),
+                notes: Some(dir.clone()),
+                project_identity: Some(old.identity().unwrap().clone()),
+                ..LoopConfig::default()
+            },
         )
         .unwrap();
         old.delete().unwrap();
