@@ -79,7 +79,7 @@ impl CraftApp {
                     self.usage.remove(&crate::ProjectKey::from(project));
                     self.last_run.remove(&crate::ProjectKey::from(project));
                     self.pending_attach_checks.remove(&crate::ProjectKey::from(project));
-                    self.send_after_checks.retain(|_, owner| owner != project);
+                    self.send_after_checks.remove(&crate::ProjectKey::from(project));
                 }
                 let kept = v.get("your_files_kept").and_then(Value::as_bool).unwrap_or(false);
                 self.toast(tr(if kept { "Deleted. Your own files are still in the folder." } else { "Deleted." }), false);

@@ -303,7 +303,6 @@ impl CraftApp {
     /// Keep the installed workspace's captured owner for drafts saved after switching away.
     pub(crate) fn set_workspace(&mut self, ws: Workspace) {
         let identity = ws.identity().ok().cloned();
-        let wait_root = identity.as_ref().map_or(ws.root.as_path(), ProjectIdentity::root).to_path_buf();
         // The alias may have changed while the app was closed. Retain the saved owner's
         // text before a new draft uses that displayed path, without replacing another record.
         for draft in &mut self.restored_project_drafts {
@@ -357,9 +356,6 @@ impl CraftApp {
                 }
             }
             let saved_root = previous_draft.filter(|(project, _)| identity.as_ref() == Some(project)).map(|(_, saved_root)| saved_root);
-            if self.send_after_checks.get(&wait_root).is_some_and(|project| identity.as_ref() != Some(project)) {
-                self.send_after_checks.remove(&wait_root);
-            }
             (self.state.project_input, self.state.project_attachments) = saved_root.and_then(|root| self.state.unsent.remove(&root)).unwrap_or_default();
             if let Some(identity) = &identity {
                 self.restore_saved_project_draft(identity);
@@ -430,7 +426,6 @@ impl CraftApp {
     pub(crate) fn open_workspace_mode(&mut self, ws: Workspace, remember: bool) {
         let root = ws.root.clone();
         let identity = ws.identity().ok().cloned();
-        let wait_root = identity.as_ref().map_or(root.as_path(), ProjectIdentity::root).to_path_buf();
         let same = self.workspace.as_ref().is_some_and(|w| same_project(w, &ws));
         if !same {
             // Events so far go to the project they belong to before the screen changes.
@@ -453,10 +448,9 @@ impl CraftApp {
         // A Send pressed before its picture checks finished, on a project they left: send now.
         let checking = identity.as_ref().and_then(|project| self.pending_attach_checks.get(&ProjectKey::from(project))).is_some_and(|left| *left > 0);
         if !checking
-            && let Some(project) = self.send_after_checks.get(&wait_root)
-            && identity.as_ref() == Some(project)
+            && let Some(project) = &identity
+            && self.send_after_checks.remove(&ProjectKey::from(project))
         {
-            self.send_after_checks.remove(&wait_root);
             self.send_message();
         }
         self.restore_failed_message();
@@ -1097,7 +1091,6 @@ impl CraftApp {
     /// the destination the person is waiting on.
     fn picture_check_finished(&mut self, target: &PictureTarget, refused: bool) {
         if let PictureTarget::Attach(Some(identity)) = target {
-            let root = identity.root();
             let key = ProjectKey::from(identity);
             if let Some(left) = self.pending_attach_checks.get_mut(&key) {
                 *left = left.saturating_sub(1);
@@ -1105,12 +1098,12 @@ impl CraftApp {
                     self.pending_attach_checks.remove(&key);
                 }
             }
-            let waiting = self.send_after_checks.get(root).is_some_and(|project| project == identity);
+            let waiting = self.send_after_checks.contains(&key);
             let checking = self.pending_attach_checks.get(&key).is_some_and(|left| *left > 0);
             if refused && waiting {
-                self.send_after_checks.remove(root);
+                self.send_after_checks.remove(&key);
             } else if !refused && !checking && waiting && self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|current| current == identity)) {
-                self.send_after_checks.remove(root);
+                self.send_after_checks.remove(&key);
                 self.send_message();
             }
         }
@@ -3028,7 +3021,7 @@ impl CraftApp {
             Err(error) => return self.toast(error.message, true),
         };
         if self.pending_attach_checks.get(&ProjectKey::from(identity)).is_some_and(|left| *left > 0) {
-            self.send_after_checks.insert(identity.root().to_path_buf(), identity.clone());
+            self.send_after_checks.insert(ProjectKey::from(identity));
             return;
         }
         // A picture still being pasted goes with the message: it's sent once the picture is in.
@@ -6145,7 +6138,7 @@ mod tests {
         app.state.project_input = "For A".into();
         app.send_message();
         assert_eq!(app.state.project_input, "For A", "the message waits for its noncanonical project's picture check");
-        assert!(app.send_after_checks.contains_key(identity.root()));
+        assert!(app.send_after_checks.contains(&ProjectKey::from(&identity)));
         let checked = wait_for_job(&mut app, job);
 
         app.open_workspace(b.clone());
@@ -6154,7 +6147,7 @@ mod tests {
         assert_eq!(app.state.project_input, "", "B sends without waiting for A's check");
         assert_eq!(runs.started(), std::slice::from_ref(&b_root), "B is accepted while A's attachment check is still pending");
         app.handle_done(checked);
-        assert!(app.send_after_checks.contains_key(identity.root()), "A's Send is kept");
+        assert!(app.send_after_checks.contains(&ProjectKey::from(&identity)), "A's Send is kept");
         assert_eq!(app.state.unsent.get(&a.root).unwrap().1, [pic], "the checked picture joins the draft under the original UI path");
         assert!(app.state.project_attachments.is_empty(), "B's box is untouched");
 
@@ -6175,22 +6168,120 @@ mod tests {
         app.runs.stop_all();
     }
 
+    #[test]
+    fn deferred_sends_survive_reopening_each_generation_at_the_same_path() {
+        for defer_replacement in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("project");
+            let parked_a = directory.path().join("parked-alpha");
+            let parked_b = directory.path().join("parked-beta");
+            let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+            let a_identity = a.identity().unwrap().clone();
+            let a_picture = directory.path().join("alpha.png");
+            let b_picture = directory.path().join("beta.png");
+            std::fs::write(&a_picture, b"alpha picture").unwrap();
+            std::fs::write(&b_picture, b"beta picture").unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            app.settings.build.parallel = 2;
+            app.open_workspace(a.clone());
+            settle_conversation(&mut app);
+            let a_job = app.jobs.next_id();
+            app.attach(vec![a_picture]);
+            app.state.project_input = "Alpha's waiting message".into();
+            app.send_message();
+            let a_checked = wait_for_job(&mut app, a_job);
+
+            std::fs::rename(&root, &parked_a).unwrap();
+            let b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+            let b_identity = b.identity().unwrap().clone();
+            assert_ne!(a_identity, b_identity);
+            app.open_workspace(b.clone());
+            settle_conversation(&mut app);
+            assert!(app.state.project_input.is_empty(), "the replacement does not adopt Alpha's pending message");
+            app.state.project_input = "Beta's own message".into();
+            let b_checked = if defer_replacement {
+                let job = app.jobs.next_id();
+                app.attach(vec![b_picture]);
+                app.send_message();
+                Some(wait_for_job(&mut app, job))
+            } else {
+                None
+            };
+            assert!(runs.started().is_empty(), "neither pending send starts in a different generation");
+
+            // Restore the actual original directory before handling its completed worker.
+            // Beta is still displayed, so the picture and pending Send wait for Alpha to open.
+            std::fs::rename(&root, &parked_b).unwrap();
+            std::fs::rename(&parked_a, &root).unwrap();
+            app.handle_done(a_checked);
+            assert_eq!(app.state.project_input, "Beta's own message", "Alpha's check cannot consume Beta's draft or pending Send");
+            assert!(app.state.project_attachments.is_empty(), "Alpha's picture does not enter Beta's prompt");
+            assert!(runs.started().is_empty());
+            app.open_workspace(a.clone());
+            assert!(app.state.project_input.is_empty(), "reopening Alpha releases its original deferred Send");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while runs.started().is_empty() && std::time::Instant::now() < deadline {
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(runs.started().len(), 1, "Alpha's message starts once after its own check");
+            assert!(app.runs.get_for_project(&a_identity).is_some());
+            assert_eq!(
+                app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text().starts_with("Alpha's waiting message"))).count(),
+                1,
+                "only Alpha's original text is sent"
+            );
+            assert_eq!(std::fs::read(root.join("attachments/picture-1.png")).unwrap(), b"alpha picture");
+            settle_conversation(&mut app);
+
+            std::fs::rename(&root, &parked_a).unwrap();
+            std::fs::rename(&parked_b, &root).unwrap();
+            if let Some(checked) = b_checked {
+                app.handle_done(checked);
+            }
+            app.open_workspace(b.clone());
+            if defer_replacement {
+                assert!(app.state.project_input.is_empty(), "Beta retains its own deferred Send independently of Alpha");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while runs.started().len() < 2 && std::time::Instant::now() < deadline {
+                    app.take_finished_jobs();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!(runs.started().len(), 2, "each generation starts only its own message once");
+                assert!(app.runs.get_for_project(&b_identity).is_some());
+                assert_eq!(
+                    app.state.feed.iter().filter(|item| matches!(item, FeedItem::User(user) if user.text().starts_with("Beta's own message"))).count(),
+                    1,
+                    "Beta sends its own text once"
+                );
+                assert_eq!(std::fs::read(root.join("attachments/picture-1.png")).unwrap(), b"beta picture");
+            } else {
+                assert_eq!(app.state.project_input, "Beta's own message", "opening Beta never turns its unsent draft into Alpha's Send");
+                assert_eq!(runs.started().len(), 1);
+                assert!(!root.join("attachments").exists());
+            }
+            assert_eq!(std::fs::read(parked_a.join("attachments/picture-1.png")).unwrap(), b"alpha picture");
+            app.runs.stop_all();
+        }
+    }
+
     /// A refused picture clears Send's wait and leaves the message in the box.
     #[test]
     fn a_refused_picture_clears_the_waiting_send() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let identity = ws.identity().unwrap().clone();
-        let root = identity.root().to_path_buf();
+        let key = ProjectKey::from(&identity);
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.open_workspace(ws);
         app.state.screen = Screen::Project;
         app.pending_attach_checks.insert(ProjectKey::from(&identity), 1);
         app.state.project_input = "Like this".into();
         app.send_message();
-        assert!(app.send_after_checks.contains_key(&root));
+        assert!(app.send_after_checks.contains(&key));
         app.pictures_checked(Vec::new(), Some("big.png".into()), PictureTarget::Attach(Some(identity)));
-        assert!(!app.send_after_checks.contains_key(&root));
+        assert!(!app.send_after_checks.contains(&key));
         assert_eq!(app.state.project_input, "Like this");
         assert!(app.state.project_attachments.is_empty());
     }

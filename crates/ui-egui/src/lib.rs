@@ -709,7 +709,7 @@ pub struct CraftApp {
     restored_project_drafts: Vec<SavedProjectDraft>,
     pending_make_checks: usize,
     /// Projects whose Send is waiting for their own picture checks to finish.
-    send_after_checks: std::collections::BTreeMap<PathBuf, craft_anything_engine::workspace::ProjectIdentity>,
+    send_after_checks: std::collections::HashSet<ProjectKey>,
     /// Failed sends wait for their original project's empty prompt box, without replacing a
     /// newer draft or being restored into a replacement project at the same path.
     failed_messages: Vec<project::FailedMessage>,
