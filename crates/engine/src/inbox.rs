@@ -470,6 +470,29 @@ impl Inbox {
         Ok(())
     }
 
+    /// The kind of a request still in the inbox, or `None` once it has ended (taken by the build,
+    /// or withdrawn): answering it then says why. A request that can't be read is an error.
+    pub fn request_kind(&self, id: &str) -> Result<Option<RequestKind>, ToolError> {
+        self.check_read()?;
+        let path = self.path(id, "request")?;
+        if self.request_withdrawn(id)? {
+            return Ok(None);
+        }
+        let bytes = match craft_anything_platform::fs::read_file_capped(&path, MAX_REQUEST_BYTES) {
+            Ok(bytes) => bytes,
+            // Ended between the two looks.
+            Err(error) if error.code == ErrorCode::NotFound && matches!(self.request_withdrawn(id), Ok(true)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.check_read()?;
+        // Withdrawn between the two looks: a withdrawal leaves the file empty.
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let request: Request = serde_json::from_slice(&bytes).map_err(|_| ToolError::new(ErrorCode::GarbledOutput, "This question could not be read."))?;
+        Ok(Some(request.kind))
+    }
+
     /// Requests without an answer yet, oldest first. Unreadable files are skipped.
     pub fn pending(&self) -> Vec<Request> {
         if self.check_read().is_err() {
@@ -1056,6 +1079,7 @@ mod tests {
         let inbox = Inbox::for_project(&ws, &nested);
         let original = inbox.post(RequestKind::Question, "Keep this request?", "", vec![], true, None).unwrap();
         assert_eq!(inbox.pending()[0].id, original);
+        assert_eq!(inbox.request_kind(&original).unwrap(), Some(RequestKind::Question));
 
         let elsewhere = Inbox::new(directory.path().join("elsewhere"));
         let other = elsewhere.post(RequestKind::Question, "Another project's request", "", vec![], true, None).unwrap();
@@ -1064,6 +1088,7 @@ mod tests {
         std::fs::create_dir(ws.checks_dir()).unwrap();
         std::os::unix::fs::symlink(elsewhere.dir(), &nested).unwrap();
         assert!(inbox.pending().is_empty(), "a linked inbox must not show another directory's request");
+        assert!(inbox.request_kind(&other).is_err(), "an approval check must not read another directory's request");
         assert!(inbox.answer(&other, &Answer::default()).is_err());
         assert_eq!(elsewhere.pending()[0].id, other, "the other request is untouched");
         let standalone = Inbox::new(&nested);
@@ -1073,9 +1098,11 @@ mod tests {
         std::fs::remove_dir(ws.checks_dir()).unwrap();
         std::os::unix::fs::symlink(&saved, ws.checks_dir()).unwrap();
         assert!(inbox.pending().is_empty(), "linked ancestors are refused as well as the inbox itself");
+        assert!(inbox.request_kind(&original).is_err(), "an approval check must also refuse a linked ancestor");
         std::fs::remove_file(ws.checks_dir()).unwrap();
         std::fs::rename(&saved, ws.checks_dir()).unwrap();
         assert_eq!(inbox.pending()[0].id, original, "restoring the ordinary directory keeps its request readable");
+        assert_eq!(inbox.request_kind(&original).unwrap(), Some(RequestKind::Question));
     }
 
     #[test]

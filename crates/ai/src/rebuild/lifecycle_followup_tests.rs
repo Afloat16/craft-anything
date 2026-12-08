@@ -996,7 +996,7 @@ fn refused_api_submissions_preserve_notes_until_send_or_retry_is_accepted() {
             })
             .unwrap();
         worker.converse_turn(&mut ws, &mut accepted, &added.prompt, retry, false).unwrap();
-        assert_eq!(requests.try_recv().unwrap(), (!retry).then(|| added.prompt.clone()));
+        assert_eq!(requests.try_recv().unwrap().0, (!retry).then(|| added.prompt.clone()));
         drop(added);
         assert!(run.take_notes().is_empty(), "an accepted send or retry consumes its prepared batch");
         assert!(notes::take_left(&notes::notes_dir(&ws.inbox_dir()), true).is_empty(), "an accepted send or retry cannot replay after restarting");
@@ -1226,7 +1226,7 @@ fn carried_notes_survive_a_real_workers_preflight_or_first_submission_refusal() 
                     })
                     .unwrap();
                 worker.converse_turn(&mut ws, &mut accepted, &added.prompt, false, false).unwrap();
-                assert_eq!(requests.try_recv().unwrap(), Some(added.prompt.clone()));
+                assert_eq!(requests.try_recv().unwrap().0, Some(added.prompt.clone()));
                 drop(added);
                 assert!(restarted.waiting().is_empty());
                 assert!(notes::recover(&note_dir, &[]).unwrap().0.is_empty(), "acceptance consumes the durable retained payload");
@@ -1260,12 +1260,12 @@ fn an_extractor_turn_does_not_accept_the_carried_builder_request() {
     };
     output.send(done()).unwrap();
     worker.converse(&mut ws, &mut agent, "Only extract the original's files").unwrap();
-    assert_eq!(requests.try_recv().unwrap().as_deref(), Some("Only extract the original's files"));
+    assert_eq!(requests.try_recv().unwrap().0.as_deref(), Some("Only extract the original's files"));
     assert!(worker.carried_notes.is_some());
     assert!(notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.prompt.json")).is_file());
     output.send(done()).unwrap();
     worker.converse_turn(&mut ws, &mut agent, &carried.note.text, false, false).unwrap();
-    assert_eq!(requests.try_recv().unwrap(), Some(carried.note.text));
+    assert_eq!(requests.try_recv().unwrap().0, Some(carried.note.text));
     assert!(worker.carried_notes.is_none());
     assert!(notes::recover(&notes::notes_dir(&ws.inbox_dir()), &[]).unwrap().0.is_empty());
 }
@@ -2058,7 +2058,7 @@ fn a_restarted_return_keeps_the_original_undated_identity_until_acceptance() {
     };
     output.send(done()).unwrap();
     worker.converse_turn(&mut ws, &mut agent, &original.note.text, false, false).unwrap();
-    assert_eq!(sent.try_recv().unwrap().as_deref(), Some(original.note.text.as_str()));
+    assert_eq!(sent.try_recv().unwrap().0.as_deref(), Some(original.note.text.as_str()));
     let error = worker.give_back_taken(&ws, ToolError::new(ErrorCode::ProgramFailed, "The accepted conversation was lost."));
     assert!(!error.message.contains("could not be saved"));
     drop(worker);
@@ -2076,7 +2076,7 @@ fn a_restarted_return_keeps_the_original_undated_identity_until_acceptance() {
     assert_eq!(prepared["returned"], serde_json::to_value(&original).unwrap(), "restaging retains the confirmed return's original identity");
     output.send(done()).unwrap();
     next_worker.converse_turn(&mut ws, &mut agent, &added.prompt, false, false).unwrap();
-    assert_eq!(sent.try_recv().unwrap().unwrap().matches(&original.note.text).count(), 1);
+    assert_eq!(sent.try_recv().unwrap().0.unwrap().matches(&original.note.text).count(), 1);
     drop(added);
     drop(next_worker);
     drop(next);
@@ -2207,7 +2207,7 @@ fn a_second_saved_request_cannot_replay_a_workers_accepted_carried_note() {
             })
             .unwrap();
         worker.converse_turn(&mut ws, &mut agent, &carried.note.text, false, false).unwrap();
-        assert_eq!(requests.try_recv().unwrap().as_deref(), Some(carried.note.text.as_str()));
+        assert_eq!(requests.try_recv().unwrap().0.as_deref(), Some(carried.note.text.as_str()));
         assert!(run.waiting().is_empty());
         drop(worker);
         drop(run);

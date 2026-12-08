@@ -1281,6 +1281,25 @@ impl Workspace {
 
     /// Change person-owned fields while a compound operation holds its exclusive reservation.
     pub fn set_person_reserved(&mut self, guard: &ProjectGuard, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
+        self.try_set_person_reserved(guard, |manifest| {
+            f(manifest);
+            Ok(())
+        })
+    }
+
+    /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
+    /// the change (nothing is written then). A check of what may change belongs here, not on an
+    /// earlier read: the person may have saved since. A project file that can't be read now is an
+    /// error here, so `f` never decides on this copy's older values.
+    pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        if self.is_read_only() {
+            return Err(lifecycle::newer_project(self.manifest.version));
+        }
+        let guard = self.reserve_exclusive()?;
+        self.try_set_person_reserved(&guard, f)
+    }
+
+    fn try_set_person_reserved(&mut self, guard: &ProjectGuard, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
         if self.is_read_only() {
             return Err(lifecycle::newer_project(self.manifest.version));
         }
@@ -1290,7 +1309,7 @@ impl Workspace {
         if manifest.version > MANIFEST_VERSION {
             return Err(lifecycle::newer_project(manifest.version));
         }
-        f(&mut manifest);
+        f(&mut manifest)?;
         self.write_manifest(&manifest, guard)?;
         self.manifest = manifest;
         Ok(())
@@ -2752,43 +2771,78 @@ mod tests {
         expected.builder = Some("Chosen builder".into());
         assert_eq!(Workspace::open(&run.root).unwrap().manifest, expected, "stale settings must keep the latest build and session");
         assert_eq!(person.manifest, expected);
+
+        // A check made while saving sees what the person saved since, and a refusal writes nothing.
+        Workspace::open(&run.root).unwrap().set_person(|m| m.asset_budget_usd = 1.0).unwrap();
+        let before_refusal = run.manifest.clone();
+        let saved_before_refusal = std::fs::read(run.root.join(MANIFEST)).unwrap();
+        let seen = std::cell::Cell::new(f64::NAN);
+        let refused = run.try_set_person(|m| {
+            seen.set(m.asset_budget_usd);
+            m.asset_budget_usd = 50.0;
+            m.name = "Refused name".into();
+            Err(ToolError::invalid("refused"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(seen.get(), 1.0, "the check must see the latest budget");
+        assert_eq!(run.manifest, before_refusal, "a refusal must not publish the proposed edit in memory");
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), saved_before_refusal, "a refusal must leave the saved manifest untouched");
+        // With the project file unreadable there is nothing current to check against: no decision, no write.
+        let unreadable = b"not a project file";
+        std::fs::write(run.root.join(MANIFEST), unreadable).unwrap();
+        let asked = std::cell::Cell::new(false);
+        let outcome = run.try_set_person(|_| {
+            asked.set(true);
+            Ok(())
+        });
+        assert!(outcome.is_err() && !asked.get());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), unreadable);
     }
 
     #[test]
     fn a_failed_person_edit_keeps_memory_and_external_manifest_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), "Original name", "Keep my settings", TargetRef::None).unwrap();
-        let before = ws.manifest.clone();
-        let path = ws.root.join(MANIFEST);
-        let mut other = Workspace::open(&ws.root).unwrap();
-        other.set_person(|manifest| manifest.builder = Some("The other window's builder".into())).unwrap();
-        let latest = other.manifest;
-        let latest_bytes = std::fs::read(&path).unwrap();
-        let mut replacement = latest.clone();
-        replacement.generation = Some(lifecycle::generation().unwrap());
-        let replacement_bytes = serde_json::to_vec_pretty(&replacement).unwrap();
+        for fallible in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(dir.path(), "Original name", "Keep my settings", TargetRef::None).unwrap();
+            let before = ws.manifest.clone();
+            let path = ws.root.join(MANIFEST);
+            let mut other = Workspace::open(&ws.root).unwrap();
+            other.set_person(|manifest| manifest.builder = Some("The other window's builder".into())).unwrap();
+            let latest = other.manifest;
+            let latest_bytes = std::fs::read(&path).unwrap();
+            let mut replacement = latest.clone();
+            replacement.generation = Some(lifecycle::generation().unwrap());
+            let replacement_bytes = serde_json::to_vec_pretty(&replacement).unwrap();
 
-        let error = ws
-            .set_person(|manifest| {
+            let edit = |manifest: &mut Manifest| {
                 manifest.name = "Unsaved name".into();
                 manifest.builder = Some("Unsaved builder".into());
                 // Change the real file after the edit was prepared. The final guard must
                 // refuse this incarnation change on every platform, including privileged runners.
                 std::fs::write(&path, &replacement_bytes).unwrap();
-            })
+            };
+            let error = if fallible {
+                ws.try_set_person(|manifest| {
+                    edit(manifest);
+                    Ok(())
+                })
+            } else {
+                ws.set_person(edit)
+            }
             .unwrap_err();
-        assert_eq!(error.code, ErrorCode::FileChanged);
-        assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes, "a failed edit must leave the replacement on disk unchanged");
-        assert_eq!(ws.manifest, before, "a failed edit must not publish unsaved values in memory");
+            assert_eq!(error.code, ErrorCode::FileChanged);
+            assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes, "a failed edit must leave the replacement on disk unchanged");
+            assert_eq!(ws.manifest, before, "a failed edit must not publish unsaved values in memory");
 
-        // Once the original incarnation is restored, retry from its latest saved fields,
-        // not from the stale memory retained after the refusal.
-        std::fs::write(&path, latest_bytes).unwrap();
-        ws.rename("Saved name").unwrap();
-        let mut expected = latest;
-        expected.name = "Saved name".into();
-        assert_eq!(Workspace::open(&ws.root).unwrap().manifest, expected);
-        assert_eq!(ws.manifest, expected);
+            // Once the original incarnation is restored, retry from its latest saved fields,
+            // not from the stale memory retained after the refusal.
+            std::fs::write(&path, latest_bytes).unwrap();
+            ws.rename("Saved name").unwrap();
+            let mut expected = latest;
+            expected.name = "Saved name".into();
+            assert_eq!(Workspace::open(&ws.root).unwrap().manifest, expected);
+            assert_eq!(ws.manifest, expected);
+        }
     }
 
     #[test]
