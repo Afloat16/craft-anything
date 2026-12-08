@@ -1250,8 +1250,10 @@ pub(crate) mod tests {
     use crate::model::TurnResult;
     use std::collections::VecDeque;
 
+    type WorkerRequest = (Option<String>, Duration);
+
     /// The real submission boundary, with the worker's mailbox controlled by the test.
-    pub(crate) fn mailbox_conversation() -> (ApiConversation, Receiver<(Option<String>, Duration)>, Sender<AgentEvent>) {
+    pub(crate) fn mailbox_conversation() -> (ApiConversation, Receiver<WorkerRequest>, Sender<AgentEvent>) {
         let (to_worker, requests) = std::sync::mpsc::channel();
         let (output, events) = std::sync::mpsc::channel();
         let conversation = ApiConversation {
