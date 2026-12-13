@@ -378,17 +378,16 @@ mod tests {
             let mut at_start = Updates::default();
             at_start.check_at_start();
             draw(&mut at_start, true, false);
-            let reply = at_start
-                .worker
-                .as_ref()
-                .expect("start check worker")
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("pin check finishes without network");
-            let (tx, rx) = channel();
-            tx.send(reply).expect("receiver");
-            at_start.worker = Some(rx);
-            draw(&mut at_start, true, false);
-            assert!(at_start.message.contains("ArtCraft Launcher"));
+            // The first draw may already have consumed the quick pin refusal.
+            if let Some(worker) = at_start.worker.take() {
+                let reply = worker.recv_timeout(std::time::Duration::from_secs(5)).expect("pin check finishes without network");
+                let (tx, rx) = channel();
+                tx.send(reply).expect("receiver");
+                at_start.worker = Some(rx);
+                draw(&mut at_start, true, false);
+            }
+            assert!(at_start.worker.is_none(), "the pinned startup check has finished");
+            assert!(at_start.message.contains("ArtCraft Launcher"), "pinned startup check result: {:?}", at_start.message);
             assert!(at_start.offered().is_none());
             assert!(!at_start.open, "a check nobody asked for opens no window");
             #[cfg(target_os = "linux")]
