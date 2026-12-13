@@ -1576,7 +1576,7 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     });
     // An unreadable usage record is never shown as nothing billed, and one counted again since it
     // was set aside is a lower bound.
-    match app.usage.get(&ws.root) {
+    match ws.identity().ok().and_then(|project| app.usage.get(&ProjectKey::from(project))) {
         Some(c) if c.unreadable => {
             limit_note(ui, tr("What API keys were billed isn't known: the usage record can't be read."));
         }
