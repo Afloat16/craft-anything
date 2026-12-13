@@ -329,20 +329,7 @@ impl ProjectGuard {
             Handle::from_file(file.try_clone().map_err(|error| ToolError::io(path.display(), error))?).map_err(|error| ToolError::io(path.display(), error))?;
         let mut guard = Self { root: root.to_path_buf(), directory, coordination, _lock: file, record: None, created_inbox, exclusive, ancestors: Vec::new() };
         guard.check_directory()?;
-        let record_path = inbox.join(RECORD);
-        guard.record = match std::fs::symlink_metadata(&record_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => return Err(invalid_reservation(&inbox)),
-            Ok(_) => {
-                let bytes = read_file_capped(&record_path, MAX_RECORD_BYTES)?;
-                let record: Record = serde_json::from_slice(&bytes).map_err(|_| invalid_reservation(&inbox))?;
-                if record.kind != RECORD_KIND || record.version != 1 {
-                    return Err(invalid_reservation(&inbox));
-                }
-                Some(record)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(ToolError::io(record_path.display(), error)),
-        };
+        guard.record = read_record(&inbox)?;
         Ok(guard)
     }
 
@@ -498,6 +485,20 @@ impl ProjectGuard {
         Ok(guard)
     }
 
+    /// Picker inspection never waits for a copy. Only a recognized reservation can be busy;
+    /// an arbitrary personal inbox or lock-name collision remains an unknown folder.
+    pub(super) fn try_terminal_shell(root: &Path) -> Result<Self, ToolError> {
+        let inbox = root.join("inbox");
+        read_record(&inbox)?.ok_or_else(|| invalid_reservation(&inbox))?;
+        let busy = || {
+            Err(ToolError::new(ErrorCode::TimedOut, "Another operation is using this project folder.")
+                .with_remediation("Let its copy, creation or deletion finish, then pick the folder again."))
+        };
+        let guard = Self::open(root, false, Some(&busy), true)?;
+        guard.check_terminal_shell()?;
+        Ok(guard)
+    }
+
     fn check_terminal_shell(&self) -> Result<(), ToolError> {
         let Some(record) = &self.record else { return Err(invalid_reservation(&self.root.join("inbox"))) };
         if record.state != State::Terminal || entry_exists(&self.root.join(MANIFEST))? {
@@ -574,6 +575,23 @@ impl ProjectGuard {
         write_atomic_private(&self.root.join("inbox").join(RECORD), &bytes)?;
         self.record = Some(record);
         Ok(())
+    }
+}
+
+fn read_record(inbox: &Path) -> Result<Option<Record>, ToolError> {
+    let path = inbox.join(RECORD);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(invalid_reservation(inbox)),
+        Ok(_) => {
+            let bytes = read_file_capped(&path, MAX_RECORD_BYTES)?;
+            let record: Record = serde_json::from_slice(&bytes).map_err(|_| invalid_reservation(inbox))?;
+            if record.kind != RECORD_KIND || record.version != 1 {
+                return Err(invalid_reservation(inbox));
+            }
+            Ok(Some(record))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ToolError::io(path.display(), error)),
     }
 }
 

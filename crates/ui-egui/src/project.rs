@@ -582,11 +582,10 @@ impl CraftApp {
 
     pub fn pause(&mut self) {
         let Some(ws) = self.workspace.as_ref() else { return };
-        let key = run_root(ws).to_path_buf();
         let project = ws.identity().ok().map(ProjectKey::from);
         let instance = self.open_run().map(RebuildRun::started);
         let stopped = if self.queue_position().is_some() {
-            self.runs.stop(&key)
+            project.as_ref().map_or(Stopped::Nothing, |project| self.runs.stop_for_project(&project.0))
         } else if let Some(run) = self.open_run().filter(|run| run.is_running()) {
             // RunSet::stop prioritizes a queued request, which may belong to a replacement.
             run.stop();
@@ -900,10 +899,9 @@ impl CraftApp {
                     self.view_dirty = true;
                 }
             }
-            // The run saves its usage at each agent turn and when it ends; read it again then.
-            let attention = shown || open.as_ref().is_none_or(|ws| &ws.root != root);
+            // A different generation can be selected at this same path. The validated owner
+            // still needs its badge and taskbar attention; only its feed uses `shown` above.
             if matches!(e, RunEvent::Ask(_))
-                && attention
                 && let Some(project) = project
             {
                 self.asking.insert(ProjectKey::from(project));
@@ -917,23 +915,22 @@ impl CraftApp {
             {
                 self.start_refused.remove(&ProjectKey::from(project));
             }
-            let mut clock = project.as_ref().map(|project| (project, self.usage.entry(ProjectKey::from(project)).or_default()));
             match e {
                 RunEvent::Finished { .. } => {
                     projects_changed = true;
                     if let Some(project) = project {
                         self.asking.remove(&ProjectKey::from(project));
                     }
-                    if let Some((project, clock)) = clock.as_mut() {
-                        read_project_clock(clock, project, Some(false));
+                    if let Some(project) = project {
+                        refresh_project_clock(self, project, false);
                     }
                     if !*from_queue {
                         finished.push((root.clone(), project.clone(), *run_started));
                     }
                 }
                 RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) => {
-                    if let Some((project, clock)) = clock.as_mut() {
-                        read_project_clock(clock, project, Some(true));
+                    if let Some(project) = project {
+                        refresh_project_clock(self, project, true);
                     }
                     if let Some(project) = project {
                         // Only the TurnUsage that came with this turn can identify its saved
@@ -968,10 +965,10 @@ impl CraftApp {
                 RunEvent::UsageSaved { .. } => {}
                 // A run's first event is its first step: the clock starts there.
                 _ => {
-                    if let Some((project, clock)) = clock
-                        && !clock.working()
+                    if let Some(project) = project
+                        && self.usage.get(&ProjectKey::from(project)).is_none_or(|clock| !clock.working())
                     {
-                        read_project_clock(clock, project, Some(true));
+                        refresh_project_clock(self, project, true);
                     }
                 }
             }
@@ -1126,10 +1123,15 @@ impl CraftApp {
             }
             return;
         }
-        let Some((project, root)) = self.project_draft_roots.get(identity.root()) else { return };
-        if project != identity {
+        let registered = self.project_draft_roots.get(identity.root()).filter(|(project, _)| project == identity);
+        let Some((_, root)) = registered else {
+            // The first picture can finish after an empty composer was replaced. It still
+            // needs a draft of its own even though there was no text to save on the switch.
+            if !files.is_empty() {
+                self.restored_project_drafts.push(crate::SavedProjectDraft::capture(identity.root().to_path_buf(), Some(identity), String::new(), files));
+            }
             return;
-        }
+        };
         let saved = self.state.unsent.entry(root.clone()).or_default();
         for f in files {
             if !saved.1.contains(&f) {
@@ -1802,8 +1804,8 @@ const SIDE_BESIDE: f32 = 860.0;
 /// The least the feed keeps when a tall composer needs the room: a few lines, still scrollable.
 const MIN_FEED_HEIGHT: f32 = 80.0;
 
-/// Read only the captured owner's record. A late event still stops its own clock, but cannot
-/// import a replacement project's usage through a reused path or a changed alias.
+/// Read a captured owner's record with lifecycle checks before and after the snapshot. A late
+/// event still stops its own clock when the current path no longer matches that owner.
 fn read_project_clock(clock: &mut crate::usage::ProjectClock, project: &ProjectIdentity, working: Option<bool>) -> bool {
     if project.check_read(project.root()).is_err() {
         clock.since = None;
@@ -1828,6 +1830,22 @@ fn cache_project_clock(app: &mut CraftApp, project: &ProjectIdentity) {
         let mut clock = crate::usage::ProjectClock::default();
         if read_project_clock(&mut clock, project, Some(false)) {
             entry.insert(clock);
+        }
+    }
+}
+
+/// An event cannot turn a failed first read into an initialized, empty cache entry. Existing
+/// clocks still see completion, even when the manifest cannot currently be read.
+fn refresh_project_clock(app: &mut CraftApp, project: &ProjectIdentity, working: bool) {
+    match app.usage.entry(ProjectKey::from(project)) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            read_project_clock(entry.get_mut(), project, Some(working));
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let mut clock = crate::usage::ProjectClock::default();
+            if read_project_clock(&mut clock, project, Some(working)) {
+                entry.insert(clock);
+            }
         }
     }
 }
@@ -2367,6 +2385,8 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
         now_words(app, &run.activity_now()).unwrap_or_else(|| tr("More detail"))
     };
     let log = run.activity_log();
+    let started = run.started();
+    let log_available = crate::activity_box::can_open_log(&app.runs, run);
     let mut open_log = false;
     let mut pop_out = false;
     egui::CollapsingHeader::new(RichText::new(title).color(t.text_dim).size(theme::CAPTION)).id_salt("run_details").icon(widgets::disclosure_icon).show(
@@ -2376,15 +2396,15 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
             pop_out = crate::activity_box::inline(ui, run, egui::Id::unique(("run_details", &root)));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("A command's output shows here when it finishes.")).color(t.text_faint).size(theme::CAPTION));
-                open_log = widgets::open_log_button(ui, &log);
+                open_log = ui.add_enabled_ui(log_available, |ui| widgets::open_log_button(ui, &log)).inner;
             });
         },
     );
     if running {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     }
-    if open_log {
-        app.open_log(&log);
+    if open_log && let Some(project) = &project {
+        crate::activity_box::open_run_log(app, project, started);
     }
     if pop_out && let Some(project) = project {
         crate::activity_box::pop_out(app, project, name);
@@ -3359,7 +3379,9 @@ impl CraftApp {
     }
 
     fn keep_failed_message(&mut self, ws: &Workspace, text: String, attachments: Vec<PathBuf>) {
-        if let Ok(project) = ws.identity() {
+        if let Ok(project) = ws.identity()
+            && !self.deleted_projects.contains(&ProjectKey::from(project))
+        {
             self.failed_messages.push(FailedMessage { project: project.clone(), text, attachments });
             self.restore_failed_message();
         }
@@ -3588,11 +3610,14 @@ mod tests {
             }
         }));
         app.runs.start(&app.hub, first.clone(), RunOptions::default()).unwrap();
+        // The first draw can read this owner's usage before its directory is displaced.
+        cache_project_clock(&mut app, first.identity().unwrap());
         // Swap before activity opens its persistent log, including on Windows.
         std::fs::rename(&first.root, directory.path().join("parked-alpha")).unwrap();
         let replacement = Workspace::create_at(&first.root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
         app.runs.start(&app.hub, replacement.clone(), RunOptions::default()).unwrap();
         app.set_workspace(replacement.clone());
+        cache_project_clock(&mut app, replacement.identity().unwrap());
         DisplacedRuns { directory, first, first_alias, replacement, first_runs, replacement_runs, app }
     }
 
@@ -3616,6 +3641,34 @@ mod tests {
         assert!(replacement_runs.finish(&replacement.root));
         app.poll_run();
         assert!(!app.asking.contains(&key), "the matching owner's completion still clears its own badge");
+    }
+
+    #[test]
+    fn a_replacements_question_gets_attention_while_the_displaced_owner_is_selected() {
+        let DisplacedRuns { directory: _directory, first, replacement, replacement_runs, mut app, .. } = displaced_runs(false);
+        app.open_workspace(first.clone());
+        settle_conversation(&mut app);
+        app.attention = false;
+        let inbox = Inbox::for_project(&replacement, replacement.inbox_dir());
+        inbox.post(RequestKind::Question, "Beta needs an answer", "", Vec::new(), true, None).unwrap();
+        let request = inbox.pending().pop().unwrap();
+        assert!(replacement_runs.send(&replacement.root, RunEvent::Ask(request.clone())));
+        app.poll_run();
+        assert_eq!(app.workspace.as_ref().unwrap().identity().unwrap(), first.identity().unwrap());
+        assert!(app.asking.contains(&ProjectKey::from(replacement.identity().unwrap())), "a shared path does not hide the replacement's question");
+        assert!(!app.asking.contains(&ProjectKey::from(first.identity().unwrap())));
+        assert!(app.attention, "the question also requests taskbar attention");
+        let tokens = crate::theme::Tokens::get(&egui::Context::default());
+        assert_eq!(crate::make::status_shown(&app, &replacement, &tokens).0, "Needs you");
+        assert!(!app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request: shown, .. } if shown.id == request.id)));
+        app.open_workspace(replacement);
+        settle_conversation(&mut app);
+        assert_eq!(
+            app.state.feed.iter().filter(|item| matches!(item, FeedItem::Ask { request: shown, .. } if shown.id == request.id)).count(),
+            1,
+            "opening the question's actual owner shows it once"
+        );
+        app.runs.stop_all();
     }
 
     #[test]
@@ -3741,6 +3794,50 @@ mod tests {
     }
 
     #[test]
+    fn a_first_run_event_does_not_cache_a_failed_usage_read() {
+        for (finish, cached) in [(false, false), (true, false), (true, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let ws = Workspace::create(directory.path(), "Notes", "Read the saved usage", TargetRef::None).unwrap();
+            let runs = rebuild::StandIns::new();
+            let mut app = app_with_runs(&runs);
+            app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+            app.set_workspace(ws.clone());
+            let owner = ws.identity().unwrap();
+            let key = ProjectKey::from(owner);
+            craft_anything_engine::workspace::ProjectUsage::update(&ws.root, |usage| {
+                usage.work_ms = 12_000;
+                usage.add_turn(17, 9, Some(0.25), false);
+                usage.api_billed_usd = 0.25;
+            })
+            .unwrap();
+            if cached {
+                assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Working".into() }));
+                app.poll_run();
+                assert!(app.usage[&key].working());
+            }
+            let manifest = ws.root.join(craft_anything_engine::workspace::MANIFEST);
+            let original = std::fs::read(&manifest).unwrap();
+            std::fs::write(&manifest, b"{").unwrap();
+            if finish {
+                assert!(runs.finish(&ws.root));
+            } else {
+                assert!(runs.send(&ws.root, RunEvent::Step { step: Step::Build, text: "Working".into() }));
+            }
+            app.poll_run();
+            if cached {
+                assert!(!app.usage[&key].working(), "a failed final read still stops the previously running clock");
+            } else {
+                assert!(!app.usage.contains_key(&key), "a failed event read cannot initialize an empty clock");
+            }
+            std::fs::write(&manifest, original).unwrap();
+            cache_project_clock(&mut app, owner);
+            assert_eq!(app.usage[&key].api_billed_words(), "$0.25", "the next draw sees the saved charge without another run event");
+            assert_eq!((app.usage[&key].saved.input_tokens, app.usage[&key].saved.output_tokens), (17, 9));
+            app.runs.stop_all();
+        }
+    }
+
+    #[test]
     fn a_failed_queued_request_keeps_its_display_after_its_old_run_is_reclaimed() {
         let DisplacedRuns { directory, first, replacement, first_runs, replacement_runs, mut app, .. } = displaced_runs(true);
         assert!(first_runs.finish(&first.root));
@@ -3796,6 +3893,70 @@ mod tests {
         );
         assert!(app.open_run().unwrap().waiting().is_empty(), "the source acknowledgement does not add or consume successor notes");
         app.runs.stop_all();
+    }
+
+    #[test]
+    fn deletion_discards_its_failed_sends_even_when_a_copy_result_arrives_late() {
+        for completion_after_delete in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let a = Workspace::create(directory.path(), "Alpha", "Delete this project", TargetRef::None).unwrap();
+            let other = Workspace::create(directory.path(), "Other", "Keep this project", TargetRef::None).unwrap();
+            let owner = a.identity().unwrap().clone();
+            let restored = |ws: &Workspace, text: &str| -> crate::SavedProjectDraft {
+                let draft = crate::SavedProjectDraft::capture(ws.root.clone(), Some(ws.identity().unwrap()), text.into(), Vec::new());
+                serde_json::from_str(&serde_json::to_string(&draft).unwrap()).unwrap()
+            };
+            let picture = directory.path().join("alpha.png");
+            std::fs::write(&picture, b"alpha picture").unwrap();
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.open_workspace(a.clone());
+            settle_conversation(&mut app);
+            app.state.project_input = "Alpha's pending send".into();
+            app.state.project_attachments = vec![picture.clone()];
+            let copied = app.jobs.next_id();
+            app.send_message();
+            let copied = wait_for_job(&mut app, copied);
+            assert!(matches!(&copied.result, Ok(Done::Attached { files: Ok(_), .. })), "hold an actual successful copy result until after deletion");
+            app.state.project_input = "Alpha's newer draft".into();
+            app.deliver(a.clone(), "Alpha's earlier failed send".into(), vec![picture], Err("Copy failed.".into()));
+            app.restored_failed_messages.push(restored(&a, "Alpha's restored failed send"));
+            app.open_workspace(other.clone());
+            settle_conversation(&mut app);
+            app.state.project_input = "Other's newer draft".into();
+            app.deliver(other.clone(), "Other's failed send".into(), Vec::new(), Err("Copy failed.".into()));
+            app.restored_failed_messages.push(restored(&other, "Other's restored failed send"));
+
+            let deleted = app.jobs.next_id();
+            app.delete_project(&a.root, &owner);
+            let deleted = wait_for_job(&mut app, deleted);
+            assert!(matches!(&deleted.result, Ok(Done::ProjectDeleted { result: Ok(_), .. })), "the real engine deleted Alpha");
+            let b = Workspace::create_at(&a.root, "Beta", "Keep the replacement", TargetRef::None, None).unwrap();
+            app.open_workspace(b.clone());
+            settle_conversation(&mut app);
+            app.state.project_input = "Beta's newer draft".into();
+            app.deliver(b.clone(), "Beta's failed send".into(), Vec::new(), Err("Copy failed.".into()));
+            if completion_after_delete {
+                app.handle_done(deleted);
+                app.handle_done(copied);
+            } else {
+                app.handle_done(copied);
+                app.handle_done(deleted);
+            }
+            assert_eq!(app.workspace.as_ref().unwrap().identity().unwrap(), b.identity().unwrap());
+            assert_eq!(app.state.project_input, "Beta's newer draft");
+            assert!(!app.failed_messages.iter().any(|message| message.project == owner), "a deleted owner's live recovery is discarded");
+            assert!(!app.restored_failed_messages.iter().any(|message| message.belongs_to(&owner)));
+            assert!(
+                !app.prefs().failed_project_messages.iter().any(|message| message.belongs_to(&owner)),
+                "the next preference save cannot resurrect Alpha's text"
+            );
+            assert!(app.failed_messages.iter().any(|message| &message.project == b.identity().unwrap()), "a replacement keeps its own failure");
+            assert!(
+                app.failed_messages.iter().any(|message| &message.project == other.identity().unwrap()),
+                "switching away from a project does not discard its failure"
+            );
+            assert!(app.restored_failed_messages.iter().any(|message| message.belongs_to(other.identity().unwrap())));
+        }
     }
 
     #[test]
@@ -3858,6 +4019,17 @@ mod tests {
         assert!(
             !harness.query_all_by_label("Only Beta's activity").any(|node| window.contains_rect(node.rect())),
             "the old owner's popout must not resolve the replacement by path"
+        );
+        let old_log = harness.query_all_by_label("Open log").find(|node| window.contains_rect(node.rect())).unwrap();
+        assert!(old_log.accesskit_node().is_disabled(), "Alpha's retained rows cannot open Beta's log at the reused path");
+        let copy = harness.query_all_by_label("Copy these lines").find(|node| window.contains_rect(node.rect())).unwrap();
+        assert!(!copy.accesskit_node().is_disabled(), "the retained activity can still be copied");
+        crate::activity_box::pop_out(harness.state_mut(), replacement.identity().unwrap().clone(), "Beta".into());
+        harness.run_steps(2);
+        let current_window = harness.get_by_label("Beta: build activity").rect();
+        assert!(
+            harness.query_all_by_label("Open log").any(|node| current_window.contains_rect(node.rect()) && !node.accesskit_node().is_disabled()),
+            "the current owner's log remains available"
         );
         harness.state_mut().runs = rebuild::RunSet::new(1);
         harness.run_steps(2);
@@ -7110,6 +7282,49 @@ mod tests {
         );
         assert_eq!(runs.started(), [b_root, identity.root().to_path_buf()], "A starts with its picture after reopening its canonical path");
         app.runs.stop_all();
+    }
+
+    #[test]
+    fn a_checked_first_attachment_keeps_an_empty_displaced_owners_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        let parked_a = directory.path().join("parked-alpha");
+        let parked_b = directory.path().join("parked-beta");
+        let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+        let a_owner = a.identity().unwrap().clone();
+        let picture = directory.path().join("alpha.png");
+        std::fs::write(&picture, b"alpha picture").unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(a.clone());
+        settle_conversation(&mut app);
+        let job = app.jobs.next_id();
+        app.attach(vec![picture.clone()]);
+        let checked = wait_for_job(&mut app, job);
+        assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty());
+
+        std::fs::rename(&root, &parked_a).unwrap();
+        let b = Workspace::create_at(&root, "Beta", "Replacement project", TargetRef::None, None).unwrap();
+        app.open_workspace(b);
+        settle_conversation(&mut app);
+        app.state.project_input = "Beta's own words".into();
+        assert!(!app.restored_project_drafts.iter().any(|draft| draft.belongs_to(&a_owner)), "Alpha had no draft when it was displaced");
+        std::fs::rename(&root, &parked_b).unwrap();
+        std::fs::rename(&parked_a, &root).unwrap();
+        app.handle_done(checked);
+        assert_eq!(app.state.project_input, "Beta's own words");
+        assert!(app.state.project_attachments.is_empty());
+        assert!(!app.pending_attach_checks.contains_key(&ProjectKey::from(&a_owner)));
+        let kept = app.restored_project_drafts.iter().find(|draft| draft.belongs_to(&a_owner)).expect("the first picture creates Alpha's draft");
+        assert!(kept.text.is_empty());
+        assert_eq!(kept.pictures, [picture.clone()]);
+
+        app.open_workspace(a);
+        settle_conversation(&mut app);
+        assert!(app.state.project_input.is_empty());
+        assert_eq!(app.state.project_attachments, [picture]);
+        assert!(!app.restored_project_drafts.iter().any(|draft| draft.belongs_to(&a_owner)), "the attachment-only draft is restored once");
+        assert!(runs.started().is_empty(), "checking a picture alone does not send a message");
     }
 
     #[test]

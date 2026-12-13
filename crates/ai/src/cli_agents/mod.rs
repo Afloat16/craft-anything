@@ -1195,6 +1195,13 @@ impl CliConversation {
     }
 
     fn send_prompt(&mut self, text: &str, retry: bool, report_refusal: bool) -> Result<(), ToolError> {
+        self.send_prompt_until(text, retry, report_refusal, None)
+    }
+
+    fn send_prompt_until(&mut self, text: &str, retry: bool, report_refusal: bool, cancel: Option<&CancelToken>) -> Result<(), ToolError> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         if self.busy.swap(true, Ordering::SeqCst) {
             let error = ToolError::invalid("Still working on the last message.").with_remediation("Wait for it to finish or press stop.");
             if report_refusal {
@@ -1202,7 +1209,7 @@ impl CliConversation {
             }
             return Err(error);
         }
-        self.stop.reset();
+        self.stop = cancel.cloned().map(Stop::for_tool).unwrap_or_default();
         self.lost.store(false, Ordering::SeqCst);
         self.empty.store(false, Ordering::SeqCst);
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -1411,11 +1418,16 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 // a program updated in place is seen.
                 let mut v = verified.lock().unwrap_or_else(PoisonError::into_inner);
                 if *v != Some(true) {
-                    *v = verify_flags(adapter.process(&program), help, needed);
+                    let cancelled = stop.clone();
+                    *v = verify_flags(adapter.process(&program).cancel_when(move || cancelled.is_stopped()), help, needed);
                 }
                 *v
             }
         };
+        if stop.is_stopped() {
+            let _ = tx.send(AgentEvent::Status { text: "Stopped.".into() });
+            return nothing_done(&name);
+        }
         let ok = checked == Some(true);
         if !ok && adapter.plain_fallback() {
             let _ = tx.send(AgentEvent::Status {
@@ -1870,6 +1882,10 @@ impl Conversation for CliConversation {
         self.send_prompt(text, true, false)
     }
 
+    fn try_retry_until(&mut self, text: &str, cancel: &CancelToken) -> Result<(), ToolError> {
+        self.send_prompt_until(text, true, false, Some(cancel))
+    }
+
     fn last_failure(&self) -> Option<TurnFailure> {
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1898,6 +1914,10 @@ impl Conversation for CliConversation {
 
     fn try_send(&mut self, text: &str) -> Result<(), ToolError> {
         self.send_prompt(text, false, false)
+    }
+
+    fn try_send_until(&mut self, text: &str, cancel: &CancelToken) -> Result<(), ToolError> {
+        self.send_prompt_until(text, false, false, Some(cancel))
     }
 
     fn poll(&mut self) -> Vec<AgentEvent> {
@@ -2069,8 +2089,66 @@ mod tests {
     }
 
     #[test]
+    fn checked_cli_preflight_observes_the_builds_cancellation_before_acceptance() {
+        struct WaitingHelp(PathBuf);
+        impl AgentAdapter for WaitingHelp {
+            fn ids(&self) -> &'static [&'static str] {
+                &["checked-help-fixture"]
+            }
+            fn args(&self, _: &ArgsCx) -> Vec<String> {
+                Vec::new()
+            }
+            fn required_flags(&self) -> (&'static [&'static str], &'static [&'static str]) {
+                (&[], &["fixture-required-flag"])
+            }
+            fn process(&self, _: &str) -> Process {
+                Process::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "cli_agents::tests::checked_cli_submission_child", "--nocapture"])
+                    .env("CRAFT_CHECKED_CLI_CHILD", &self.0)
+            }
+        }
+        for retry in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = BackendConfig {
+                name: "Fixture".into(),
+                kind: crate::BackendKind::AgentCli,
+                model: "checked-help-fixture".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            };
+            let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(dir.path().to_path_buf()));
+            spec.adapters.register(Arc::new(WaitingHelp(dir.path().to_path_buf())));
+            let mut conversation = CliConversation::new(spec);
+            let cancel = CancelToken::default();
+            let stopping = cancel.clone();
+            let (finished, result) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let answer = if retry { conversation.try_retry_until("request", &stopping) } else { conversation.try_send_until("request", &stopping) };
+                let _ = finished.send((answer, conversation));
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !dir.path().join("started").exists() {
+                assert!(std::time::Instant::now() < until, "the real help process starts before cancellation");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel.cancel();
+            // The helper has not produced help or accepted a prompt. Cancellation must release
+            // the checked caller while that helper is still waiting, before its ten-second cap.
+            let answer = result.recv_timeout(Duration::from_secs(5));
+            std::fs::write(dir.path().join("release"), b"release on either result").unwrap();
+            worker.join().unwrap();
+            let (answer, mut conversation) = answer.expect("Pause interrupts checked preflight without waiting for help");
+            assert_eq!(answer.unwrap_err().code, ErrorCode::Cancelled);
+            assert!(!conversation.is_busy());
+            assert!(conversation.poll().is_empty(), "a cancelled local refusal must not leave events for the next turn");
+        }
+    }
+
+    #[test]
     fn checked_cli_submission_child() {
         let Some(root) = std::env::var_os("CRAFT_CHECKED_CLI_CHILD").map(PathBuf::from) else { return };
+        std::fs::write(root.join("started"), b"child is running").unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while !root.join("release").exists() {
             assert!(std::time::Instant::now() < until, "the accepted child is released by its caller");

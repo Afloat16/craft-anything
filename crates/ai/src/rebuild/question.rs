@@ -144,7 +144,7 @@ pub fn ask(
             let conv = crate::agent::ApiConversation::start_with(
                 host,
                 vec![slot],
-                LoopConfig { prices: cfg.prices.clone(), project, ..LoopConfig::default() },
+                LoopConfig { prices: cfg.prices.clone(), project, project_identity: Some(ws.identity()?.clone()), ..LoopConfig::default() },
                 toolsets,
             )?;
             (Box::new(conv), AnsweredFrom::TheFiles, None)

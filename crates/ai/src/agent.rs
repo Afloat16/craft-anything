@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 /// Byte budget for one tool result sent to the model.
@@ -31,6 +31,73 @@ pub const BUILDER_MAX_TURNS: u32 = 400;
 
 /// Said when the spending limit holds a request back (R5.3); the build then asks or stops.
 const HELD_BACK: &str = "The builder's next request wasn't sent: it could pass this project's spending limit, or what it would be held against isn't known.";
+
+/// Only the newest snapshot for a path and owner may finish a deferred save. A later
+/// conversation can supersede a closed one's pending write without cancelling another owner's.
+/// Weak entries are reclaimed when their last writer has finished.
+static TRANSCRIPT_WRITES: Mutex<BTreeMap<std::path::PathBuf, Vec<TranscriptWrite>>> = Mutex::new(BTreeMap::new());
+
+struct TranscriptWrite {
+    project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    current: Weak<()>,
+}
+
+fn keep_transcript(
+    path: std::path::PathBuf,
+    history: Vec<Msg>,
+    deep: bool,
+    project: Option<craft_anything_engine::workspace::ProjectIdentity>,
+) -> Result<Option<std::thread::JoinHandle<()>>, ToolError> {
+    let ticket = Arc::new(());
+    {
+        let mut writes = TRANSCRIPT_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        writes.retain(|_, writers| {
+            writers.retain(|writer| writer.current.strong_count() != 0);
+            !writers.is_empty()
+        });
+        let writers = writes.entry(path.clone()).or_default();
+        writers.retain(|writer| writer.project != project);
+        writers.push(TranscriptWrite { project: project.clone(), current: Arc::downgrade(&ticket) });
+    }
+    let description = path.display().to_string();
+    let save = move || {
+        let current = |writes: &BTreeMap<std::path::PathBuf, Vec<TranscriptWrite>>| {
+            writes
+                .get(&path)
+                .and_then(|writers| writers.iter().find(|writer| writer.project == project))
+                .and_then(|writer| writer.current.upgrade())
+                .is_some_and(|writer| Arc::ptr_eq(&writer, &ticket))
+        };
+        if !current(&TRANSCRIPT_WRITES.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return Ok(());
+        }
+        let _project = project.as_ref().map(|identity| identity.reserve()).transpose()?;
+        // Keep publication ordered with a newer snapshot's registration, not just with the
+        // other deferred workers. Never wait for the project while holding this short lock.
+        let writes = TRANSCRIPT_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        if current(&writes) { context::save(&path, &history, deep) } else { Ok(()) }
+    };
+    match save() {
+        Ok(()) => Ok(None),
+        Err(error) if error.code == ErrorCode::TimedOut => std::thread::Builder::new()
+            .name("conversation-save".into())
+            .spawn(move || {
+                loop {
+                    match save() {
+                        Ok(()) => break,
+                        Err(error) if error.code == ErrorCode::TimedOut => continue,
+                        Err(error) => {
+                            log::warn!("couldn't keep the deferred conversation in {description}: {}", error.message);
+                            break;
+                        }
+                    }
+                }
+            })
+            .map(Some)
+            .map_err(|error| ToolError::internal(format!("Couldn't retain the pending conversation save: {error}"))),
+        Err(error) => Err(error),
+    }
+}
 
 /// The build tool whose result says whether the command succeeded (`succeeded`, typed).
 const BUILD_COMMAND_TOOL: &str = "build_command_run";
@@ -724,10 +791,7 @@ impl AgentLoop {
     /// Keep the conversation in its transcript file, when it has one.
     fn save_transcript(&self) {
         if let Some(p) = &self.cfg.transcript {
-            let saved = (|| {
-                let _project = self.cfg.project_identity.as_ref().map(|project| project.reserve()).transpose()?;
-                context::save(p, &self.history, self.cfg.deep)
-            })();
+            let saved = keep_transcript(p.clone(), self.history.clone(), self.cfg.deep, self.cfg.project_identity.clone());
             if let Err(e) = saved {
                 log::warn!("couldn't keep the conversation in {}: {}", p.display(), e.message);
             }
@@ -1767,6 +1831,57 @@ pub(crate) mod tests {
         notes::hand_over(&dir, 8, "add a footer", None).unwrap();
         assert_eq!(run(None).len(), 1);
         assert!(!notes::was_read(&dir, 8));
+    }
+
+    #[test]
+    fn deferred_transcripts_keep_the_latest_turn_after_the_conversation_closes() {
+        use craft_anything_engine::workspace::{TargetRef, Workspace};
+        let directory = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_at(directory.path(), "Kept", "Keep these turns", TargetRef::None, None).unwrap();
+        let path = ws.transcript_path();
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let turns = VecDeque::from([
+            turn(vec![Block::Text { text: "first answer".into() }], StopReason::EndTurn),
+            turn(vec![Block::Text { text: "second answer".into() }], StopReason::EndTurn),
+        ]);
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(Scripted { turns, seen: Arc::default() }),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut conversation = ApiConversation::start(
+            host,
+            vec![slot],
+            LoopConfig { transcript: Some(path.clone()), project_identity: Some(ws.identity().unwrap().clone()), deep: false, ..LoopConfig::default() },
+        )
+        .unwrap();
+        let copying = ws.reserve_exclusive().unwrap();
+        for request in ["first request", "second request"] {
+            conversation.send(request);
+            drain_until_done(&mut conversation, |_, _| {});
+        }
+        assert!(!path.exists(), "neither pending snapshot can write through the copy reservation");
+        drop(conversation);
+        drop(copying);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let kept = loop {
+            if let Some(history) = context::load(&path, false)
+                && history.last().is_some_and(|message| message.text() == "second answer")
+            {
+                break history;
+            }
+            assert!(std::time::Instant::now() < until, "closing the conversation must not discard its latest pending transcript");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let words: Vec<_> = kept.iter().map(Msg::text).collect();
+        for expected in ["first request", "first answer", "second request", "second answer"] {
+            assert!(words.iter().any(|word| word == expected), "missing {expected:?}: {words:?}");
+        }
+        assert!(context::load(&path, true).is_none(), "deferred publication retains the conversation's mode");
     }
 
     #[test]

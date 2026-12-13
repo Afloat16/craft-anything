@@ -67,7 +67,7 @@ fn usage_retains_a_busy_turn_once_and_never_replays_it_into_a_replacement() {
     let pending = worker.usage.as_ref().unwrap().pending.clone();
     assert!(pending.used_anything(), "the reported sample waits for the source reservation");
     drop(copy);
-    worker.finish_usage();
+    worker.finish_usage().unwrap();
     let saved = ProjectUsage::read(&ws.root).known().unwrap();
     assert_eq!((saved.input_tokens, saved.output_tokens), (17, 9));
     assert_eq!((saved.cost_usd, saved.api_billed_usd, saved.priced, saved.tokens_incomplete), (0.5, 0.5, true, true));
@@ -82,8 +82,91 @@ fn usage_retains_a_busy_turn_once_and_never_replays_it_into_a_replacement() {
     drop(copy);
     ws.clone().delete().unwrap();
     let replacement = Workspace::create_at(&ws.root, "Replacement", "Keep it", TargetRef::None, None).unwrap();
-    worker.finish_usage();
+    assert_eq!(worker.finish_usage().unwrap_err().code, ErrorCode::FileChanged);
     assert!(!replacement.root.join(craft_anything_engine::workspace::USAGE_FILE).exists());
+}
+
+#[test]
+fn final_usage_failure_is_visible_without_acknowledging_or_charging_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock::new(ws.identity().unwrap().clone()));
+    worker.usage.as_mut().unwrap().record(Some(&AgentEvent::TurnDone {
+        backend: "fixture".into(),
+        input_tokens: 17,
+        output_tokens: 9,
+        tokens_unknown: false,
+        cost_usd: Some(0.5),
+        cost_is_estimate: false,
+    }));
+    let (tx, events) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    worker.emit(RunEvent::Agent(AgentEvent::Error { message: "An earlier provider error".into(), remediation: None, log: None }));
+    ws.clone().delete().unwrap();
+    let replacement = Workspace::create_at(&ws.root, "Replacement", "Keep it", TargetRef::None, None).unwrap();
+    let (ok, message) = worker.finish_records(true, "The builder finished.".into());
+    assert!(!ok && message.contains("final usage could not be saved") && message.contains("saved totals may be incomplete"), "{message}");
+    worker.emit(RunEvent::Finished { ok, message, paused: false });
+    assert!(
+        matches!(worker.feed.lock().unwrap().items().last(), Some(feed::FeedItem::Error { message, .. }) if message.contains("final usage could not be saved")),
+        "an earlier adapter error cannot hide the final storage warning in the visible feed"
+    );
+    assert!(worker.usage.as_ref().unwrap().pending.used_anything(), "a rejected save cannot be acknowledged as durable");
+    assert!(!events.try_iter().any(|event| matches!(event, RunEvent::UsageSaved { .. })));
+    assert!(!replacement.root.join(craft_anything_engine::workspace::USAGE_FILE).exists());
+}
+
+#[test]
+fn a_completed_turn_waits_for_its_checkpoint_but_cancellation_ends_retries() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Completed turn", "Build it", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let stop = worker.stop.clone();
+        let (tx, events) = std::sync::mpsc::channel();
+        worker.tx = tx;
+        ws.manifest.last_reply = "The completed builder reply".into();
+        ws.manifest.awaiting_check = true;
+        let copy = ws.reserve_exclusive().unwrap();
+        let (ws, result) = std::thread::scope(|scope| {
+            let thread = scope.spawn(move || {
+                let result = worker.save_completed_turn(&mut ws);
+                (ws, result)
+            });
+            let waiting = events.recv_timeout(Duration::from_secs(10));
+            if cancel {
+                stop.cancel();
+            }
+            drop(copy);
+            assert!(matches!(waiting, Ok(RunEvent::Step { step: Step::Build, text }) if text.contains("builder finished its turn")));
+            thread.join().unwrap()
+        });
+        if cancel {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        } else {
+            result.unwrap();
+            let saved = Workspace::open(&ws.root).unwrap();
+            assert!(saved.manifest.awaiting_check);
+            assert_eq!(saved.manifest.last_reply, "The completed builder reply");
+        }
+        assert!(ws.manifest.awaiting_check, "the finished turn remains in its original in-memory checkpoint");
+    }
+}
+
+#[test]
+fn a_blank_note_creates_neither_a_waiting_prompt_nor_a_durable_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "Blank note", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let id = run.add_note(" \t\n".into(), " \t\n".into(), Vec::new());
+    assert!(run.waiting().is_empty());
+    let folder = notes::notes_dir(&ws.inbox_dir());
+    for suffix in ["json", "prompt.json", "sending.json", "read.json"] {
+        assert!(!folder.join(format!("{id}.{suffix}")).exists());
+    }
+    let mut worker = notes_worker(&ws, &run);
+    assert!(worker.added(&mut ws.clone(), false, true).unwrap().is_none());
 }
 
 #[test]
@@ -105,7 +188,7 @@ fn stopping_a_busy_usage_flush_ends_its_wait_without_acknowledging_the_sample() 
     let pending = std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         scope.spawn(move || {
-            worker.finish_usage();
+            assert_eq!(worker.finish_usage().unwrap_err().code, ErrorCode::TimedOut);
             let _ = tx.send(worker.usage.unwrap().pending);
         });
         let pending = rx.recv_timeout(Duration::from_secs(10));
@@ -159,7 +242,7 @@ fn deferred_usage_keeps_unreported_costs_held_and_retires_only_reported_costs() 
     worker.record_usage(None);
     assert_eq!(ledger::reserved(&ws.root), Some(0.625));
     worker.record_usage(Some(&turn(Some(0.125))));
-    worker.finish_usage();
+    worker.finish_usage().unwrap();
     assert_eq!(ledger::reserved(&ws.root), Some(0.5));
     let saved = ProjectUsage::read(&ws.root).known().unwrap();
     assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (51, 27, 0.375));
@@ -173,7 +256,7 @@ fn deferred_usage_keeps_unreported_costs_held_and_retires_only_reported_costs() 
     worker.record_usage(Some(&turn(Some(0.25))));
     drop(copy);
     worker.gate = None;
-    worker.finish_usage();
+    worker.finish_usage().unwrap();
     assert_eq!(ledger::reserved(&ws.root), Some(0.5));
     let saved = ProjectUsage::read(&ws.root).known().unwrap();
     assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (68, 36, 0.625));
@@ -186,7 +269,7 @@ fn deferred_usage_keeps_unreported_costs_held_and_retires_only_reported_costs() 
     worker.gate = Some(Arc::clone(&gate));
     worker.record_usage(Some(&turn(Some(0.125))));
     drop(copy);
-    worker.finish_usage();
+    worker.finish_usage().unwrap();
     assert_eq!(ledger::reserved(&ws.root), Some(0.5));
     let saved = ProjectUsage::read(&ws.root).known().unwrap();
     assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (85, 45, 0.75));
@@ -679,13 +762,29 @@ fn a_refused_fresh_session_returns_the_lost_sessions_notes_once() {
             false
         }
     }
-    for empty_first in [false, true] {
+    for (empty_first, busy_fresh_cap) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(dir.path(), "Fresh session", "Build it", TargetRef::None).unwrap();
         std::fs::create_dir_all(ws.app_dir()).unwrap();
         let run = bare_run(&ws);
         let id = run.add_note("Keep this unreceived request".into(), "Keep the request".into(), Vec::new());
         let mut worker = notes_worker(&ws, &run);
+        let held: Arc<Mutex<Option<craft_anything_engine::workspace::ProjectGuard>>> = Arc::default();
+        if busy_fresh_cap {
+            worker.spend.cap = Some(Arc::new(AtomicU64::new(crate::cli_agents::NO_SPENDING_CAP)));
+            worker.spend.agent_on_key = true;
+            worker.gate = Some(ledger::SpendGate::for_project(ws.identity().unwrap()));
+            let held = Arc::clone(&held);
+            let feed = Arc::clone(&worker.feed);
+            let identity = ws.identity().unwrap().clone();
+            let first = AtomicBool::new(true);
+            worker.wake = Wake::new(move || {
+                let fresh = matches!(feed.lock().unwrap().items().last(), Some(feed::FeedItem::Step { text, .. }) if text.contains("Starting a new one"));
+                if fresh && first.swap(false, Ordering::SeqCst) {
+                    *held.lock().unwrap() = Some(identity.reserve_exclusive().unwrap());
+                }
+            });
+        }
         let (tx, events) = std::sync::mpsc::channel();
         worker.tx = tx;
         let added = worker.added(&mut ws, false, true).unwrap().unwrap();
@@ -693,8 +792,16 @@ fn a_refused_fresh_session_returns_the_lost_sessions_notes_once() {
         let error = worker
             .builder_turn(&mut ws, &mut agent, &added.prompt, false, Some("Fresh project context".into()), &mut AppFingerprintCache::default())
             .unwrap_err();
-        assert_eq!(error.message, "The fresh worker could not start.");
-        assert_eq!(agent.attempts, 2 + usize::from(empty_first));
+        if busy_fresh_cap {
+            assert_eq!(error.code, ErrorCode::TimedOut);
+            assert!(error.message.contains("could not be saved for a restart"));
+            assert_eq!(agent.attempts, 1, "the fresh cap failed before a new adapter accepted the old notes");
+            drop(held.lock().unwrap().take());
+            assert!(worker.finish_note_returns().unwrap(), "completion retries the confirmed return after the copy releases its owner");
+        } else {
+            assert_eq!(error.message, "The fresh worker could not start.");
+            assert_eq!(agent.attempts, 2 + usize::from(empty_first));
+        }
         drop(added);
         assert_eq!(run.waiting().iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
         let again = worker.added(&mut ws, false, true).unwrap().unwrap();
@@ -707,6 +814,55 @@ fn a_refused_fresh_session_returns_the_lost_sessions_notes_once() {
             "a refused fresh submission does not duplicate delivery on resend"
         );
     }
+}
+
+#[test]
+fn pause_completion_retries_confirmed_returns_after_its_status_waits_for_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Paused return", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let id = run.add_note("Keep these unreceived instructions".into(), "Original request".into(), Vec::new());
+    let folder = notes::notes_dir(&ws.inbox_dir());
+    assert_eq!(notes::claim(&folder).len(), 1);
+    let mut worker = notes_worker(&ws, &run);
+    worker.relay_read_notes(&mut ws).unwrap();
+    let copy = ws.reserve_exclusive().unwrap();
+    let error = worker.give_back_taken(&ws, ToolError::cancelled());
+    assert!(error.message.contains("could not be saved for a restart"));
+    worker.stop.cancel();
+    let (tx, events) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    let (ok, message, paused) = std::thread::scope(|scope| {
+        let thread = scope.spawn(move || {
+            let (ok, message, paused) = run_outcome_reporting(Ok(Err(error)), &mut ws, |event| worker.emit(event));
+            let (ok, message) = worker.finish_records(ok, message);
+            (ok, message, paused)
+        });
+        let waiting = events.recv_timeout(Duration::from_secs(10));
+        drop(copy);
+        assert!(matches!(waiting, Ok(RunEvent::Step { text, .. }) if text.contains("before saving the paused status")));
+        thread.join().unwrap()
+    });
+    assert!(!ok && paused && message.contains("returned instructions have now been saved"), "{message}");
+    assert!(run.returned_notes.lock().unwrap().pending.is_empty());
+    drop(run);
+    let (waiting, read) = notes::recover(&folder, &[]).unwrap();
+    assert!(read.is_empty(), "the old hook receipt is retired only after the return is saved");
+    assert_eq!(waiting.iter().map(|note| note.id).collect::<Vec<_>>(), [id]);
+    assert!(waiting[0].delivered, "completion does not add another feed delivery on restart");
+}
+
+#[test]
+fn completion_cannot_claim_an_unmatched_return_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "Missing return payload", "Build it", TargetRef::None).unwrap();
+    let run = bare_run(&ws);
+    let mut worker = notes_worker(&ws, &run);
+    worker.returned_notes.lock().unwrap().pending.insert(7, notes::ReturnProgress::default());
+    let (ok, message) = worker.finish_records(true, "The builder finished.".into());
+    assert!(!ok && message.contains("returned instructions could not be saved"), "{message}");
+    assert!(!message.contains("have now been saved"));
+    assert!(worker.returned_notes.lock().unwrap().pending.contains_key(&7), "a missing payload cannot release the unresolved ownership record");
 }
 
 #[test]

@@ -485,12 +485,13 @@ pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
 /// feed uses this; [`save`] starts from the caller's snapshot. When no feed file exists yet, it
 /// starts from the conversation rebuilt from the project, so the manifest history is kept.
 pub fn append(ws: &Workspace, item: FeedItem) -> Result<(), ToolError> {
-    if !ws.root.is_dir() {
-        return Err(ToolError::new(ErrorCode::FileError, "The project's folder isn't available, so its conversation wasn't saved."));
-    }
+    let project = ws.reserve()?;
     // The rebuilt history is only the fallback for a project with no feed file yet. Under the
     // lock an existing feed always wins, so a save that landed meanwhile is never overwritten.
-    let fallback = load_for_write(ws).items;
+    let fallback = load_for_write_reserved(ws, &project);
+    if let Some(error) = fallback.not_loaded {
+        return Err(error);
+    }
     let _guard = lock_feed(&ws.root)?;
     let path = ws.root.join(FEED_FILE);
     let mut items = match read_previous(&path)? {
@@ -501,7 +502,7 @@ pub fn append(ws: &Workspace, item: FeedItem) -> Result<(), ToolError> {
                     .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
             }
         },
-        None => fallback,
+        None => fallback.items,
     };
     items.push(item);
     let saved = Saved { version: FEED_VERSION, items };
@@ -817,6 +818,21 @@ mod tests {
         let saved = load(&ws);
         assert!(saved.iter().any(|item| matches!(item, FeedItem::User(UserItem::Text(text)) if text == "Keep the history")), "{saved:?}");
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
+    }
+
+    #[test]
+    fn a_late_approval_notice_does_not_revive_a_deleted_project() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Old", "Keep the conversation", TargetRef::None).unwrap();
+        ws.clone().delete().unwrap();
+        note_approval_not_saved(&ws, &ToolError::new(ErrorCode::TimedOut, "busy"));
+        assert!(!ws.root.join(FEED_FILE).exists());
+        assert!(!ws.root.join(FEED_LOCK).exists());
+        let replacement = Workspace::create_at(&ws.root, "New", "A different conversation", TargetRef::None, None).unwrap();
+        note_approval_not_saved(&replacement, &ToolError::new(ErrorCode::TimedOut, "busy"));
+        let saved = std::fs::read(replacement.root.join(FEED_FILE)).unwrap();
+        note_approval_not_saved(&ws, &ToolError::new(ErrorCode::TimedOut, "old notice"));
+        assert_eq!(std::fs::read(replacement.root.join(FEED_FILE)).unwrap(), saved);
     }
 
     #[test]

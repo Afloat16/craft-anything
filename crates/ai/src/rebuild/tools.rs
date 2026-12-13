@@ -573,6 +573,9 @@ fn rebuild_activity_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
 
 fn rebuild_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: NoteParams = parse_params(params)?;
+    if p.text.trim().is_empty() {
+        return Err(ToolError::invalid("Write a note before sending it to the builder."));
+    }
     let ws = open(&p.project)?;
     let runs = runs(ctx);
     let mut set = runs.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -605,7 +608,7 @@ fn rebuild_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
     let runs = runs(ctx);
     let mut set = runs.0.lock().unwrap_or_else(PoisonError::into_inner);
     refresh(ctx, &mut set);
-    match set.stop(&ws.root) {
+    match set.stop_for_project(ws.identity()?) {
         Stopped::Stopping => Ok(ToolOutput::Value(json!({"stopping": ws.root.display().to_string()}))),
         Stopped::Unqueued => Ok(ToolOutput::Value(json!({"unqueued": ws.root.display().to_string()}))),
         Stopped::Nothing => Err(ToolError::new(ErrorCode::BadInput, "No build is running for this project in this session.")),

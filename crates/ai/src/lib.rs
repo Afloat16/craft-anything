@@ -532,6 +532,12 @@ pub trait Conversation: Send {
         self.send(text);
         Ok(())
     }
+    /// Checked submission with cancellation from the owning build. Native adapters keep this
+    /// token during their local preflight, before a message can be accepted.
+    fn try_send_until(&mut self, text: &str, cancel: &CancelToken) -> Result<(), ToolError> {
+        cancel.check()?;
+        self.try_send(text)
+    }
     /// Retry an interrupted turn. Stateless adapters resend `text`; a conversation that keeps
     /// its own history can continue it without appending the user's message again.
     fn retry(&mut self, text: &str) {
@@ -542,6 +548,11 @@ pub trait Conversation: Send {
     fn try_retry(&mut self, text: &str) -> Result<(), ToolError> {
         let prompt = if self.session_id().is_some() { failure::CONTINUE_TURN } else { text };
         self.try_send(prompt)
+    }
+    /// The cancellation-aware checked retry; history-aware adapters keep their own retry path.
+    fn try_retry_until(&mut self, text: &str, cancel: &CancelToken) -> Result<(), ToolError> {
+        cancel.check()?;
+        self.try_retry(text)
     }
     /// Craft Anything sends the failed request again after `wait`. The live data shows that while the
     /// value is kept.

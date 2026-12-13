@@ -90,6 +90,41 @@ fn a_published_reply_wins_interruption_while_a_copy_holds_the_project() {
 }
 
 #[test]
+fn an_interrupted_published_reply_has_a_bounded_wait_and_keeps_its_recovery_id() {
+    for cancelled in [true, false] {
+        let (_dir, ws, inbox) = workspace();
+        let id = question(&inbox, "Keep this reply?");
+        inbox.answer_recorded(&ws, &id, &reply("Keep these words"), "Keep these words").unwrap();
+        let publication: Vec<_> = ["request", "answer", "delivery"]
+            .into_iter()
+            .map(|kind| {
+                let path = inbox.path(&id, kind).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let copy = ws.reserve_exclusive().unwrap();
+        let (finished, result) = mpsc::channel();
+        let error = std::thread::scope(|scope| {
+            let (inbox, id) = (&inbox, &id);
+            scope.spawn(move || {
+                let _ = finished.send(inbox.try_wait(id, Duration::ZERO, &|| cancelled));
+            });
+            let result = result.recv_timeout(Duration::from_secs(10));
+            drop(copy);
+            result.expect("an interrupted waiter must finish while the project remains busy").unwrap_err()
+        });
+        assert_eq!(error.code, if cancelled { ErrorCode::Cancelled } else { ErrorCode::TimedOut });
+        assert!(error.remediation.as_deref().is_some_and(|text| text.contains(&id) && text.contains("same ID")));
+        for (path, bytes) in publication {
+            assert_eq!(std::fs::read(path).unwrap(), bytes, "recovery keeps every published byte");
+        }
+        assert_eq!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap(), Some(reply("Keep these words")));
+        assert!(inbox.try_wait(&id, Duration::ZERO, &|| false).unwrap().is_none(), "recovery hands out the reply once");
+    }
+}
+
+#[test]
 fn persistence_failure_leaves_the_request_waiting_without_publishing() {
     let (_dir, ws, inbox) = workspace();
     let id = question(&inbox, "Which colour?");

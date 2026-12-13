@@ -99,9 +99,12 @@ fn a_late_builder_request_does_not_recreate_or_write_into_another_project() {
     use craft_anything_engine::workspace::{MANIFEST, TargetRef, Workspace};
 
     let _alone = one_at_a_time();
-    for (backend, deleted, replaced) in
-        [("Requests-current-build", false, false), ("Requests-deleted-build", true, false), ("Requests-replaced-build", true, true)]
-    {
+    for (backend, deleted, replaced, busy) in [
+        ("Requests-current-build", false, false, false),
+        ("Requests-deleted-build", true, false, false),
+        ("Requests-replaced-build", true, true, false),
+        ("Requests-busy-build", false, false, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("build");
         let original = Workspace::create_at(&root, "Original", "Build a website", TargetRef::None, None).unwrap();
@@ -116,7 +119,12 @@ fn a_late_builder_request_does_not_recreate_or_write_into_another_project() {
             }
         }
         let manifest = (!deleted || replaced).then(|| std::fs::read(root.join(MANIFEST)).unwrap());
+        let copying = busy.then(|| original.reserve_exclusive().unwrap());
         request.finish(&Ok::<(), ToolError>(()));
+        if busy {
+            assert!(!journal::journal_dir(&root).exists(), "the pending journal must respect the copy reservation");
+        }
+        drop(copying);
         assert!(live_of(backend).iter().any(|record| record.retry && record.result == RequestResult::Success), "the request is still visible in memory");
         if let Some(saved) = manifest {
             assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), saved);
@@ -127,7 +135,15 @@ fn a_late_builder_request_does_not_recreate_or_write_into_another_project() {
             // delete deliberately retains its terminal inbox shell; it must gain no journal.
             assert!(!journal::journal_dir(&root).exists(), "a late request must not recreate a journal or write into the replacement");
         } else {
-            let recorded = craft_anything_engine::ai_requests::read(&root, &journal::days(&root), || Ok(())).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let recorded = loop {
+                let recorded = craft_anything_engine::ai_requests::read(&root, &journal::days(&root), || Ok(())).unwrap();
+                if !busy || !recorded.requests.is_empty() {
+                    break recorded;
+                }
+                assert!(std::time::Instant::now() < until, "a completed request is retained until its original project is writable");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
             assert_eq!(recorded.requests.len(), 1, "a current build keeps its request record");
             assert_eq!(recorded.requests[0].backend, backend);
         }

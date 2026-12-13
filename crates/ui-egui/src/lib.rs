@@ -735,6 +735,8 @@ pub struct CraftApp {
     /// newer draft or being restored into a replacement project at the same path.
     failed_messages: Vec<project::FailedMessage>,
     restored_failed_messages: Vec<SavedProjectDraft>,
+    /// Successful deletions in this window, so an outstanding send cannot restore their drafts.
+    deleted_projects: std::collections::HashSet<ProjectKey>,
     /// The Make draft Start was pressed for, while its picture checks finish.
     start_after_pictures: Option<state::MakeDraft>,
     /// Each project's building time and AI use, every build together (read from its usage.json).
@@ -953,6 +955,7 @@ impl CraftApp {
             send_after_checks: Default::default(),
             failed_messages: Vec::new(),
             restored_failed_messages: Vec::new(),
+            deleted_projects: Default::default(),
             start_after_pictures: None,
             usage: Default::default(),
             session_usage: Default::default(),

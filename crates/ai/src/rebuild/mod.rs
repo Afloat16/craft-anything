@@ -38,6 +38,15 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+type BeforeOfferedSpending = Box<dyn FnOnce()>;
+#[cfg(test)]
+std::thread_local! {
+    /// The real limits-card regression changes the file only after answer consumption and
+    /// immediately before its save. Thread locality keeps parallel workers independent.
+    static BEFORE_OFFERED_SPENDING: std::cell::RefCell<Option<BeforeOfferedSpending>> = const { std::cell::RefCell::new(None) };
+}
+
 pub mod activity;
 mod brief;
 mod check;
@@ -574,7 +583,7 @@ impl RebuildRun {
                 // before Finished can let the controller inspect this run's waiting notes.
                 drop(ctx.carried_notes.take());
                 let (ok, message, paused) = run_outcome_reporting(result, &mut ws, |event| ctx.emit(event));
-                ctx.finish_usage();
+                let (ok, message) = ctx.finish_records(ok, message);
                 // The CLI can exit as soon as it sees completion: release the helper while its
                 // supervisor threads are still available to stop it.
                 drop(awake);
@@ -636,6 +645,11 @@ impl RebuildRun {
     }
 
     fn add_waiting_note(&self, mut note: Note, delivered: bool, origin: Option<notes::Carried>) -> Result<(), ToolError> {
+        // An empty prompt has no instructions to hand over. Do not leave an ignored durable
+        // slot that a new process could otherwise try to reuse for its first real request.
+        if note.text.trim().is_empty() {
+            return Ok(());
+        }
         let mut file_text = note.text.clone();
         if !note.text.trim().is_empty() {
             // A note already waiting carries what it carries; this one adds only what's new.
@@ -1297,8 +1311,8 @@ impl Worker {
     /// Completion can let the CLI exit. Finish a deferred sample before publishing it, unless
     /// stopped while the project is busy. Each reservation waits at most two seconds; stopping
     /// or dropping the run ends retries without writing the sample into a replacement project.
-    fn finish_usage(&mut self) {
-        let Some(clock) = self.usage.as_mut() else { return };
+    fn finish_usage(&mut self) -> Result<(), ToolError> {
+        let Some(clock) = self.usage.as_mut() else { return Ok(()) };
         clock.retain_external_bill(self.spend.unsaved_billed_usd);
         clock.record(None);
         loop {
@@ -1306,14 +1320,73 @@ impl Worker {
                 Ok(attempt) => {
                     self.spend.unsaved_billed_usd = 0.0;
                     self.emit(RunEvent::UsageSaved { attempt });
-                    return;
+                    return Ok(());
                 }
                 Err(error) if error.code == ErrorCode::TimedOut && !self.stop.is_cancelled() => continue,
                 Err(error) => {
                     self.spend.unsaved_billed_usd = clock.pending.api_billed_usd;
                     log::warn!("Couldn't finish saving the project's usage in {}: {}", clock.identity.root().display(), error.message);
-                    return;
+                    return Err(error);
                 }
+            }
+        }
+    }
+
+    /// Pausing can finish its status save after a copy has released this owner. Give the
+    /// confirmed note returns one more bounded attempt before completion releases the run.
+    fn finish_note_returns(&self) -> Result<bool, ToolError> {
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = !self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner).pending.is_empty();
+        retry_confirmed_returns(&self.inbox, &notes, &self.returned_notes)?;
+        if !self.returned_notes.lock().unwrap_or_else(PoisonError::into_inner).pending.is_empty() {
+            return Err(ToolError::internal("Some returned instructions are still missing their recoverable payload and could not be confirmed as saved."));
+        }
+        Ok(pending)
+    }
+
+    fn finish_records(&mut self, mut ok: bool, mut message: String) -> (bool, String) {
+        let mut save_failed = false;
+        match self.finish_note_returns() {
+            Ok(true) => message.push_str(" The returned instructions have now been saved for a restart."),
+            Ok(false) => {}
+            Err(error) => {
+                ok = false;
+                save_failed = true;
+                message = format!("{message} The returned instructions could not be saved for a restart: {}", error.for_people());
+            }
+        }
+        if let Err(error) = self.finish_usage() {
+            ok = false;
+            save_failed = true;
+            message = format!("{message} The final usage could not be saved: {} The project's saved totals may be incomplete.", error.for_people());
+        }
+        if save_failed {
+            // Finished deduplicates a failure already shown by the adapter. Publish this
+            // new storage failure explicitly so that earlier error cannot hide it in the UI.
+            self.emit(RunEvent::Agent(AgentEvent::Error { message: message.clone(), remediation: None, log: None }));
+        }
+        (ok, message)
+    }
+
+    /// A completed turn must reach its original project's checkpoint before checking it.
+    /// Busy copies may delay that save; cancellation still ends retries and changed owners
+    /// are refused instead of writing the turn into a replacement project.
+    fn save_completed_turn(&self, ws: &mut Workspace) -> Result<(), ToolError> {
+        let mut reported = false;
+        loop {
+            self.stop.check()?;
+            match ws.save() {
+                Err(error) if error.code == ErrorCode::TimedOut => {
+                    if !reported {
+                        self.emit(RunEvent::Step {
+                            step: Step::Build,
+                            text: "The builder finished its turn. Waiting for the other project operation before saving it and running its checks…".into(),
+                        });
+                        reported = true;
+                    }
+                }
+                Ok(()) => return self.stop.check(),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1368,15 +1441,20 @@ impl Worker {
     /// a run in that session does. Not its inbox: none of this run's tools ask there, and a run
     /// working in the app's session beside it would post its questions to this project (#943).
     fn attach(&self, ws: &Workspace) -> Result<(), ToolError> {
+        if let Some(app) = self.engine.app() {
+            let mut session = app.session();
+            let _project = ws.reserve()?;
+            let dir = ws.investigation_dir();
+            let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
+            session.open_project(project)?;
+            session.bind_project_owner(ws.identity()?);
+        }
+        // Tools already hold their session before reserving a project. Attachment follows
+        // that same order, including the app's session beside this run's private session.
+        let mut s = self.engine.session();
         let _project = ws.reserve()?;
         let dir = ws.investigation_dir();
         let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
-        if let Some(app) = self.engine.app() {
-            let mut session = app.session();
-            session.open_project(project.clone())?;
-            session.bind_project_owner(ws.identity()?);
-        }
-        let mut s = self.engine.session();
         s.open_project(project)?;
         s.bind_project_owner(ws.identity()?);
         s.ext.insert(Arc::new(InboxDir::for_project(ws)));
@@ -1839,7 +1917,7 @@ impl Worker {
                     ws.manifest.toolchain = None;
                 }
                 ws.manifest.awaiting_check = true;
-                ws.save()?;
+                self.save_completed_turn(ws)?;
                 // Keep the finished turn before scanning: a cancellation during the scan
                 // must not make Try again repeat work that only needs its checks.
                 // A consumed note starts another attempt, but its record I/O must not
@@ -2249,8 +2327,7 @@ impl Worker {
         // The gate reserves its original project itself. Without one, the ledger read can
         // create its lock, so it also needs the workspace's captured authority.
         let _project = self.gate.is_none().then(|| ws.reserve()).transpose()?;
-        self.spend.set_cap(&ws.root, self.gate.as_ref());
-        Ok(())
+        self.spend.set_cap(&ws.root, self.gate.as_ref())
     }
 
     fn used_spending(&self, ws: &Workspace) -> Result<Option<spending::Spend>, ToolError> {
@@ -2471,6 +2548,10 @@ impl Worker {
     /// with none. One the person set while the card waited is theirs, and stays; a project file
     /// that can't be read now stops the build with nothing written.
     fn set_offered_spending(&mut self, ws: &mut Workspace, limit: Option<f64>) -> Result<(), ToolError> {
+        #[cfg(test)]
+        if let Some(before) = BEFORE_OFFERED_SPENDING.with(|callback| callback.borrow_mut().take()) {
+            before();
+        }
         ws.try_set_person(|m| {
             if m.build_budget_usd.is_none() {
                 m.build_budget_usd = limit;
@@ -2560,7 +2641,7 @@ impl Worker {
                     let additional: Vec<_> =
                         self.taken_in_turn.iter().filter(|note| !self.carried_in_prompt.iter().any(|carried| carried.matches_note(note))).cloned().collect();
                     prompt = f + &taken_prompt(&additional);
-                    self.refresh_agent_cap(ws)?;
+                    self.refresh_agent_cap(ws).map_err(|error| self.give_back_taken(ws, error))?;
                     retry = false;
                     restarting_lost = true;
                 }
@@ -2675,7 +2756,7 @@ impl Worker {
                     }
                     begun.push(note.id);
                 }
-                let submitted = if retry { agent.try_retry(text) } else { agent.try_send(text) };
+                let submitted = if retry { agent.try_retry_until(text, &self.stop) } else { agent.try_send_until(text, &self.stop) };
                 if let Err(error) = submitted {
                     return Err(refuse_prompts(&dir, &begun, error));
                 }
@@ -2695,7 +2776,7 @@ impl Worker {
                 }
                 failed.map_or(Ok(()), Err)
             } else {
-                let result = if retry { agent.try_retry(text) } else { agent.try_send(text) };
+                let result = if retry { agent.try_retry_until(text, &self.stop) } else { agent.try_send_until(text, &self.stop) };
                 accepted = result.is_ok();
                 result
             }

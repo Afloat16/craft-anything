@@ -391,21 +391,13 @@ impl SpendGate {
     /// Hold what is left of the limit, less `unsaved` (billed but not in usage.json), for a coding
     /// agent's next turn, which is given it as its cap: another build of the project then sees only
     /// what isn't held. Read and held under the lock, so two can't both be given the same money.
-    /// `None`: the project has no limit. What can't be read leaves nothing; under a cent nothing is
-    /// held. The ticket is settled at what the turn reports it cost.
-    pub(super) fn hold_rest(self: &Arc<Self>, unsaved: f64) -> Option<(f64, Option<HoldTicket>)> {
-        let identity = match self.project() {
-            Ok(identity) => identity,
-            Err(_) => return Some((0.0, None)),
-        };
-        let _project = match identity.reserve() {
-            Ok(guard) => guard,
-            Err(_) => return Some((0.0, None)),
-        };
-        let limit = match identity.workspace() {
-            Ok(ws) => ws.manifest.build_budget()?,
-            Err(_) => return Some((0.0, None)),
-        };
+    /// `None`: the project has no limit. Under a cent nothing is held. A busy or changed
+    /// project is an error, not a zero cap that could outlive the operation blocking this read.
+    /// The ticket is settled at what the turn reports it cost.
+    pub(super) fn hold_rest(self: &Arc<Self>, unsaved: f64) -> Result<Option<(f64, Option<HoldTicket>)>, ToolError> {
+        let identity = self.project()?;
+        let _project = identity.reserve()?;
+        let Some(limit) = identity.workspace()?.manifest.build_budget() else { return Ok(None) };
         let id = format!("{}-{}", self.owner, craft_anything_engine::inbox::next_counter());
         let rest = change(&self.root, |ledger| {
             let billed = ProjectUsage::read(&self.root).known()?.api_billed_usd;
@@ -420,14 +412,10 @@ impl SpendGate {
                 ledger.holds.push(hold);
             }
             Some(rest)
-        });
+        })?;
         match rest {
-            Ok(Some(rest)) if rest >= 0.01 => Some((rest, Some(HoldTicket { gate: Arc::clone(self), id, worst: rest, settled: false }))),
-            Ok(_) => Some((0.0, None)),
-            Err(e) => {
-                log::warn!("The spending ledger couldn't be changed: {}", e.message);
-                Some((0.0, None))
-            }
+            Some(rest) if rest >= 0.01 => Ok(Some((rest, Some(HoldTicket { gate: Arc::clone(self), id, worst: rest, settled: false })))),
+            _ => Ok(Some((0.0, None))),
         }
     }
 
@@ -729,9 +717,8 @@ mod tests {
         ticket.settle(Some(0.5));
         assert!(million(&gate).is_err(), "a late request cannot spend the replacement's limit");
         assert!(matches!(gate.take_refused(), Some(Spend::ProjectUnreadable)));
-        let (left, ticket) = gate.hold_rest(0.0).unwrap();
-        assert_eq!(left, 0.0);
-        assert!(ticket.is_none());
+        let error = gate.hold_rest(0.0).expect_err("a replaced owner must fail instead of publishing a synthetic zero cap");
+        assert_eq!(error.code, craft_anything_evidence::ErrorCode::FileChanged);
         drop(gate);
         assert!(!root.join(LEDGER_FILE).exists());
         assert!(!root.join(LEDGER_LOCK).exists(), "late settlement and cleanup cannot even create a lock in the replacement");
@@ -765,17 +752,17 @@ mod tests {
         let root = project(dir.path(), Some(5.0), 1.0);
         let (one, two) = (SpendGate::new(&root), SpendGate::new(&root));
         let other = tempfile::tempdir().unwrap();
-        let (unsaved, _held) = SpendGate::new(&project(other.path(), Some(5.0), 1.0)).hold_rest(0.5).unwrap();
+        let (unsaved, _held) = SpendGate::new(&project(other.path(), Some(5.0), 1.0)).hold_rest(0.5).unwrap().unwrap();
         assert!((unsaved - 3.5).abs() < 1e-9, "the limit less what was billed, saved or not: {unsaved}");
-        let (rest, ticket) = one.hold_rest(0.0).unwrap();
+        let (rest, ticket) = one.hold_rest(0.0).unwrap().unwrap();
         assert!((rest - 4.0).abs() < 1e-9, "{rest}");
-        let (second, none) = two.hold_rest(0.0).unwrap();
+        let (second, none) = two.hold_rest(0.0).unwrap().unwrap();
         assert!(second < 0.01 && none.is_none(), "the other build is given nothing: {second}");
         ticket.unwrap().settle(Some(1.0));
         one.recorded_with(true, || ProjectUsage::update(&root, |u| u.add_turn(1, 1, Some(1.0), false))).unwrap();
-        let (after, _) = two.hold_rest(0.0).unwrap();
+        let (after, _) = two.hold_rest(0.0).unwrap().unwrap();
         assert!((after - 3.0).abs() < 1e-9, "only what the turn reported is spent: {after}");
-        assert_eq!(SpendGate::new(&project(tempfile::tempdir().unwrap().path(), None, 1.0)).hold_rest(0.0).map(|(r, _)| r), None, "no limit, no cap");
+        assert_eq!(SpendGate::new(&project(tempfile::tempdir().unwrap().path(), None, 1.0)).hold_rest(0.0).unwrap().map(|(r, _)| r), None, "no limit, no cap");
     }
 
     /// A turn whose usage save failed is both held at its known cost and counted as unsaved: it is
@@ -785,13 +772,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = project(dir.path(), Some(5.0), 0.0);
         let gate = SpendGate::new(&root);
-        let (_, ticket) = gate.hold_rest(0.0).unwrap();
+        let (_, ticket) = gate.hold_rest(0.0).unwrap().unwrap();
         ticket.unwrap().settle(Some(3.0));
         assert!(gate.recorded_with(true, || Err::<(), _>(ToolError::internal("disk full"))).is_err());
-        let (rest, again) = gate.hold_rest(3.0).unwrap();
+        let (rest, again) = gate.hold_rest(3.0).unwrap().unwrap();
         assert!((rest - 2.0).abs() < 1e-9, "the $3 turn is taken off once: {rest}");
         again.unwrap().settle(Some(0.0));
-        let (rest, _) = gate.hold_rest(4.0).unwrap();
+        let (rest, _) = gate.hold_rest(4.0).unwrap().unwrap();
         assert!((rest - 1.0).abs() < 1e-9, "the dollar no hold covers counts too: {rest}");
 
         // A later save can succeed even when the ledger can no longer be read for cleanup.

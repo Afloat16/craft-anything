@@ -339,8 +339,18 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
     if let Some(saved) = &saved
         && has_started(ws, saved)?
     {
-        // A cleanup delayed by copying does not turn a started request back into a queue.
-        // Do not return this old snapshot to a genuinely new explicit request either.
+        // The claim precedes launching the worker. A surviving backup can mean delayed
+        // cleanup or interruption before launch; neither proves that its words were sent.
+        // Preserve the replay barrier, but make an implicit Continue explain the ambiguity.
+        if opts.message.as_deref().is_none_or(|message| message.trim().is_empty()) {
+            return Err(ToolError::new(
+                ErrorCode::FileChanged,
+                "The saved request has an unresolved start claim. Its instructions and receipt have been kept without starting another build.",
+            )
+            .with_remediation("Check the earlier build's conversation and saved request, then send an explicit new message with any instructions still needed.")
+            .with_details(serde_json::json!({"queued_request_already_started": true, "queued_request_start_unconfirmed": true})));
+        }
+        // A genuinely new explicit message does not depend on the old claim or consume it.
         return Ok(None);
     }
     if opts.message.is_none()
@@ -654,7 +664,7 @@ mod tests {
                 let receipt_path = ws.root.join(STARTED).join(format!("{key}.json"));
                 std::fs::write(&receipt_path, &receipt).unwrap();
                 let mut another = RunOptions::default();
-                assert!(restore(&ws, &mut another).unwrap().is_none());
+                assert_eq!(restore(&ws, &mut another).unwrap_err().code, ErrorCode::FileChanged);
                 assert!(another.message.is_none(), "the old start receipt prevents replay after either form of migration");
                 assert_eq!(save(&ws, &restored).unwrap_err().code, ErrorCode::FileChanged);
                 assert_eq!(start::<()>(&ws, Some(&saved), || panic!("an old receipt still owns this exact request")).unwrap_err().code, ErrorCode::FileChanged);
@@ -747,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn continuing_treats_an_already_started_backup_as_absent() {
+    fn continuing_reports_an_unresolved_start_claim_without_replaying_the_backup() {
         let (_dir, ws) = project();
         save(&ws, &request("Already delivered request")).unwrap();
         let original = load(&ws).unwrap().unwrap();
@@ -756,9 +766,14 @@ mod tests {
         let proof = serde_json::to_vec(&StartReceipt { version: 1, snapshot: snapshot(&original).unwrap() }).unwrap();
         std::fs::write(&receipt, &proof).unwrap();
         let mut continued = RunOptions::default();
-        let expected = restore(&ws, &mut continued).unwrap();
-        assert!(expected.is_none() && continued.message.is_none(), "the stale payload must not be restored");
+        let before = std::fs::read(ws.root.join(FILE)).unwrap();
+        let error = restore(&ws, &mut continued).unwrap_err();
+        assert!(error.message.contains("unresolved start claim") && is_replay(&error));
+        assert!(continued.message.is_none(), "the claimed payload must not be restored or silently replaced by a generic Continue");
+        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
         continued.message = Some("A retained note to continue with".into());
+        let expected = restore(&ws, &mut continued).unwrap();
+        assert!(expected.is_none(), "an explicit new request does not need to reuse the unconfirmed claim");
         save_continued(&ws, &continued, expected.as_ref()).unwrap();
         assert_eq!(load(&ws).unwrap().unwrap().message, "A retained note to continue with");
         assert_eq!(std::fs::read(&receipt).unwrap(), proof, "the old acceptance remains durable");
@@ -855,7 +870,8 @@ mod tests {
         assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before, "the copy held off cleanup after the starter succeeded");
         drop(copy);
         let mut restored = RunOptions::default();
-        assert!(restore(&ws, &mut restored).unwrap().is_none());
+        let error = restore(&ws, &mut restored).unwrap_err();
+        assert!(error.message.contains("unresolved start claim"), "delayed cleanup is indistinguishable from interruption before launch");
         assert!(restored.message.is_none(), "a residual backup is not a second queued request");
         assert_eq!(start::<()>(&ws, Some(&saved), || panic!("the stale reader cannot start twice")).unwrap_err().code, ErrorCode::FileChanged);
         let mut fresh = request("A genuinely new explicit request");
@@ -922,14 +938,17 @@ mod tests {
             assert_eq!(error.code, ErrorCode::ProgramFailed);
             assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
             let mut next = RunOptions::default();
-            let restored = restore(&ws, &mut next).unwrap();
+            let restored = restore(&ws, &mut next);
             if blocked {
                 assert!(error.message.contains("start marker could not be removed"), "{}", error.message);
                 assert!(error.remediation.as_deref().unwrap().contains("start receipt"));
-                assert!(restored.is_none() && next.message.is_none(), "an uncertain rollback remains fail-closed");
+                assert!(
+                    restored.unwrap_err().message.contains("unresolved start claim") && next.message.is_none(),
+                    "an uncertain rollback remains visible and fail-closed"
+                );
             } else {
                 assert_eq!(error.message, "The starter refused this request.");
-                assert_eq!(restored, Some(saved.clone()));
+                assert_eq!(restored.unwrap(), Some(saved.clone()));
                 assert_eq!(next.message.as_deref(), Some("Keep the refused start"));
                 start(&ws, Some(&saved), || Ok(())).unwrap();
             }

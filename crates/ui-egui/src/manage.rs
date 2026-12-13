@@ -61,6 +61,7 @@ impl CraftApp {
             }
             _ => {
                 if let Some(project) = deleted {
+                    self.deleted_projects.insert(crate::ProjectKey::from(project));
                     if self.workspace.as_ref().is_some_and(|ws| ws.identity().is_ok_and(|owner| owner == project)) {
                         self.workspace = None;
                         self.state.project_input.clear();
@@ -76,8 +77,12 @@ impl CraftApp {
                         }
                     }
                     self.restored_project_drafts.retain(|draft| !draft.belongs_to(project));
+                    self.failed_messages.retain(|message| &message.project != project);
+                    self.restored_failed_messages.retain(|message| !message.belongs_to(project));
                     self.usage.remove(&crate::ProjectKey::from(project));
                     self.last_run.remove(&crate::ProjectKey::from(project));
+                    self.usage_attempt.remove(&crate::ProjectKey::from(project));
+                    self.start_refused.remove(&crate::ProjectKey::from(project));
                     self.pending_attach_checks.remove(&crate::ProjectKey::from(project));
                     self.send_after_checks.remove(&crate::ProjectKey::from(project));
                 }

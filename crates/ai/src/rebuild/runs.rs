@@ -304,12 +304,16 @@ impl RunSet {
         self.runs.get_mut(&key)
     }
 
+    /// The current registry slot for this captured owner. This lookup performs no filesystem
+    /// I/O and excludes displaced runs kept only for their final events and conversation.
+    pub fn current_for_project(&self, project: &ProjectIdentity) -> Option<&RebuildRun> {
+        self.runs.get(project.root()).filter(|run| run.project_identity().ok() == Some(project))
+    }
+
     /// Read the captured owner's run, including its retained state after another generation
     /// took the same path. This never reopens the path to choose a different owner.
     pub fn get_for_project(&self, project: &ProjectIdentity) -> Option<&RebuildRun> {
-        self.runs
-            .get(project.root())
-            .filter(|run| run.project_identity().ok() == Some(project))
+        self.current_for_project(project)
             .or_else(|| self.retiring_runs.iter().rev().map(|(_, run)| run).find(|run| run.project_identity().ok() == Some(project)))
     }
 
@@ -396,6 +400,22 @@ impl RunSet {
         match self.get(root).filter(|r| r.is_running()) {
             Some(r) => {
                 r.stop();
+                Stopped::Stopping
+            }
+            None => Stopped::Nothing,
+        }
+    }
+
+    /// Stop only the owner already selected by the caller. A replacement reached through
+    /// the same path or an alias cannot stop a run belonging to an earlier generation.
+    pub fn stop_for_project(&mut self, project: &ProjectIdentity) -> Stopped {
+        if let Some(position) = self.queue.iter().position(|(ws, _)| ws.identity().ok() == Some(project)) {
+            self.queue.remove(position);
+            return Stopped::Unqueued;
+        }
+        match self.get_for_project(project).filter(|run| run.is_running()) {
+            Some(run) => {
+                run.stop();
                 Stopped::Stopping
             }
             None => Stopped::Nothing,
@@ -1956,6 +1976,43 @@ mod tests {
         assert_eq!(std::fs::read(parked_a.join("inbox/queued-request.json")).unwrap(), before);
         assert!(older.started().is_empty());
         set.stop_all();
+    }
+
+    #[test]
+    fn a_replacements_stop_cannot_cancel_the_prior_owners_run_or_queue() {
+        for queued in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("project");
+            let a = Workspace::create_at(&root, "Alpha", "Original project", TargetRef::None, None).unwrap();
+            let owner = a.identity().unwrap().clone();
+            let fake = StandIns::new();
+            let hub = hub();
+            let mut set = RunSet::new(1).with_starter(fake.starter());
+            if queued {
+                let blocker = Workspace::create(directory.path(), "Blocker", "Hold the slot", TargetRef::None).unwrap();
+                set.start(&hub, blocker, RunOptions::default()).unwrap();
+            }
+            set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+            std::fs::rename(&root, directory.path().join("parked-alpha")).unwrap();
+            let b = Workspace::create_at(&root, "Beta", "Replacement", TargetRef::None, None).unwrap();
+            #[cfg(unix)]
+            let b = {
+                let alias = directory.path().join("replacement-alias");
+                std::os::unix::fs::symlink(&root, &alias).unwrap();
+                let opened = Workspace::open(&alias).unwrap();
+                assert_eq!(opened.identity().unwrap(), b.identity().unwrap());
+                opened
+            };
+            assert_eq!(set.stop_for_project(b.identity().unwrap()), Stopped::Nothing);
+            if queued {
+                assert_eq!(set.waiting(), 1, "the replacement does not own the earlier queued request");
+            } else {
+                assert!(!set.get_for_project(&owner).unwrap().stop.is_cancelled(), "the replacement cannot cancel the earlier active worker");
+            }
+            assert_eq!(set.stop_for_project(&owner), if queued { Stopped::Unqueued } else { Stopped::Stopping });
+            assert!(set.current_for_project(b.identity().unwrap()).is_none(), "the current slot still names its captured original owner");
+            set.stop_all();
+        }
     }
 
     #[test]

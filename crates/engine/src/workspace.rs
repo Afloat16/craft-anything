@@ -2044,21 +2044,33 @@ pub enum ExistingFiles {
 }
 
 /// What's already in `folder` under a name Craft Anything would keep its own files in (app/ too
-/// when the app goes beside the person's files). A project can start there only when it's empty.
-pub fn clashes(folder: &Path, existing: ExistingFiles) -> Vec<&'static str> {
-    let terminal = if lifecycle::entry_exists(&folder.join(MANIFEST)).is_ok_and(|exists| !exists) { ProjectGuard::terminal_shell(folder).ok() } else { None };
-    OWN_NAMES
+/// when the app goes beside the person's files). A busy reservation is reported without waiting.
+/// A project can start there only when it's empty.
+pub fn clashes(folder: &Path, existing: ExistingFiles) -> Result<Vec<&'static str>, ToolError> {
+    let terminal = terminal_for_inspection(folder)?;
+    Ok(OWN_NAMES
         .iter()
         .copied()
         .chain((existing == ExistingFiles::StartFrom).then_some("app"))
         .filter(|name| !(terminal.is_some() && *name == "inbox") && std::fs::symlink_metadata(folder.join(name)).is_ok())
-        .collect()
+        .collect())
 }
 
-/// What `folder` holds, for starting a project there.
+/// What `folder` holds, for starting a project there. A picker never waits for a busy reservation.
 pub fn folder_state(folder: &Path) -> Result<FolderState, ToolError> {
-    let terminal = if lifecycle::entry_exists(&folder.join(MANIFEST)).is_ok_and(|exists| !exists) { ProjectGuard::terminal_shell(folder).ok() } else { None };
+    let terminal = terminal_for_inspection(folder)?;
     folder_state_except_reservation(folder, terminal.is_some())
+}
+
+fn terminal_for_inspection(folder: &Path) -> Result<Option<ProjectGuard>, ToolError> {
+    if lifecycle::entry_exists(&folder.join(MANIFEST))? {
+        return Ok(None);
+    }
+    match ProjectGuard::try_terminal_shell(folder) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(error) if error.code == ErrorCode::TimedOut => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 fn folder_state_except_reservation(folder: &Path, reserved: bool) -> Result<FolderState, ToolError> {
@@ -3518,6 +3530,30 @@ mod tests {
         assert_eq!(std::fs::read(incomplete.join("inbox").join(lifecycle::RECORD)).unwrap(), record);
     }
 
+    #[test]
+    fn folder_inspection_reports_a_busy_copy_destination_without_claiming_personal_inboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::new("Copy", "Not published yet", TargetRef::None).unwrap();
+        let reservation = ProjectGuard::prepare(dir.path(), &manifest).unwrap();
+        let record = std::fs::read(dir.path().join("inbox").join(lifecycle::RECORD)).unwrap();
+        assert_eq!(folder_state(dir.path()).unwrap_err().code, ErrorCode::TimedOut);
+        assert_eq!(clashes(dir.path(), ExistingFiles::Edit).unwrap_err().code, ErrorCode::TimedOut);
+        assert_eq!(std::fs::read(dir.path().join("inbox").join(lifecycle::RECORD)).unwrap(), record);
+        let ws = Workspace::publish(dir.path().to_path_buf(), manifest, reservation).unwrap();
+        assert_eq!(folder_state(dir.path()).unwrap(), FolderState::Project);
+        ws.delete().unwrap();
+        assert_eq!(folder_state(dir.path()).unwrap(), FolderState::Empty);
+        assert!(clashes(dir.path(), ExistingFiles::Edit).unwrap().is_empty());
+
+        let personal = tempfile::tempdir().unwrap();
+        std::fs::create_dir(personal.path().join("inbox")).unwrap();
+        let lock = craft_anything_platform::fs::open_lock_file(&personal.path().join("inbox").join(lifecycle::LOCK), true).unwrap();
+        lock.try_lock().unwrap();
+        assert!(matches!(folder_state(personal.path()).unwrap(), FolderState::HasFiles { .. }));
+        assert_eq!(clashes(personal.path(), ExistingFiles::Edit).unwrap(), ["inbox"]);
+        assert!(!personal.path().join("inbox").join(lifecycle::RECORD).exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn inspecting_an_unknown_inbox_does_not_change_its_lock_permissions() {
@@ -3530,7 +3566,7 @@ mod tests {
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(folder_state(dir.path()).unwrap(), FolderState::HasFiles { .. }));
         assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o644);
-        assert!(clashes(dir.path(), ExistingFiles::Edit).contains(&"inbox"));
+        assert!(clashes(dir.path(), ExistingFiles::Edit).unwrap().contains(&"inbox"));
         assert!(Workspace::create_at(dir.path(), "Refused", "Keep the existing inbox", TargetRef::None, Some(ExistingFiles::Edit)).is_err());
         assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(std::fs::read(&lock).unwrap(), b"a personal file");
@@ -3817,15 +3853,15 @@ mod tests {
         let checks = d.path().join("checks-here");
         std::fs::create_dir_all(checks.join("checks")).unwrap();
         for how in [ExistingFiles::Edit, ExistingFiles::StartFrom] {
-            assert_eq!(clashes(&checks, how), ["checks"]);
+            assert_eq!(clashes(&checks, how).unwrap(), ["checks"]);
             let e = Workspace::create_at(&checks, "x", "x", TargetRef::None, Some(how)).unwrap_err();
             assert!(e.message.contains("checks"), "{}", e.message);
         }
         // Their own app/ is only in the way when the app would be built in app/.
         let app = d.path().join("app-here");
         std::fs::create_dir_all(app.join("app")).unwrap();
-        assert_eq!(clashes(&app, ExistingFiles::StartFrom), ["app"]);
-        assert!(clashes(&app, ExistingFiles::Edit).is_empty());
+        assert_eq!(clashes(&app, ExistingFiles::StartFrom).unwrap(), ["app"]);
+        assert!(clashes(&app, ExistingFiles::Edit).unwrap().is_empty());
         assert!(Workspace::create_at(&app, "x", "x", TargetRef::None, Some(ExistingFiles::Edit)).is_ok());
         assert!(!checks.join(MANIFEST).exists());
         let locked = d.path().join("their-lock");
@@ -3833,7 +3869,7 @@ mod tests {
         let lock = locked.join(crate::feed::FEED_LOCK);
         std::fs::write(&lock, b"Their existing file").unwrap();
         for how in [ExistingFiles::Edit, ExistingFiles::StartFrom] {
-            assert_eq!(clashes(&locked, how), ["inbox"]);
+            assert_eq!(clashes(&locked, how).unwrap(), ["inbox"]);
             let error = Workspace::create_at(&locked, "x", "x", TargetRef::None, Some(how)).unwrap_err();
             assert!(error.message.contains("inbox"));
             assert_eq!(std::fs::read(&lock).unwrap(), b"Their existing file");
@@ -4185,7 +4221,7 @@ mod tests {
         assert!(!mine.join(MANIFEST).exists() && !mine.join(AGENT_SESSION_FILE).exists());
         assert!(mine.join("inbox").join(lifecycle::LOCK).is_file() && mine.join("inbox").join(lifecycle::RECORD).is_file());
         assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
-        assert!(clashes(&mine, ExistingFiles::Edit).is_empty(), "a verified terminal reservation is reusable, not a personal-file clash");
+        assert!(clashes(&mine, ExistingFiles::Edit).unwrap().is_empty(), "a verified terminal reservation is reusable, not a personal-file clash");
         let reused = Workspace::create_at(&mine, "Next site", "Keep the personal app", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
         assert!(reused.manifest.app_in_root);
         assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock);

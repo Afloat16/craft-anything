@@ -141,7 +141,7 @@ fn core_person_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     }
     let choices: Vec<String> = p.choices.iter().map(|c| c.trim().chars().take(120).collect::<String>()).filter(|c| !c.is_empty()).take(6).collect();
     let inbox = inbox(ctx);
-    let project = inbox.as_ref().and_then(workspace_of);
+    let project = inbox.as_ref().map(Inbox::workspace).transpose()?.flatten();
     if ctx.session.settings.questions_in(project.as_ref().map(|w| &w.manifest)) == Questions::Decide {
         return Ok(ToolOutput::Value(json!({"answered": false, "note": DECIDE_ANSWER})));
     }
@@ -2670,6 +2670,20 @@ mod tests {
         assert_eq!(ask()["answered"], false);
         let back = call("project_questions_set", json!({"project": w.root, "mode": "default"}));
         assert_eq!((back["questions"].as_str(), back["chosen"].is_null(), back["app_default"].as_str()), (Some("ask"), true, Some("ask")));
+    }
+
+    #[test]
+    fn a_question_keeps_a_captured_project_error_in_auto_mode() {
+        let (_d, mut w) = ws();
+        w.set_person(|manifest| manifest.questions = Some(Questions::Ask)).unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
+        let captured = Inbox::for_project(&w, w.inbox_dir());
+        w.delete().unwrap();
+        let expected = captured.workspace().unwrap_err();
+        assert!(e.session().settings.auto_mode);
+        let error = e.call("core_person_ask", json!({"question": "Which colour?"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap_err();
+        assert_eq!(error.code, expected.code, "a stale project is not a standalone automatic decision");
     }
 
     #[test]

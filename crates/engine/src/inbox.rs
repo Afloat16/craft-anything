@@ -810,6 +810,7 @@ impl Inbox {
         let mut read_error_since = None;
         let mut finalization_error_since = None;
         let published_reply = std::cell::Cell::new(false);
+        let published_wait_since = std::cell::Cell::new(None::<Instant>);
         loop {
             let interrupted = || {
                 let code = if cancelled() {
@@ -831,6 +832,15 @@ impl Inbox {
                         }
                         published_reply.set(published);
                         if published {
+                            let since = published_wait_since.get().unwrap_or_else(|| {
+                                let since = Instant::now();
+                                published_wait_since.set(Some(since));
+                                since
+                            });
+                            if since.elapsed() >= WAIT_FINALIZATION_RETRY {
+                                return Err(ToolError::new(code, "The reply is saved, but another operation still holds its project.")
+                                    .with_remediation(format!("No answer was returned for inbox request {id}. Keep its saved answer and delivery record unchanged. After the project operation finishes, retry waiting on this same ID; asking the question or approval tool again creates a new request.")));
+                            }
                             // This read only defers interruption. Consume the reply below,
                             // after reserving its original project and checking its receipt.
                             return Ok(());
@@ -1024,13 +1034,36 @@ impl Activity {
             log::warn!("Couldn't tell the app {line:?}: {}", e.message);
         }
     }
+
+    fn remove(inbox: &Inbox, file: &Path) -> Result<(), ToolError> {
+        let project = inbox.reserve()?;
+        inbox.check_reservation(project.as_ref())?;
+        match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ToolError::io(file.display(), error)),
+        }
+    }
 }
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        let Ok(project) = self.inbox.reserve() else { return };
-        if self.inbox.check_reservation(project.as_ref()).is_ok() {
-            let _ = std::fs::remove_file(&self.file);
+        if let Err(error) = Self::remove(&self.inbox, &self.file)
+            && error.code == ErrorCode::TimedOut
+        {
+            // A long copy must not leave a completed tool looking active. This best-effort
+            // worker lasts only in this process and keeps the original inbox identity.
+            let (inbox, file) = (self.inbox.clone(), self.file.clone());
+            if let Err(error) = std::thread::Builder::new().name("activity-cleanup".into()).spawn(move || {
+                loop {
+                    match Self::remove(&inbox, &file) {
+                        Err(error) if error.code == ErrorCode::TimedOut => continue,
+                        _ => return,
+                    }
+                }
+            }) {
+                log::warn!("Couldn't defer the finished tool's activity cleanup: {error}");
+            }
         }
     }
 }
@@ -1078,6 +1111,33 @@ mod tests {
         std::mem::forget(second);
         clear_activity(d.path());
         assert!(activity(d.path()).is_empty(), "a wait cut off mid-line is forgotten by the next run");
+    }
+
+    #[test]
+    fn a_finished_activity_waits_for_its_project_without_adopting_a_replacement() {
+        use crate::workspace::{TargetRef, Workspace};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Original", "Build it", TargetRef::None).unwrap();
+        let inbox = Inbox::for_project(&ws, ws.inbox_dir());
+        let status = Activity::for_inbox(&inbox);
+        status.say("Waiting for a tool");
+        let path = status.file.clone();
+        let copy = ws.reserve_exclusive().unwrap();
+        drop(status);
+        assert!(path.is_file(), "cleanup waits without writing while the copy is reserved");
+        drop(copy);
+        let since = Instant::now();
+        while path.exists() && since.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists(), "the deferred cleanup finishes after the copy releases its reservation");
+
+        ws.clone().delete().unwrap();
+        let replacement = Workspace::create_at(&ws.root, "Replacement", "Keep it", TargetRef::None, None).unwrap();
+        std::fs::create_dir_all(replacement.inbox_dir().join(ACTIVITY)).unwrap();
+        std::fs::write(&path, "A current tool").unwrap();
+        assert!(Activity::remove(&inbox, &path).is_err(), "deferred cleanup keeps its captured owner");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "A current tool");
     }
 
     #[test]

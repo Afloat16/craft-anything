@@ -437,14 +437,32 @@ pub(super) fn hand_over_note(dir: &Path, note: &super::Note, text: &str, deliver
 }
 
 pub(super) fn hand_over_note_from(dir: &Path, note: &super::Note, text: &str, delivered: bool, origin: Option<&Carried>) -> Result<(), ToolError> {
+    hand_over_note_from_after_prepare(dir, note, text, delivered, origin, || Ok(()))
+}
+
+fn hand_over_note_from_after_prepare(
+    dir: &Path,
+    note: &super::Note,
+    text: &str,
+    delivered: bool,
+    origin: Option<&Carried>,
+    prepared: impl FnOnce() -> Result<(), ToolError>,
+) -> Result<(), ToolError> {
     with_submission_lock(dir, || {
         let identity = Carried::from(note);
         check_unsubmitted(dir, &identity, origin)?;
         if regular_note_file(&read(dir, note.id))? {
             return Err(ToolError::new(ErrorCode::FileChanged, "The note was already read by the builder."));
         }
+        let was_prepared = regular_note_file(&prompt(dir, note.id))?;
+        if was_prepared {
+            // Refuse a genuinely different pair before changing either copy. Collapse an
+            // identical pair first, so a crash can never expose old and rewritten payloads.
+            retire_matching_pending(dir, note.id)?;
+        }
+        let path = if was_prepared { prompt(dir, note.id) } else { pending(dir, note.id) };
         save_note_with_original(
-            &pending(dir, note.id),
+            &path,
             note.id,
             text,
             Some(&identity.note),
@@ -452,8 +470,14 @@ pub(super) fn hand_over_note_from(dir: &Path, note: &super::Note, text: &str, de
             delivered,
             NoteOrigins { original: origin, ..NoteOrigins::default() },
         )?;
-        // Publication and removal share both the identity check and the submission lock.
-        retire_prepared(dir, note.id)
+        if was_prepared {
+            // Keep this exact, fully rewritten record prepared until one atomic rename
+            // publishes it for the hook. Legacy timestamps and provenance move together.
+            prepared()?;
+            let pending = pending(dir, note.id);
+            std::fs::rename(&path, &pending).map_err(|error| ToolError::io(pending.display(), error))?;
+        }
+        Ok(())
     })
 }
 
@@ -492,6 +516,10 @@ fn waiting(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Waiting>> {
     files.dedup_by_key(|(id, _)| *id);
     let mut notes = Vec::new();
     for (id, path) in files {
+        // Even an old empty or unidentifiable payload occupies its numeric slot. Preserve
+        // its bytes, but never allocate that slot to the next real request after a restart.
+        let next = id.checked_add(1).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "The saved note identity is too large."))?;
+        super::NEXT_NOTE_ID.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
         let bytes = std::fs::read(path)?;
         let Ok(file) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
         check_version(&file).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?;
@@ -769,14 +797,6 @@ fn restore_pending_after_failed_recovery(dir: &Path, moved: &[(Carried, Option<C
             ),
         )
         .with_remediation("Keep this request and reconcile those saved note files before retrying recovery.")
-    }
-}
-
-fn retire_prepared(dir: &Path, id: u64) -> Result<(), craft_anything_evidence::ToolError> {
-    match std::fs::remove_file(prompt(dir, id)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(craft_anything_evidence::ToolError::io(dir.display(), error)),
     }
 }
 
@@ -1703,6 +1723,55 @@ mod tests {
             pictures: vec![PathBuf::from("pictures/original.png")],
             questions: Vec::new(),
             added: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
+        }
+    }
+
+    #[test]
+    fn an_ignored_blank_payload_still_reserves_its_numeric_slot_after_restart() {
+        use std::sync::atomic::Ordering;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = notes_dir(temp.path());
+        let mut note = accepted_note_fixture();
+        note.id = super::super::NEXT_NOTE_ID.load(Ordering::Relaxed).checked_add(1_000_000).unwrap();
+        note.text = " \t\n".into();
+        note.shown.clone_from(&note.text);
+        hand_over(&dir, note.id, &note.text, Some(&Carried::from(&note).note)).unwrap();
+        assert!(take_for_prompt(&dir, note.id).unwrap());
+        let before = std::fs::read(prompt(&dir, note.id)).unwrap();
+        let (waiting, read) = recover(&dir, &[]).unwrap();
+        assert!(waiting.is_empty() && read.is_empty(), "empty instructions are not invented as a prompt or an acknowledgement");
+        assert!(super::super::NEXT_NOTE_ID.load(Ordering::Relaxed) > note.id);
+        assert_eq!(std::fs::read(prompt(&dir, note.id)).unwrap(), before, "unneeded historical bytes remain available for inspection");
+    }
+
+    #[test]
+    fn an_interrupted_legacy_restage_keeps_one_recoverable_prepared_payload() {
+        for paired in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = notes_dir(temp.path());
+            let note = accepted_note_fixture();
+            let mut original = Carried::from(&note);
+            original.note.added = None;
+            hand_over(&dir, note.id, &note.text, Some(&original.note)).unwrap();
+            assert!(take_for_prompt(&dir, note.id).unwrap());
+            if paired {
+                std::fs::copy(prompt(&dir, note.id), pending(&dir, note.id)).unwrap();
+            }
+            let error = hand_over_note_from_after_prepare(&dir, &note, &note.text, false, Some(&original), || {
+                Err(ToolError::internal("interrupted after the atomic prepared rewrite"))
+            })
+            .unwrap_err();
+            assert!(error.message.contains("interrupted"));
+            assert!(!pending(&dir, note.id).exists(), "the old pending copy cannot coexist with rewritten timestamp or provenance");
+            let (waiting, read) = recover(&dir, &[]).unwrap();
+            assert!(read.is_empty());
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].note, Carried::from(&note).note);
+            assert_eq!(waiting[0].original.as_ref(), Some(&original));
+            hand_over_note_from(&dir, &note, &note.text, false, Some(&original)).unwrap();
+            assert!(!prompt(&dir, note.id).exists());
+            assert_eq!(claim(&dir), [note.text.clone()], "recovery publishes the same request to the hook exactly once");
+            assert!(claim(&dir).is_empty());
         }
     }
 

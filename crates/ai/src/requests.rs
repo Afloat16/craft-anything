@@ -327,12 +327,41 @@ impl Call {
         if let Some(identity) = project_identity {
             // Reserve only for the final write, never while waiting for the backend. An old
             // build still appears in the live table but cannot recreate or adopt another project.
-            if let Ok(_project) = identity.reserve() {
-                ai_requests::record(identity.root(), &record);
-            }
+            keep_project_request(identity, record);
         } else if let Some(root) = project {
             ai_requests::record(&root, &record);
         }
+    }
+}
+
+/// A copy can briefly own the project after the request has finished. Retain that final record
+/// in this process until the same owner is writable; a gone owner never falls back to its path.
+fn keep_project_request(identity: craft_anything_engine::workspace::ProjectIdentity, record: AiRequest) {
+    let save = move || {
+        let _project = identity.reserve()?;
+        ai_requests::record(identity.root(), &record);
+        Ok::<(), ToolError>(())
+    };
+    match save() {
+        Ok(()) => {}
+        Err(error) if error.code == ErrorCode::TimedOut => {
+            let worker = std::thread::Builder::new().name("request-journal".into()).spawn(move || {
+                loop {
+                    match save() {
+                        Ok(()) => break,
+                        Err(error) if error.code == ErrorCode::TimedOut => continue,
+                        Err(error) => {
+                            log::warn!("couldn't keep a deferred project request: {}", error.message);
+                            break;
+                        }
+                    }
+                }
+            });
+            if let Err(error) = worker {
+                log::warn!("couldn't retain the pending request journal entry: {error}");
+            }
+        }
+        Err(error) => log::warn!("couldn't keep a project request: {}", error.message),
     }
 }
 

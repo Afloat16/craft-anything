@@ -6,8 +6,8 @@
 use crate::i18n::{tr, trf};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
-use craft_anything_ai::rebuild::RebuildRun;
 use craft_anything_ai::rebuild::activity::{ActivityLine, LineKind};
+use craft_anything_ai::rebuild::{RebuildRun, RunSet};
 use craft_anything_engine::workspace::ProjectIdentity;
 use egui::{Color32, Id, RichText, Sense, Stroke, Ui, Vec2};
 use std::time::Instant;
@@ -234,6 +234,7 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
             continue;
         };
         let running = run.is_running();
+        let log_available = can_open_log(&app.runs, run);
         let id = Id::unique(("activity-window", w.project.root(), w.started));
         let title = trf("{name}: build activity", &[("name", &w.name)]);
         let builder = egui::ViewportBuilder::default().with_title(&title).with_inner_size([820.0, 560.0]).with_min_inner_size([360.0, 220.0]);
@@ -258,7 +259,7 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
                 toolbar(ui, card.response.rect, id, &mut look, run, false);
                 look.keep(ui.ctx(), id);
                 ui.horizontal(|ui| {
-                    log = widgets::open_log_button(ui, &run.activity_log());
+                    log = ui.add_enabled_ui(log_available, |ui| widgets::open_log_button(ui, &run.activity_log())).inner;
                     if embedded {
                         close |= widgets::secondary(ui, None, "Close").clicked();
                     }
@@ -273,14 +274,29 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
             closed.push(i);
         }
         if log {
-            open_log = Some(run.activity_log());
+            open_log = Some((w.project.clone(), w.started));
         }
     }
     for i in closed.into_iter().rev() {
         app.activity_windows.remove(i);
     }
-    if let Some(log) = open_log {
-        app.open_log(&log);
+    if let Some((project, started)) = open_log {
+        open_run_log(app, &project, started);
+    }
+}
+
+/// A retained run keeps its rows, but the path's log now belongs to the current run. This
+/// decision uses only the run registry while drawing; the project is checked on the click.
+pub(crate) fn can_open_log(runs: &RunSet, run: &RebuildRun) -> bool {
+    run.project_identity().is_ok_and(|project| runs.current_for_project(project).is_some_and(|current| current.started() == run.started()))
+}
+
+pub(crate) fn open_run_log(app: &mut CraftApp, project: &ProjectIdentity, started: Instant) {
+    let Some(run) = app.runs.get_instance_for_project(project, started).filter(|run| can_open_log(&app.runs, run)) else { return };
+    let log = run.activity_log();
+    match project.check_read(log.parent().unwrap_or(project.root())) {
+        Ok(()) => app.open_log(&log),
+        Err(error) => app.toast(error.for_people(), true),
     }
 }
 
