@@ -5718,7 +5718,7 @@ mod tests {
         assert!(app.projects.iter().all(|ws| ws.identity().unwrap() != &original_owner), "the moved project is not put back into the list");
         assert_eq!(app.workspace.as_ref().unwrap().identity().unwrap(), &original_owner, "a directory refresh does not silently switch the open owner");
         assert_eq!(app.state.project_input, "Alpha's unsent request");
-        assert_eq!(app.state.project_attachments, [picture.clone()]);
+        assert_eq!(app.state.project_attachments, std::slice::from_ref(&picture));
         assert_eq!(app.projects_read, read, "a replaced directory does not cause an endless fresh-read loop");
         assert!(!app.jobs.running().any(|job| job.title == "Read projects"));
 
@@ -7320,7 +7320,7 @@ mod tests {
         assert!(!app.pending_attach_checks.contains_key(&ProjectKey::from(&a_owner)));
         let kept = app.restored_project_drafts.iter().find(|draft| draft.belongs_to(&a_owner)).expect("the first picture creates Alpha's draft");
         assert!(kept.text.is_empty());
-        assert_eq!(kept.pictures, [picture.clone()]);
+        assert_eq!(kept.pictures, std::slice::from_ref(&picture));
 
         app.open_workspace(a);
         settle_conversation(&mut app);

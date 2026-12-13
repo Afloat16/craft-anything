@@ -1770,7 +1770,7 @@ mod tests {
             assert_eq!(waiting[0].original.as_ref(), Some(&original));
             hand_over_note_from(&dir, &note, &note.text, false, Some(&original)).unwrap();
             assert!(!prompt(&dir, note.id).exists());
-            assert_eq!(claim(&dir), [note.text.clone()], "recovery publishes the same request to the hook exactly once");
+            assert_eq!(claim(&dir), std::slice::from_ref(&note.text), "recovery publishes the same request to the hook exactly once");
             assert!(claim(&dir).is_empty());
         }
     }
