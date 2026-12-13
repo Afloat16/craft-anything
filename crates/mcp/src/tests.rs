@@ -428,7 +428,7 @@ fn a_busy_manifest_reports_an_unsaved_always_consent_and_keeps_the_one_time_yes(
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
     let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
-    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    engine.session().ext.insert(Arc::new(InboxDir::for_project(&ws)));
     let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
     let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
     held.try_lock().unwrap();

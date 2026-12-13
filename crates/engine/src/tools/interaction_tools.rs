@@ -2557,7 +2557,7 @@ mod tests {
             m.approvals.insert(ActionKind::Publish, Approval::Ask);
         })
         .unwrap();
-        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(InboxDir::for_project(&w)));
         // The run's live feed snapshot, taken before the approval.
         let mut live = crate::feed::load_for_write(&w);
         let held = craft_anything_platform::fs::open_lock_file(&w.root.join(crate::workspace::MANIFEST_LOCK), true).unwrap();
