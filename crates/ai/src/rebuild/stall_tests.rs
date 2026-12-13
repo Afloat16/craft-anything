@@ -807,7 +807,18 @@ type LimitsAnswer = Box<dyn FnOnce(&Path) -> Answer + Send>;
 /// Runs one build on `worker` with a builder billed to an API key (`key_billed`) or on a server of
 /// the person's own. A person answers the cards in turn with `answers`, and any after them with an
 /// empty answer (an approval is refused).
-fn run_limits_build(mut worker: Worker, ws: &mut Workspace, key_billed: bool, answers: Vec<LimitsAnswer>) -> LimitsRun {
+fn run_limits_build(worker: Worker, ws: &mut Workspace, key_billed: bool, answers: Vec<LimitsAnswer>) -> LimitsRun {
+    run_limits_build_using(worker, ws, key_billed, answers, |inbox, _, request, answer| inbox.answer(&request.id, answer))
+}
+
+/// Lets a test coordinate a project change with publication and consumption of a real answer.
+fn run_limits_build_using(
+    mut worker: Worker,
+    ws: &mut Workspace,
+    key_billed: bool,
+    answers: Vec<LimitsAnswer>,
+    publish: impl Fn(&Inbox, &Path, &Request, &Answer) -> Result<(), ToolError> + Send + 'static,
+) -> LimitsRun {
     let (tx, rx) = std::sync::mpsc::channel();
     worker.tx = tx;
     let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
@@ -827,7 +838,7 @@ fn run_limits_build(mut worker: Worker, ws: &mut Workspace, key_billed: bool, an
                         craft_anything_engine::inbox::RequestKind::Approval => Answer { allow: Some(false), ..Default::default() },
                         craft_anything_engine::inbox::RequestKind::Question => answers.next().map(|a| a(&root)).unwrap_or_default(),
                     };
-                    inbox.answer(&r.id, &answer).unwrap();
+                    publish(&inbox, &root, &r, &answer).unwrap();
                     cards.push((r, sent));
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -1007,17 +1018,29 @@ fn another_amount_that_is_never_valid_stops_the_build_without_leaving_no_limit()
 /// written: the run's copy may be older than a limit the person set while the card waited.
 #[test]
 fn an_unreadable_project_file_when_the_offer_is_taken_stops_the_build_and_writes_nothing() {
-    use craft_anything_engine::workspace::MANIFEST;
+    use craft_anything_engine::workspace::{MANIFEST, MANIFEST_LOCK};
     let dir = tempfile::tempdir().unwrap();
     let mut ws = owing(dir.path(), craft_anything_engine::workspace::LimitsToTell::Changed);
     let saved = std::fs::read(ws.root.join(MANIFEST)).unwrap();
     let offer = spending::usd(craft_anything_engine::Settings::default().build.spending_limit().unwrap());
-    let damage: LimitsAnswer = Box::new(move |root| {
+    let run = run_limits_build_using(asking(&ws), &mut ws, true, vec![choice(&offer)], |inbox, root, request, answer| {
+        // Keep the project readable until the build has taken the answer. Holding the save
+        // lock prevents its chosen limit from being written before the file becomes unreadable.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        inbox.answer(&request.id, answer)?;
+        let started = Instant::now();
+        while inbox.request_kind(&request.id)?.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the build must consume the offered limit before the project file changes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::fs::write(root.join(MANIFEST), b"{ not json").unwrap();
-        Answer { choice: Some(offer), ..Default::default() }
+        drop(held);
+        Ok(())
     });
-    let run = run_limits_build(asking(&ws), &mut ws, true, vec![damage]);
+    assert_eq!(run.cards.len(), 1, "the offered limit was answered and consumed");
     assert!(run.end.is_err() && run.sent == 0, "{:?}", run.end);
+    assert!(run.end.as_ref().is_err_and(|error| error.code == ErrorCode::BadInput && error.message.contains("isn't valid JSON")), "{:?}", run.end);
     assert_eq!(std::fs::read(ws.root.join(MANIFEST)).unwrap(), b"{ not json", "nothing written over it");
     std::fs::write(ws.root.join(MANIFEST), saved).unwrap();
     assert_eq!((saved_budget(&ws), owes(&ws)), (None, Some(craft_anything_engine::workspace::LimitsToTell::Changed)));
