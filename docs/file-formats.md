@@ -55,8 +55,11 @@ stable queue lock, which serializes cooperating windows; neither lock file is re
 Before Continue saves or immediately starts a request, it compares the complete unstarted backup
 with the request it restored under that same lock. A removed or replaced request, including
 equal words with different saved metadata, is left unchanged and Continue reports the conflict
-before joining the queue, recording a start receipt or invoking the starter. An already started residual backup counts as no unstarted request,
-as it does during restore. A genuinely new explicit request can intentionally replace the backup.
+before joining the queue, recording a start receipt or invoking the starter. A receipt is written
+before the starter runs, so a residual backup beside it cannot prove whether the worker started.
+An implicit Continue reports that unresolved claim and preserves both records without launching
+another build or silently omitting the saved instructions. A genuinely new explicit message can
+intentionally replace the backup while preserving the earlier receipt's replay barrier.
 An already committed queue entry keeps its own snapshot and may start while preserving a newer backup.
 The version-1 receipt fingerprint keeps the normalized version-4 record for a single unchanged
 legacy part, including its original request time. It omits `request_parts` and fixes `version`
@@ -457,6 +460,11 @@ therefore cannot be acknowledged by an earlier worker's snapshot.
 Carried recovery leaves an identical pending/prepared pair intact until actual submission or
 restaging consolidates it. Copies with different bytes are retained for reconciliation; neither
 can overwrite the other, including when a later member of the carried batch fails.
+Restaging a prepared record first removes only its identical redundant pending copy, then
+atomically rewrites the prepared payload and renames that complete record to the pending name.
+An interruption cannot leave different legacy and runtime timestamps in two competing copies.
+Ignored historical blank payloads still reserve their numeric slots; new blank notes are not
+published as durable handoffs.
 If no note has been claimed, a lock or claim failure is reported on stderr with exit code 2,
 so the PostToolUse host receives the error and the waiting payloads remain available. If a later
 claim fails after earlier claims succeeded, the hook returns those already claimed texts as
@@ -471,7 +479,9 @@ the request stays retained and the unresolved delivery error remains visible. Ev
 confirmed return is attempted, and all failures are reported. The retained run keeps each
 failed return's original identity and its explicit return authority. It retries those pending
 returns before handing the notes to a successor or preparing another prompt; successful
-returns are not repeated. After a prepared return was successfully published, a cleanup retry
+returns are not repeated. Completion makes one more bounded return attempt after terminal
+status handling; it reports any remaining failure before `Finished`, including when Pause's
+status save waited for a copy. After a prepared return was successfully published, a cleanup retry
 only completes that same matching record while it remains prepared. If another worker has
 claimed or accepted it, the stale retry keeps its in-memory request for reconciliation and
 cannot recreate the payload or retire the successor's receipt. Closing before return writes
@@ -490,7 +500,8 @@ older instances before relying on it. A question's reported cost is saved the sa
 to three tries at the lock; when it still can't be saved, the answer is returned with
 `usage_not_kept` saying why, so a short total is known rather than silently wrong. A busy project
 reservation defers the incurred charge after its first bounded wait; retries retain the original
-project identity and cannot charge a replacement at the same path.
+project identity and cannot charge a replacement at the same path. This deferred work remains
+process-local: `usage_not_kept` does not mean the charge has reached a durable outbox.
 
 A failed build-usage save retains complete turn reports in memory, including known token counts,
 reported prices and estimate flags. A successful retry adds the retained aggregate to project
@@ -498,7 +509,9 @@ totals once and the individual reports to the latest-run tally in the same updat
 prices and unknown token counts remain separate. Its receipt names the attempt actually saved;
 periodic and final saves are distinct from a turn's save result. A ledger cleanup failure after
 that write cannot turn the durable sample back into an unsaved one. Retained reports still do
-not survive process exit before a successful save.
+not survive process exit before a successful save. Cancellation still bounds the final flush's
+retries; a failed final save is reported in the conversation and completion message with an
+explicit warning that saved totals may be incomplete, rather than only being logged.
 
 A reset that sets an unreadable record aside starts the new record's attempt id at the highest
 of the ids the old record and its set-aside predecessor showed and the current time, so a live
