@@ -3038,7 +3038,8 @@ mod tests {
 
     /// #2881: a run holding an older copy doesn't write it over a project file it can't read (the
     /// person's fields in it aren't known), by `save` or by `set_person`; once the file reads
-    /// again the save goes through. A project with no file yet is still written.
+    /// again the save goes through. A vanished manifest isn't recreated by an old copy;
+    /// explicit creation still publishes a new project's first manifest.
     #[test]
     fn a_save_never_writes_over_a_project_file_it_cannot_read() {
         let d = tempfile::tempdir().unwrap();
@@ -3057,8 +3058,15 @@ mod tests {
         run.save().unwrap();
         assert_eq!(Workspace::open(&run.root).unwrap().manifest.note, "Building");
         std::fs::remove_file(run.root.join(MANIFEST)).unwrap();
-        run.save().unwrap();
-        assert!(Workspace::open(&run.root).is_ok(), "a missing file is written");
+        assert_eq!(run.save().unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(run.set_person(|_| called.set(true)).unwrap_err().code, ErrorCode::NotFound);
+        assert!(!called.get(), "a missing manifest cannot authorize an edit to the older copy");
+        assert!(!run.root.join(MANIFEST).exists(), "an old copy cannot recreate a vanished project file");
+
+        let fresh_root = d.path().join("new-project");
+        assert!(!fresh_root.exists());
+        let fresh = Workspace::create_at(&fresh_root, "New project", "x", TargetRef::None, None).unwrap();
+        assert_eq!(Workspace::open(&fresh.root).unwrap().manifest, fresh.manifest, "explicit creation publishes the first manifest");
     }
 
     #[test]
@@ -3888,6 +3896,8 @@ mod tests {
     /// folder (and its permissions) alone.
     #[test]
     fn a_legacy_root_craft_lock_is_the_persons_file() {
+        use std::collections::BTreeSet;
+
         fn file(root: &Path) {
             std::fs::write(root.join("craft.lock"), b"the person's file").unwrap();
         }
@@ -3935,9 +3945,18 @@ mod tests {
             assert!(copy.root.join(MANIFEST_LOCK).is_file(), "{name}: the copy has its own lock");
             check(&root);
 
+            let stale = ws.clone();
             ws.delete().unwrap();
             check(&root);
-            assert!(!root.join(MANIFEST).exists() && !root.join("inbox").exists(), "{name}: the records are gone");
+            assert!(!root.join(MANIFEST).exists(), "{name}: the manifest is gone");
+            let entries = std::fs::read_dir(root.join("inbox")).unwrap().map(|entry| entry.unwrap().file_name()).collect::<BTreeSet<_>>();
+            let expected = [lifecycle::LOCK, lifecycle::RECORD].map(std::ffi::OsString::from).into_iter().collect::<BTreeSet<_>>();
+            assert_eq!(entries, expected, "{name}: only terminal coordination records remain, without the save lock or request payloads");
+            // This also validates the terminal state and removal of every other owned record.
+            let terminal = ProjectGuard::terminal_shell(&root).unwrap();
+            drop(terminal);
+            assert_eq!(stale.save().unwrap_err().code, ErrorCode::NotFound, "{name}: a deleted owner cannot recreate its manifest");
+            assert!(!root.join(MANIFEST).exists(), "{name}: the refused stale save leaves the manifest absent");
         }
     }
 
