@@ -439,14 +439,14 @@ impl SpendGate {
     /// doesn't take them away.
     /// A ledger that can't be locked doesn't stop the save; the reservations then wait for the next.
     #[cfg(test)]
-    pub(super) fn recorded_with(&self, carried: bool, save: impl FnOnce() -> Result<(), ToolError>) -> Result<(), ToolError> {
+    pub(super) fn recorded_with<T>(&self, carried: bool, save: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
         self.reported(carried);
         let project = self.project()?.reserve()?;
         self.recorded_with_reserved(&project, save)
     }
 
     /// The usage writer already reserved the same project, before the ledger and usage locks.
-    pub(super) fn recorded_with_reserved(&self, project: &ProjectGuard, save: impl FnOnce() -> Result<(), ToolError>) -> Result<(), ToolError> {
+    pub(super) fn recorded_with_reserved<T>(&self, project: &ProjectGuard, save: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
         project.check(self.project()?)?;
         let _lock = match lock(&self.root) {
             Ok(l) => Some(l),
@@ -455,7 +455,7 @@ impl SpendGate {
                 return save();
             }
         };
-        save()?;
+        let saved = save()?;
         match read(&self.root) {
             Ok(mut ledger) => {
                 let before = ledger.clone();
@@ -488,7 +488,7 @@ impl SpendGate {
                     && let Err(e) = write(&self.root, &ledger)
                 {
                     log::warn!("The spending ledger couldn't drop the settled reservations: {}", e.message);
-                    return Ok(());
+                    return Ok(saved);
                 }
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 for id in reported.keys() {
@@ -500,7 +500,7 @@ impl SpendGate {
             }
             Err(e) => log::warn!("The spending ledger couldn't be read after the turn's cost was saved: {}", e.message),
         }
-        Ok(())
+        Ok(saved)
     }
 
     fn settle(&self, id: &str, usd: f64, unknown: bool) {
@@ -787,12 +787,32 @@ mod tests {
         let gate = SpendGate::new(&root);
         let (_, ticket) = gate.hold_rest(0.0).unwrap();
         ticket.unwrap().settle(Some(3.0));
-        assert!(gate.recorded_with(true, || Err(ToolError::internal("disk full"))).is_err());
+        assert!(gate.recorded_with(true, || Err::<(), _>(ToolError::internal("disk full"))).is_err());
         let (rest, again) = gate.hold_rest(3.0).unwrap();
         assert!((rest - 2.0).abs() < 1e-9, "the $3 turn is taken off once: {rest}");
         again.unwrap().settle(Some(0.0));
         let (rest, _) = gate.hold_rest(4.0).unwrap();
         assert!((rest - 1.0).abs() < 1e-9, "the dollar no hold covers counts too: {rest}");
+
+        // A later save can succeed even when the ledger can no longer be read for cleanup.
+        // Its receipt still identifies the durable attempt, and retrying cleanup adds no turn.
+        let ledger = std::fs::read(root.join(LEDGER_FILE)).unwrap();
+        let attempt = gate
+            .recorded_with(true, || {
+                let attempt = ProjectUsage::update(&root, |u| u.add_run_turn(7, 2, false, Some(3.0), false, true))?;
+                std::fs::write(root.join(LEDGER_FILE), b"{ not a ledger").unwrap();
+                Ok(attempt)
+            })
+            .unwrap()
+            .expect("the successful usage write keeps its attempt despite cleanup failure");
+        let saved = ProjectUsage::read(&root).known().unwrap();
+        assert_eq!(saved.last_run_attempt(), Some(attempt));
+        assert_eq!((saved.last_run.as_ref().unwrap().turns, saved.tokens(), saved.api_billed_usd), (1, 9, 3.0));
+        assert!(!gate.state.lock().unwrap().reported.is_empty(), "the unretired reports stay available for cleanup");
+        std::fs::write(root.join(LEDGER_FILE), ledger).unwrap();
+        assert_eq!(gate.recorded_with(true, || Ok(Some(attempt))).unwrap(), Some(attempt));
+        let after = ProjectUsage::read(&root).known().unwrap();
+        assert_eq!((after.last_run_attempt(), after.last_run.as_ref().unwrap().turns, after.tokens(), after.api_billed_usd), (Some(attempt), 1, 9, 3.0));
     }
 
     /// No limit holds nothing; an unknown price or an unreadable ledger never counts as money left.

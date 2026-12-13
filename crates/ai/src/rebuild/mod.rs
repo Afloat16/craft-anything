@@ -86,6 +86,12 @@ pub enum RunEvent {
     Step { step: Step, text: String },
     /// Something from the coding agent (text, tool calls, errors).
     Agent(AgentEvent),
+    /// The result of the usage save for the turn that follows: the attempt its tally belongs to,
+    /// or none when that turn's save failed. Sent immediately before the turn's `TurnDone`.
+    TurnUsage { attempt: Option<u64> },
+    /// The run saved usage.json while no turn was ending (periodically or at the end); `attempt`
+    /// is the saved latest-run tally's attempt. These saves never identify a turn.
+    UsageSaved { attempt: Option<u64> },
     /// A note the person added while it worked, now read by the agent (as the feed shows it),
     /// with the pictures attached to it (their copies in the project).
     Note { shown: String, pictures: Vec<PathBuf> },
@@ -368,6 +374,20 @@ impl AnswerSender {
     }
 }
 
+/// A new attempt must not show the previous run's Try again line. Clear only a readable record
+/// with one; a missing or unreadable usage.json is left alone. Both `RunSet::start` and a direct
+/// `RebuildRun::start` call this before they can refuse the attempt. A reset that fails is
+/// returned, so the attempt is refused instead of starting with the old line still saved.
+fn clear_last_run(identity: &craft_anything_engine::workspace::ProjectIdentity) -> Result<(), ToolError> {
+    let _project = identity.reserve_exclusive()?;
+    let root = identity.root();
+    let Some(previous) = ProjectUsage::read(root).known() else { return Ok(()) };
+    if previous.last_run.is_none() {
+        return Ok(());
+    }
+    ProjectUsage::update(root, |u| u.last_run = None).map(|_| ())
+}
+
 impl RebuildRun {
     /// The run's captured owner, without reading a manifest or reopening its path.
     pub fn project_identity(&self) -> Result<&craft_anything_engine::workspace::ProjectIdentity, ToolError> {
@@ -385,6 +405,9 @@ impl RebuildRun {
     }
 
     fn start_after_restore(hub: &AiHub, ws: Workspace, mut opts: RunOptions, restored: impl FnOnce()) -> Result<RebuildRun, ToolError> {
+        // The CLI and one-off callers come straight here, without a RunSet. Clear before any
+        // refusal, so a start that can't begin doesn't show the last run's line.
+        clear_last_run(ws.identity()?)?;
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
@@ -513,7 +536,7 @@ impl RebuildRun {
             returned_notes: Arc::clone(&returned_notes),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { identity: ws.identity()?.clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() }),
+            usage: Some(UsageClock::new(ws.identity()?.clone())),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -1010,11 +1033,45 @@ fn read_notes(inbox: &Inbox, notes: &[Note], returned: &ReturnedNotes) -> Result
 struct UsageClock {
     identity: craft_anything_engine::workspace::ProjectIdentity,
     since: Instant,
+    /// The project totals retained until one usage write succeeds.
     pending: ProjectUsage,
     gates: Vec<Arc<ledger::SpendGate>>,
+    /// A builder turn from this run has reached its persisted tally.
+    started: bool,
+    /// Complete reports retained in order for the run tally. Project totals use `pending`, so
+    /// recovering these reports never charges their cost a second time.
+    pending_turns: Vec<PendingTurn>,
+}
+
+/// One unsaved builder turn, including known tokens and the distinction between no price,
+/// a reported zero, an estimate and an actual key charge.
+struct PendingTurn {
+    input_tokens: u64,
+    output_tokens: u64,
+    tokens_unknown: bool,
+    cost_usd: Option<f64>,
+    estimate: bool,
 }
 
 impl UsageClock {
+    fn new(identity: craft_anything_engine::workspace::ProjectIdentity) -> Self {
+        Self { identity, since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new(), started: false, pending_turns: Vec::new() }
+    }
+
+    fn pending(&self) -> bool {
+        !self.pending_turns.is_empty()
+    }
+
+    /// An older or external caller may hold a bill without a builder report. Keep only what
+    /// isn't already in the retained aggregate, without inventing a turn or known token count.
+    fn retain_external_bill(&mut self, billed: f64) {
+        let unreported = (billed - self.pending.api_billed_usd).max(0.0);
+        if unreported > 0.0 {
+            self.pending.add_turn(0, 0, Some(unreported), false);
+            self.pending.tokens_incomplete = true;
+        }
+    }
+
     fn record(&mut self, turn: Option<&AgentEvent>) {
         let now = Instant::now();
         let ms = u64::try_from(now.duration_since(self.since).as_millis()).unwrap_or(u64::MAX);
@@ -1023,10 +1080,17 @@ impl UsageClock {
         if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
             self.pending.tokens_incomplete |= *tokens_unknown;
             self.pending.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
+            self.pending_turns.push(PendingTurn {
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                tokens_unknown: *tokens_unknown,
+                cost_usd: *cost_usd,
+                estimate: *cost_is_estimate,
+            });
         }
     }
 
-    fn flush(&mut self) -> Result<(), ToolError> {
+    fn flush(&mut self) -> Result<Option<u64>, ToolError> {
         // Keep the project alive before acquiring the ledger and usage locks. A delayed
         // sample cannot publish charges into a replacement generation at the same path.
         let project = self.identity.reserve_exclusive()?;
@@ -1039,20 +1103,34 @@ impl UsageClock {
                 usage.cost_usd += self.pending.cost_usd;
                 usage.api_billed_usd += self.pending.api_billed_usd;
                 usage.priced |= self.pending.priced;
+                // A first successful turn replaces the previous run. An unstarted run ending
+                // without a turn also clears that old line, while keeping project totals.
+                if !self.started {
+                    usage.last_run = None;
+                }
+                for turn in &self.pending_turns {
+                    usage.run_tally().add_turn(turn.input_tokens, turn.output_tokens, turn.tokens_unknown, turn.cost_usd, turn.estimate);
+                }
             })
         };
-        match self.gates.first() {
+        let attempt = match self.gates.first() {
             Some(gate) => gate.recorded_with_reserved(&project, save),
             None => save(),
         }?;
+        self.started |= self.pending();
         self.pending = ProjectUsage::default();
+        self.pending_turns.clear();
         // An extractor can have its own gate. Its delayed sample may be saved after the
-        // builder resumes, so retire its reported holds too, while the same exclusive project
+        // builder resumes, so retire its reported holds while the same exclusive project
         // reservation still prevents another request from observing an intermediate total.
         for gate in self.gates.iter().skip(1) {
-            gate.recorded_with_reserved(&project, || Ok(()))?;
+            if let Err(error) = gate.recorded_with_reserved(&project, || Ok(())) {
+                // The usage write already succeeded: a cleanup refusal must not make its
+                // caller replay the sample or claim that this turn was not saved.
+                log::warn!("Couldn't retire the saved usage reservation: {}", error.message);
+            }
         }
-        Ok(())
+        Ok(attempt)
     }
 }
 
@@ -1180,15 +1258,14 @@ impl Worker {
         }
     }
 
-    /// Add the time worked since the last record (and an agent turn's tokens and reported cost)
-    /// to the project's usage.json. A question can add its own cost at the same time; a failure is
-    /// logged and the build carries on.
-    ///
-    /// Each save adds its own turn to the file, so what a key was billed for a turn whose save
-    /// failed is kept in [`spending::SpendWatch::unsaved_billed_usd`]: the spending limit counts it,
-    /// and the next save that works adds the retained cost, tokens and working time once.
+    /// Add elapsed work and complete builder reports to the project's usage. A failed save
+    /// retains every sample, including known tokens, prices and estimate flags. The pending
+    /// aggregate charges project totals once; per-turn reports update only the latest-run tally.
+    /// A successful save reports the attempt actually written, while a failed turn reports none.
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
         let Some(clock) = self.usage.as_mut() else { return };
+        let is_turn = matches!(turn, Some(AgentEvent::TurnDone { .. }));
+        clock.retain_external_bill(self.spend.unsaved_billed_usd);
         clock.record(turn);
         if let Some(gate) = &self.gate
             && !clock.gates.iter().any(|remembered| Arc::ptr_eq(remembered, gate))
@@ -1198,11 +1275,22 @@ impl Worker {
         if let (Some(gate), Some(event)) = (&self.gate, turn) {
             gate.reported(spending::reported_cost(event).is_some());
         }
-        if let Err(e) = clock.flush() {
-            self.spend.unsaved_billed_usd = clock.pending.api_billed_usd;
-            log::warn!("Couldn't save the project's usage in {}: {}", clock.identity.root().display(), e.message);
-        } else {
-            self.spend.unsaved_billed_usd = 0.0;
+        match clock.flush() {
+            Ok(attempt) => {
+                self.spend.unsaved_billed_usd = 0.0;
+                if is_turn {
+                    self.emit(RunEvent::TurnUsage { attempt });
+                } else {
+                    self.emit(RunEvent::UsageSaved { attempt });
+                }
+            }
+            Err(error) => {
+                self.spend.unsaved_billed_usd = clock.pending.api_billed_usd;
+                log::warn!("Couldn't save the project's usage in {}: {}", clock.identity.root().display(), error.message);
+                if is_turn {
+                    self.emit(RunEvent::TurnUsage { attempt: None });
+                }
+            }
         }
     }
 
@@ -1211,12 +1299,18 @@ impl Worker {
     /// or dropping the run ends retries without writing the sample into a replacement project.
     fn finish_usage(&mut self) {
         let Some(clock) = self.usage.as_mut() else { return };
+        clock.retain_external_bill(self.spend.unsaved_billed_usd);
         clock.record(None);
         loop {
             match clock.flush() {
-                Ok(()) => return,
+                Ok(attempt) => {
+                    self.spend.unsaved_billed_usd = 0.0;
+                    self.emit(RunEvent::UsageSaved { attempt });
+                    return;
+                }
                 Err(error) if error.code == ErrorCode::TimedOut && !self.stop.is_cancelled() => continue,
                 Err(error) => {
+                    self.spend.unsaved_billed_usd = clock.pending.api_billed_usd;
                     log::warn!("Couldn't finish saving the project's usage in {}: {}", clock.identity.root().display(), error.message);
                     return;
                 }
@@ -2671,6 +2765,7 @@ impl Worker {
                     _ => {}
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
+                let mut shown = None;
                 if done {
                     let counted = self.spend.as_billed(&e);
                     // The cap held for a coding agent's turn becomes what the turn reports.
@@ -2682,11 +2777,16 @@ impl Worker {
                         && matches!(counted, AgentEvent::TurnDone { input_tokens: 0, output_tokens: 0, .. });
                     self.spend.last_turn_unaccounted |= spending::turn_unaccounted(&counted) && !withheld;
                     turn_billed = spending::billed_in(&counted);
+                    shown = Some(counted);
                 }
+                // The UI and feed classify a turn's cost as the saved tally does: a coding agent
+                // on a key reports an estimate, which is what the key was billed; a subscription
+                // turn keeps its estimate.
+                let shown = shown.unwrap_or(e);
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
-                if !(matches!(e, AgentEvent::Error { .. }) && agent.session_lost()) {
-                    self.emit(RunEvent::Agent(e));
+                if !(matches!(&shown, AgentEvent::Error { .. }) && agent.session_lost()) {
+                    self.emit(RunEvent::Agent(shown));
                 }
                 if done {
                     self.relay_read_notes(ws)?;

@@ -53,7 +53,7 @@ fn usage_retains_a_busy_turn_once_and_never_replays_it_into_a_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() });
+    worker.usage = Some(UsageClock::new(ws.identity().unwrap().clone()));
     let turn = AgentEvent::TurnDone {
         backend: "fixture".into(),
         input_tokens: 17,
@@ -71,6 +71,8 @@ fn usage_retains_a_busy_turn_once_and_never_replays_it_into_a_replacement() {
     let saved = ProjectUsage::read(&ws.root).known().unwrap();
     assert_eq!((saved.input_tokens, saved.output_tokens), (17, 9));
     assert_eq!((saved.cost_usd, saved.api_billed_usd, saved.priced, saved.tokens_incomplete), (0.5, 0.5, true, true));
+    let run = saved.last_run.as_ref().expect("the retained turn also reaches this run's tally");
+    assert_eq!((run.turns, run.input_tokens, run.output_tokens, run.tokens_incomplete), (1, 17, 9, true));
     assert!(saved.work_ms >= pending.work_ms);
     worker.record_usage(None);
     let again = ProjectUsage::read(&ws.root).known().unwrap();
@@ -89,7 +91,7 @@ fn stopping_a_busy_usage_flush_ends_its_wait_without_acknowledging_the_sample() 
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() });
+    worker.usage = Some(UsageClock::new(ws.identity().unwrap().clone()));
     worker.usage.as_mut().unwrap().record(Some(&AgentEvent::TurnDone {
         backend: "fixture".into(),
         input_tokens: 17,
@@ -125,7 +127,7 @@ fn deferred_usage_keeps_unreported_costs_held_and_retires_only_reported_costs() 
     let gate = ledger::SpendGate::for_project(ws.identity().unwrap());
     let mut worker = check_worker(&ws, false);
     worker.gate = Some(Arc::clone(&gate));
-    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() });
+    worker.usage = Some(UsageClock::new(ws.identity().unwrap().clone()));
     let prices = std::collections::BTreeMap::from([(
         "fixture".into(),
         crate::config::Price { input_per_mtok: 1.0, output_per_mtok: 1.0, cache_read_per_mtok: None, cache_write_per_mtok: Some(1.0) },
@@ -188,6 +190,44 @@ fn deferred_usage_keeps_unreported_costs_held_and_retires_only_reported_costs() 
     assert_eq!(ledger::reserved(&ws.root), Some(0.5));
     let saved = ProjectUsage::read(&ws.root).known().unwrap();
     assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (85, 45, 0.75));
+}
+
+#[test]
+fn a_saved_usage_batch_is_not_replayed_when_a_secondary_gate_rejects_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
+    let retired_gate = ledger::SpendGate::for_project(original.identity().unwrap());
+    original.clone().delete().unwrap();
+    let replacement = Workspace::create_at(&original.root, "Replacement", "Keep its own usage", TargetRef::None, None).unwrap();
+    let gate = ledger::SpendGate::for_project(replacement.identity().unwrap());
+    let (mut worker, events) = check_worker_with_events(&replacement, false);
+    let mut clock = UsageClock::new(replacement.identity().unwrap().clone());
+    // The second cleanup is refused by the real generation guard after the first gate's
+    // usage write. It cannot invalidate that write's receipt or cause its sample to replay.
+    clock.gates = vec![Arc::clone(&gate), retired_gate];
+    worker.usage = Some(clock);
+    worker.gate = Some(gate);
+    worker.record_usage(Some(&AgentEvent::TurnDone {
+        backend: "fixture".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(0.25),
+        cost_is_estimate: false,
+    }));
+    let saved = ProjectUsage::read(&replacement.root).known().unwrap();
+    let attempt = saved.last_run_attempt().expect("the new run's turn was saved");
+    assert_eq!(events.try_recv().unwrap(), RunEvent::TurnUsage { attempt: Some(attempt) });
+    let clock = worker.usage.as_ref().unwrap();
+    assert!(clock.started && !clock.pending());
+    assert_eq!((clock.pending.tokens(), clock.pending.api_billed_usd, worker.spend.unsaved_billed_usd), (0, 0.0, 0.0));
+    assert_eq!((saved.last_run.as_ref().unwrap().turns, saved.tokens(), saved.api_billed_usd), (1, 9, 0.25));
+
+    worker.record_usage(None);
+    assert_eq!(events.try_recv().unwrap(), RunEvent::UsageSaved { attempt: Some(attempt) });
+    let after = ProjectUsage::read(&replacement.root).known().unwrap();
+    assert_eq!(after.last_run_attempt(), Some(attempt), "cleanup does not replace the saved attempt");
+    assert_eq!((after.last_run.as_ref().unwrap().turns, after.tokens(), after.api_billed_usd), (1, 9, 0.25), "the saved batch is not replayed");
 }
 
 #[test]
