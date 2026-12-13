@@ -44,6 +44,8 @@ mod check;
 pub mod feed;
 mod kept_check;
 pub mod kinds;
+pub mod ledger;
+pub mod limits;
 mod locate;
 mod long_step;
 pub mod notes;
@@ -55,6 +57,7 @@ pub mod runs;
 pub mod self_check;
 #[cfg(test)]
 mod snapshot_tests;
+mod spending;
 pub mod stacks;
 pub mod stand_in;
 mod study;
@@ -425,6 +428,9 @@ impl RebuildRun {
         let hub = &run_hub;
         // An API backend builds with our own agent loop and the Build tools; its conversation is
         // kept in the project and continued by follow-ups (a fresh build starts a new one).
+        // Our own loop on an API key holds each request to the project's spending limit (R5.3).
+        let project_identity = ws.identity()?.clone();
+        let gate = spending::key_billed(&entry.config).then(|| ledger::SpendGate::for_project(&project_identity));
         let api = match entry.config.kind {
             BackendKind::AgentCli => None,
             _ => {
@@ -443,6 +449,7 @@ impl RebuildRun {
                     run_deep,
                     Some(notes::notes_dir(&ws.inbox_dir())),
                     Some(ws.identity()?.clone()),
+                    gate.clone(),
                 )?)
             }
         };
@@ -455,7 +462,13 @@ impl RebuildRun {
                     let _project = ws.reserve()?;
                     let _ = std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT));
                 }
-                Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), Some(ws.identity()?.clone()))?))
+                // Held against the same limit, by the builder's gate or one of its own.
+                let held = gate.clone().or_else(|| spending::key_billed(&e.config).then(|| ledger::SpendGate::for_project(&project_identity)));
+                Some((
+                    e.config.name.clone(),
+                    hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), Some(ws.identity()?.clone()), held.clone())?,
+                    held,
+                ))
             }
             _ => None,
         };
@@ -498,7 +511,7 @@ impl RebuildRun {
             returned_notes: Arc::clone(&returned_notes),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { identity: ws.identity()?.clone(), since: Instant::now(), pending: ProjectUsage::default() }),
+            usage: Some(UsageClock { identity: ws.identity()?.clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -510,6 +523,8 @@ impl RebuildRun {
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
             long_step: Default::default(),
+            spend: Default::default(),
+            gate,
         };
         let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
         let run =
@@ -872,6 +887,11 @@ struct Worker {
     kept_checks: Mutex<kept_check::KeptChecks>,
     /// When a builder step that is still running is named in the feed (#2429).
     long_step: long_step::LongStepLimits,
+    /// What the spending limit needs to know beside usage.json (#399).
+    spend: spending::SpendWatch,
+    /// The hold on the spending limit our own API loops take request by request (R5.3), for a
+    /// builder billed to an API key; `None` for any other.
+    gate: Option<Arc<ledger::SpendGate>>,
 }
 
 /// Delivery display state and the authority for an explicitly confirmed return stay with
@@ -989,6 +1009,7 @@ struct UsageClock {
     identity: craft_anything_engine::workspace::ProjectIdentity,
     since: Instant,
     pending: ProjectUsage,
+    gates: Vec<Arc<ledger::SpendGate>>,
 }
 
 impl UsageClock {
@@ -1004,16 +1025,31 @@ impl UsageClock {
     }
 
     fn flush(&mut self) -> Result<(), ToolError> {
-        ProjectUsage::update_project(&self.identity, |usage| {
-            usage.work_ms = usage.work_ms.saturating_add(self.pending.work_ms);
-            usage.input_tokens = usage.input_tokens.saturating_add(self.pending.input_tokens);
-            usage.output_tokens = usage.output_tokens.saturating_add(self.pending.output_tokens);
-            usage.tokens_incomplete |= self.pending.tokens_incomplete;
-            usage.cost_usd += self.pending.cost_usd;
-            usage.api_billed_usd += self.pending.api_billed_usd;
-            usage.priced |= self.pending.priced;
-        })?;
+        // Keep the project alive before acquiring the ledger and usage locks. A delayed
+        // sample cannot publish charges into a replacement generation at the same path.
+        let project = self.identity.reserve_exclusive()?;
+        let save = || {
+            ProjectUsage::update(self.identity.root(), |usage| {
+                usage.work_ms = usage.work_ms.saturating_add(self.pending.work_ms);
+                usage.input_tokens = usage.input_tokens.saturating_add(self.pending.input_tokens);
+                usage.output_tokens = usage.output_tokens.saturating_add(self.pending.output_tokens);
+                usage.tokens_incomplete |= self.pending.tokens_incomplete;
+                usage.cost_usd += self.pending.cost_usd;
+                usage.api_billed_usd += self.pending.api_billed_usd;
+                usage.priced |= self.pending.priced;
+            })
+        };
+        match self.gates.first() {
+            Some(gate) => gate.recorded_with_reserved(&project, save),
+            None => save(),
+        }?;
         self.pending = ProjectUsage::default();
+        // An extractor can have its own gate. Its delayed sample may be saved after the
+        // builder resumes, so retire its reported holds too, while the same exclusive project
+        // reservation still prevents another request from observing an intermediate total.
+        for gate in self.gates.iter().skip(1) {
+            gate.recorded_with_reserved(&project, || Ok(()))?;
+        }
         Ok(())
     }
 }
@@ -1023,6 +1059,21 @@ const USAGE_FLUSH: Duration = Duration::from_secs(60);
 
 /// How long a turn that ends early waits for the session to show what its finished tools wrote.
 const LEAVING_REFRESH_WAIT: Duration = Duration::from_secs(2);
+
+/// Said when a coding agent on an API key that takes no cap of its own starts a build (R5.3).
+/// Said when a coding agent runs over SSH on a project with a spending limit (R5.3).
+const REMOTE_UNHELD: &str = "This builder runs on another computer over SSH, where Craft Anything doesn't check whether it uses an API key, so this project's spending limit doesn't hold it.";
+
+const BETWEEN_TURNS: &str = "This builder uses an API key, so what it reports spending counts against this project's spending limit. It is checked between the builder's turns, so one turn may go over the limit.";
+
+/// How long a card about the spending limit waits for the person before the build stops.
+const SPENDING_WAIT: Duration = Duration::from_secs(30 * 60);
+/// Cards about the spending limit one builder turn may show before the build stops.
+const SPENDING_CARDS: usize = 2;
+/// How long a card about the project's build limits waits for the person before the build stops,
+/// and how many times it is shown again after Change before the build stops without starting.
+const LIMITS_WAIT: Duration = Duration::from_secs(30 * 60);
+const LIMITS_CARDS: usize = 3;
 
 /// How often one turn is tried again at a rate limit before the build stops (#2379). Each try of a
 /// coding agent can cost tokens, so it ends even when the service never says the limit can't lift.
@@ -1045,8 +1096,7 @@ fn wait_for_builder_retry(stop: &CancelToken, seconds: u64) -> Result<(), ToolEr
 /// Record `e` in the feed, send it and wake the window, under one lock.
 fn emit_event(feed: &Mutex<feed::FeedLog>, tx: &Sender<RunEvent>, wake: &Wake, e: RunEvent) {
     let mut feed = feed.lock().unwrap_or_else(PoisonError::into_inner);
-    feed.record(&e);
-    let _ = tx.send(e);
+    feed.record_and_send(e, tx);
     drop(feed);
     wake.call();
 }
@@ -1131,11 +1181,26 @@ impl Worker {
     /// Add the time worked since the last record (and an agent turn's tokens and reported cost)
     /// to the project's usage.json. A question can add its own cost at the same time; a failure is
     /// logged and the build carries on.
+    ///
+    /// Each save adds its own turn to the file, so what a key was billed for a turn whose save
+    /// failed is kept in [`spending::SpendWatch::unsaved_billed_usd`]: the spending limit counts it,
+    /// and the next save that works adds the retained cost, tokens and working time once.
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
         let Some(clock) = self.usage.as_mut() else { return };
         clock.record(turn);
+        if let Some(gate) = &self.gate
+            && !clock.gates.iter().any(|remembered| Arc::ptr_eq(remembered, gate))
+        {
+            clock.gates.push(Arc::clone(gate));
+        }
+        if let (Some(gate), Some(event)) = (&self.gate, turn) {
+            gate.reported(spending::reported_cost(event).is_some());
+        }
         if let Err(e) = clock.flush() {
+            self.spend.unsaved_billed_usd = clock.pending.api_billed_usd;
             log::warn!("Couldn't save the project's usage in {}: {}", clock.identity.root().display(), e.message);
+        } else {
+            self.spend.unsaved_billed_usd = 0.0;
         }
     }
 
@@ -1363,9 +1428,9 @@ impl Worker {
     /// is held by the first until the statement ends, and the second then waits forever. A saved
     /// Claude `--resume` that would continue the project's Deep session in Clean room is refused.
     fn agent_spec(&self, ws: &Workspace, entry: &crate::BackendEntry, opts: &RunOptions) -> Result<CliSpec, ToolError> {
-        let (deep, config_dir, targets) = {
+        let (deep, config_dir, targets, command_limit) = {
             let session = self.engine.session();
-            (!session.clean_room(), session.config_dir(), session.shared_targets())
+            (!session.clean_room(), session.config_dir(), session.shared_targets(), session.settings.build.command_limit_for(&ws.manifest))
         };
         refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
         Ok(CliSpec {
@@ -1387,6 +1452,8 @@ impl Worker {
                 .into(),
             ),
             adapters: opts.adapters.clone(),
+            command_limit,
+            spending_cap: self.spend.cap.clone(),
             ..CliSpec::new(entry.config.clone(), entry.options.clone(), opts.beginner, Some(ws.root.clone()))
         })
     }
@@ -1401,7 +1468,7 @@ impl Worker {
         ws: &mut Workspace,
         entry: crate::BackendEntry,
         api: Option<crate::agent::ApiConversation>,
-        extractor: Option<(String, crate::agent::ApiConversation)>,
+        extractor: Option<(String, crate::agent::ApiConversation, Option<Arc<ledger::SpendGate>>)>,
         kept_without_api: KeptHistory,
         opts: &RunOptions,
     ) -> Result<String, ToolError> {
@@ -1420,6 +1487,8 @@ impl Worker {
         // Fail before any work when the agent's tools are missing or it can't sign in.
         let remote_host = entry.config.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());
         let remote = remote_host.is_some();
+        // What the agent's own sign-in check says it is billed to, when it says (R5.3).
+        let mut agent_billing = None;
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
             if let Some(host) = remote_host {
@@ -1436,10 +1505,12 @@ impl Worker {
                         text: format!("Settings → AI names {saved}, but {program} runs instead. To use a different one, choose it in Settings → AI."),
                     }));
                 }
-                if adapter.signed_in(&program) == Some(false) {
+                let status = adapter.sign_in(&program);
+                if status.as_ref().map(|s| s.signed_in) == Some(false) {
                     return Err(ToolError::new(ErrorCode::BadSettings, not_signed_in(&entry.config.model, adapter.signed_in_before()))
                         .with_remediation(adapter.sign_in_fix().unwrap_or_default()));
                 }
+                agent_billing = status.and_then(|s| s.billing);
             }
         }
         self.attach(ws)?;
@@ -1470,14 +1541,38 @@ impl Worker {
         if !study::tools_run_remotely(remote, api.is_some()) && stacks::toolchain_in(&ws.app_dir()).is_none() {
             missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some(), craft_anything_platform::in_flatpak())?;
         }
+        self.spend.key_billed = spending::key_billed(&entry.config);
+        // A coding agent that says it uses an API key is held to the limit between turns, and
+        // given what is left of it as a cap when it takes one (R5.3).
+        self.spend.agent_on_key = api.is_none() && agent_billing == Some(crate::Billing::ApiKey);
+        if self.spend.agent_on_key {
+            self.spend.key_billed = true;
+            if opts.adapters.for_backend(&entry.config.model, &entry.options).budget_args(1.0).is_some() {
+                self.spend.cap = Some(Arc::new(AtomicU64::new(crate::cli_agents::NO_SPENDING_CAP)));
+                // The cap it is given is held in the project's spending ledger for its turn.
+                let identity = ws.identity()?;
+                self.gate.get_or_insert_with(|| ledger::SpendGate::for_project(identity));
+            } else {
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: BETWEEN_TURNS.into() }));
+            }
+        }
+        // An agent on another computer isn't asked what it is billed to: said, not promised.
+        if api.is_none() && remote && ws.manifest.build_budget().is_some() {
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: REMOTE_UNHELD.into() }));
+        }
+        self.tell_limits(ws, &entry.config)?;
         let api_resumed = api.as_ref().is_some_and(crate::agent::ApiConversation::resumed);
         let kept = KeptHistory { in_mode: kept_without_api.in_mode || api_resumed, elsewhere: kept_without_api.elsewhere };
         let carrying_on = is_carrying_on(opts, kept.in_mode);
         let first = starts_with_study(opts, kept, capture_in_mode(ws, run_deep));
+        // The extractor's own gate (when only it is billed to a key) is kept for the run: what its
+        // requests may have cost without saying stays held until the run ends.
+        let mut _extractor_gate = None;
         if first {
             self.study(ws, kind, run_deep)?;
-            if let Some((name, ex)) = extractor {
-                self.extract(ws, kind, &name, ex)?;
+            if let Some((name, ex, held)) = extractor {
+                _extractor_gate.clone_from(&held);
+                self.extract(ws, kind, &name, ex, held)?;
             }
         } else {
             // An API builder over SSH still calls tools in this process, so only a coding agent
@@ -1588,6 +1683,8 @@ impl Worker {
                     }
                     progress.save_project(ws)?;
                 }
+                self.hold_spending_limit(ws)?;
+                self.refresh_agent_cap(ws)?;
                 let doing = match (round, carrying_on) {
                     (0, false) => "Building the first version…",
                     (0, true) => "Carrying on with the build…",
@@ -1811,7 +1908,14 @@ impl Worker {
     /// three times. Problems only the person can fix (sign-in, credit, a missing app) end the run.
     /// Deep mode on a game: the chosen extractor takes the game's own files out into app/Original/
     /// before the build (the person owns the game and chose this; nothing is decrypted).
-    fn extract(&mut self, ws: &mut Workspace, kind: &dyn kinds::TargetKind, name: &str, mut ex: crate::agent::ApiConversation) -> Result<(), ToolError> {
+    fn extract(
+        &mut self,
+        ws: &mut Workspace,
+        kind: &dyn kinds::TargetKind,
+        name: &str,
+        mut ex: crate::agent::ApiConversation,
+        gate: Option<Arc<ledger::SpendGate>>,
+    ) -> Result<(), ToolError> {
         let TargetRef::Local { path } = ws.manifest.target.clone() else { return Ok(()) };
         if kind.id() != kinds::GameKind::ID || self.engine.session().clean_room() {
             return Ok(());
@@ -1820,8 +1924,20 @@ impl Worker {
         self.step(ws, Step::Study, Status::Inspecting, &format!("{name} is taking the game's own files out…"))?;
         create_original_dir(ws)?;
         // A failed extraction doesn't stop the build: it says why, and the builder uses what's there.
-        match self.converse(ws, &mut ex, &extract_brief(&folder)) {
+        // Its turns' saved costs replace the reservations of its own gate, which may not be the
+        // builder's (R5.3): the run's gate is swapped for it while it works.
+        let builder_gate = std::mem::replace(&mut self.gate, gate.clone());
+        let result = self.converse(ws, &mut ex, &extract_brief(&folder));
+        self.gate = builder_gate;
+        // A request the spending limit held back ends the extraction, not the build (R5.3). Its gate
+        // is the builder's, or its own when only the extractor is billed to a key.
+        let held = gate.as_ref().and_then(|g| g.take_refused());
+        match result {
             Err(e) if e.code == ErrorCode::Cancelled => Err(e),
+            _ if let Some(spend) = held => {
+                let why = spend.stopped(&ws.root).message;
+                self.step(ws, Step::Study, Status::Inspecting, &format!("{name} stopped taking the files out. {why} Building with what's there."))
+            }
             Err(e) => {
                 let why = e.message.chars().take(200).collect::<String>();
                 self.step(ws, Step::Study, Status::Inspecting, &format!("{name} couldn't finish taking the files out ({why}). Building with what's there."))
@@ -1938,7 +2054,9 @@ impl Worker {
             if attempt == 0 {
                 self.taken_in_turn.clear();
             }
+            self.spend.last_turn_unaccounted = false;
             let turn = self.turn_retaining_notes(ws, agent, &submitted_prompt, deep, remaining_fresh.take(), wait_for_builder_retry);
+            self.spend.unaccounted |= self.spend.key_billed && self.spend.last_turn_unaccounted;
             let turn = match turn {
                 Err(error) if attempt > 0 && !self.accepted_in_turn => return Err(self.give_back_taken(ws, error)),
                 result => result?,
@@ -1962,6 +2080,314 @@ impl Worker {
             }
         }
         Err(self.give_back_taken(ws, ToolError::new(ErrorCode::ProgramFailed, EMPTY_TURN).with_remediation(EMPTY_TURN_FIX)))
+    }
+
+    /// The spending limit on builds billed to an API key, before a builder turn (#399). A build at
+    /// its limit, or whose spending isn't known, stops and says why under Auto mode; otherwise a
+    /// card asks the person to let it go on (raising a limit that was reached) or stop.
+    fn hold_spending_limit(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
+        if let Some(gate) = &self.gate {
+            gate.new_turn();
+        }
+        // After an allowed raise, or a card answered after the person changed the limit, the
+        // check runs again on what is saved then (other spending, a question's, may have gone on
+        // while the card waited). At most two cards are shown; a build still held after them stops
+        // with what holds it then.
+        for pass in 0..=SPENDING_CARDS {
+            // The person may have changed the limit since the run started. A record that can't
+            // be read now isn't replaced by the run's copy, which may be from before.
+            let limit = ws.identity()?.workspace().map_or(spending::LimitRead::Unreadable, |now| spending::LimitRead::Known(now.manifest.build_budget()));
+            let spend = spending::before_turn(limit, ProjectUsage::read(&ws.root), &self.spend);
+            if spend == spending::Spend::Go {
+                return Ok(());
+            }
+            let auto_mode = self.engine.session().settings.auto_mode;
+            if pass == SPENDING_CARDS || auto_mode || !self.allowed_to_keep_spending(&spend)? {
+                return Err(spend.stopped(&ws.root));
+            }
+            match spend.raise() {
+                // At the most the tool takes, the person allowed one more turn with the limit as it is.
+                Some((_, None)) => return Ok(()),
+                Some((limit, Some(to))) => Self::raise_limit(ws, limit, to)?,
+                None => {
+                    if matches!(spend, spending::Spend::UnknownTurn { .. }) {
+                        self.spend.unaccounted = false;
+                        // The same AI's requests can't be priced this turn either: allowed with it.
+                        if let Some(gate) = &self.gate {
+                            gate.allow_unpriced();
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(ToolError::internal("the spending limit was checked without a decision"))
+    }
+
+    /// Before a coding agent on a key is started (a turn, or a retry of one): give it what is left
+    /// of the limit as its cap, and with less than a cent left, don't start it (R5.3). That is asked
+    /// about, or stopped at, as a limit reached. A raise gives it room; carrying on at a limit that
+    /// can't be raised further lets it go without a cap.
+    fn refresh_agent_cap(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
+        self.set_agent_cap(ws)?;
+        for _ in 0..SPENDING_CARDS {
+            let Some(spend) = self.used_spending(ws)? else { return Ok(()) };
+            self.answer_held_back(ws, &spend)?;
+            if spend.raise().and_then(|(_, to)| to).is_none() {
+                self.spend.lift_cap();
+                return Ok(());
+            }
+            self.set_agent_cap(ws)?;
+        }
+        match self.used_spending(ws)? {
+            Some(spend) => Err(spend.stopped(&ws.root)),
+            None => Ok(()),
+        }
+    }
+
+    fn set_agent_cap(&mut self, ws: &Workspace) -> Result<(), ToolError> {
+        if self.spend.cap.is_none() {
+            return Ok(());
+        }
+        ws.identity()?.check_read(&ws.root)?;
+        // The gate reserves its original project itself. Without one, the ledger read can
+        // create its lock, so it also needs the workspace's captured authority.
+        let _project = self.gate.is_none().then(|| ws.reserve()).transpose()?;
+        self.spend.set_cap(&ws.root, self.gate.as_ref());
+        Ok(())
+    }
+
+    fn used_spending(&self, ws: &Workspace) -> Result<Option<spending::Spend>, ToolError> {
+        if !self.spend.agent_on_key {
+            return Ok(None);
+        }
+        let _project = ws.reserve()?;
+        Ok(self.spend.used_up(&ws.root))
+    }
+
+    /// A request held back mid-turn, or a coding agent's turn that ended at its cap, was asked about
+    /// and allowed: the turn carries on. At a limit that can't be raised further, that allowance is
+    /// the one card: the agent goes on without a cap rather than being asked again.
+    fn carry_on_after_hold(&mut self, ws: &mut Workspace, spend: &spending::Spend) -> Result<(), ToolError> {
+        self.answer_held_back(ws, spend)?;
+        if matches!(spend.raise(), Some((_, None))) {
+            self.spend.lift_cap();
+            return Ok(());
+        }
+        self.refresh_agent_cap(ws)
+    }
+
+    /// Before a coding agent on a key is tried again after a failure: when the failed try reported
+    /// no cost, what is left isn't known, so the check before a turn asks (or stops under Auto
+    /// mode) as it does after a turn with no cost. A try that reported its cost, nothing included,
+    /// is tried again unasked.
+    fn check_unknown_try(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
+        if !(self.spend.agent_on_key && self.spend.last_try_cost_unknown) {
+            return Ok(());
+        }
+        self.spend.unaccounted = true;
+        self.hold_spending_limit(ws)?;
+        // Asked about and allowed: the turn's end doesn't ask about it again.
+        self.spend.last_turn_unaccounted = false;
+        self.spend.last_try_cost_unknown = false;
+        Ok(())
+    }
+
+    /// Raise the spending limit from `limit` to `to`, as the person allowed on the card; a limit they
+    /// changed while the card waited is theirs, and is kept (the caller checks again).
+    fn raise_limit(ws: &mut Workspace, limit: f64, to: f64) -> Result<(), ToolError> {
+        let mut changed = false;
+        ws.try_set_person(|m| {
+            changed = !spending::raise_still_applies(limit, m.build_budget());
+            if changed {
+                return Err(ToolError::invalid("the limit changed while the card waited"));
+            }
+            m.build_budget_usd = Some(to);
+            Ok(())
+        })
+        .or_else(|e| if changed { Ok(()) } else { Err(e) })
+    }
+
+    /// A request our own loop held back mid-turn, because it could pass the spending limit or what
+    /// it would be held against isn't known (R5.3): asked about as before a turn. Allowed, the turn
+    /// carries on from that request; otherwise (or under Auto mode) the build stops and says why.
+    fn answer_held_back(&mut self, ws: &mut Workspace, spend: &spending::Spend) -> Result<(), ToolError> {
+        let auto_mode = self.engine.session().settings.auto_mode;
+        if auto_mode || !self.allowed_to_keep_spending(spend)? {
+            return Err(spend.stopped(&ws.root));
+        }
+        match (spend.raise(), &self.gate) {
+            (Some((limit, Some(to))), _) => Self::raise_limit(ws, limit, to),
+            (_, Some(gate)) if matches!(spend, spending::Spend::UnknownPrice { .. }) => {
+                gate.allow_unpriced();
+                Ok(())
+            }
+            // No raise left, or what it would be held against can't be read: the person allowed
+            // this turn to go on as it is.
+            (_, Some(gate)) => {
+                gate.allow_unheld();
+                Ok(())
+            }
+            (_, None) => Ok(()),
+        }
+    }
+
+    /// Ask the person, on an approval card, whether the build may go on spending. Only the person
+    /// answers an approval (an agent is refused). The card has no kind to remember, so "always" isn't
+    /// offered; an answer that says it anyway allows this once, as the card says.
+    fn allowed_to_keep_spending(&mut self, spend: &spending::Spend) -> Result<bool, ToolError> {
+        let (title, detail) = spend.card();
+        self.emit(RunEvent::Agent(AgentEvent::Status { text: "Waiting for your OK to keep spending…".into() }));
+        let id = self.inbox.post(craft_anything_engine::inbox::RequestKind::Approval, &title, &detail, Vec::new(), false, None)?;
+        self.relay_inbox();
+        let stop = self.stop.clone();
+        let answer = self.inbox.try_wait(&id, SPENDING_WAIT, &|| stop.is_cancelled())?;
+        self.stop.check()?;
+        Ok(answer.is_some_and(|a| a.allow == Some(true)))
+    }
+
+    /// R5.3: what the project still has to be told about its build limits, before the build does
+    /// anything else ([`limits`]): a card that waits for the person, or a line in the feed. A card
+    /// nobody answers in time, or never answered with what it asks for, stops the build without
+    /// starting it, and the project still owes it. So does a project file that can't be read when
+    /// the answer is saved: the run's own copy may be older than a limit the person set meanwhile.
+    fn tell_limits(&mut self, ws: &mut Workspace, config: &crate::BackendConfig) -> Result<(), ToolError> {
+        /// The card shown next.
+        enum Asking {
+            /// The card `limits::telling` gives.
+            First,
+            /// After Change: set them on the project's page, then Start.
+            AfterChange,
+            /// How much, after "Another amount"; with what was typed before when it wasn't an amount.
+            Amount(Option<String>),
+        }
+        // As saved now: a card answered in another run, or by the person meanwhile, isn't asked again.
+        let owed = ws.identity()?.workspace().map_or(ws.manifest.limits_to_tell, |now| now.manifest.limits_to_tell);
+        let Some(owed) = owed else { return Ok(()) };
+        let commands_by_us = crate::cli_agents::grants::shell_limit(config).by_us();
+        let told = |ws: &mut Workspace| {
+            ws.try_set_person(|m| {
+                m.limits_to_tell = None;
+                Ok(())
+            })
+        };
+        let mut asking = Asking::First;
+        for _ in 0..LIMITS_CARDS {
+            let (facts, auto_mode, ask_new) = self.limit_facts(ws, commands_by_us);
+            let card = match &asking {
+                Asking::First => match limits::telling(owed, &facts, auto_mode, ask_new) {
+                    limits::Telling::Line(text) => {
+                        self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+                        return told(ws);
+                    }
+                    limits::Telling::Card(card) => card,
+                },
+                Asking::AfterChange => limits::after_change_card(),
+                Asking::Amount(refused) => limits::amount_card(refused.as_deref()),
+            };
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: "Waiting for your answer about this project's build limits…".into() }));
+            let Some(answer) = self.ask_card(&card)? else { return Err(limits::not_started(owed, true)) };
+            let reply = match &asking {
+                Asking::First => limits::reply(owed, &facts, &answer),
+                Asking::AfterChange => limits::reply_after_change(&answer),
+                Asking::Amount(_) => limits::reply_amount(&answer),
+            };
+            match reply {
+                limits::Reply::Start { every } => {
+                    if every {
+                        self.stop_asking_new_projects();
+                    }
+                    told(ws)?;
+                    // What starts is always shown: the limits as saved now, after any change.
+                    let (facts, ..) = self.limit_facts(ws, commands_by_us);
+                    self.emit(RunEvent::Agent(AgentEvent::Status { text: limits::starting_line(&facts) }));
+                    return Ok(());
+                }
+                limits::Reply::Change => {
+                    self.emit(RunEvent::Agent(AgentEvent::Status { text: limits::CHANGE_LINE.into() }));
+                    asking = Asking::AfterChange;
+                }
+                limits::Reply::Told => return told(ws),
+                limits::Reply::Spending(limit) => return self.set_offered_spending(ws, limit),
+                // Only "No limit" leaves none: anything that isn't an amount is asked about again.
+                limits::Reply::AskAmount => {
+                    let typed = answer.choice.or(answer.text).filter(|_| matches!(asking, Asking::Amount(_)));
+                    asking = Asking::Amount(typed);
+                }
+            }
+        }
+        Err(limits::not_started(owed, false))
+    }
+
+    /// What the limits cards say, as saved now, and whether Auto mode is on and a new project's
+    /// card is shown. Reads the session once (see [`Worker::agent_spec`]).
+    fn limit_facts(&self, ws: &Workspace, commands_by_us: bool) -> (limits::Facts, bool, bool) {
+        let now = ws.identity().and_then(|identity| identity.workspace()).map_or_else(|_| ws.manifest.clone(), |w| w.manifest);
+        let s = self.engine.session();
+        let build = &s.settings.build;
+        let facts = limits::Facts {
+            key_billed: self.spend.key_billed,
+            between_turns: self.spend.agent_on_key && self.spend.cap.is_none(),
+            commands_by_us,
+            spending: now.build_budget(),
+            offer: build.spending_limit().unwrap_or(craft_anything_engine::workspace::BUILD_BUDGET_USD),
+            command_minutes: build.command_limit_for(&now).as_secs() / 60,
+            command_from_settings: now.command_limit_minutes.is_none(),
+        };
+        (facts, s.settings.auto_mode, build.limits_before_first_build)
+    }
+
+    /// Post `card` as a question in the project's inbox and wait for its answer; none when nobody
+    /// answered in time.
+    fn ask_card(&mut self, card: &limits::Card) -> Result<Option<Answer>, ToolError> {
+        let kind = craft_anything_engine::inbox::RequestKind::Question;
+        let id = self.inbox.post(kind, &card.title, &card.detail, card.choices.clone(), card.allow_text, None)?;
+        self.relay_inbox();
+        let stop = self.stop.clone();
+        let answer = self.inbox.try_wait(&id, LIMITS_WAIT, &|| stop.is_cancelled())?;
+        self.stop.check()?;
+        Ok(answer)
+    }
+
+    /// "Start, and use these for every new project": new projects' first builds don't show the
+    /// card any more. Saved into config.toml as it is on disk now, not from this run's copy of the
+    /// settings, which may be older than a change made since. A save that fails is said, and the
+    /// build goes on.
+    fn stop_asking_new_projects(&self) {
+        let path = {
+            let mut s = self.engine.session();
+            s.settings.build.limits_before_first_build = false;
+            s.config_dir().join("config.toml")
+        };
+        let mut saved = craft_anything_engine::Settings::load_from(&path);
+        saved.build.limits_before_first_build = false;
+        if let Err(e) = saved.save_to(&path) {
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!(
+                    "Couldn't save that new projects start without this card ({}). Turn off \"Show the limits before a new project's first build\" in Settings › Builds instead.",
+                    e.message
+                ),
+            }));
+        }
+    }
+
+    /// The spending limit picked on the changed-limits card, which is offered only to a project
+    /// with none. One the person set while the card waited is theirs, and stays; a project file
+    /// that can't be read now stops the build with nothing written.
+    fn set_offered_spending(&mut self, ws: &mut Workspace, limit: Option<f64>) -> Result<(), ToolError> {
+        ws.try_set_person(|m| {
+            if m.build_budget_usd.is_none() {
+                m.build_budget_usd = limit;
+            }
+            m.limits_to_tell = None;
+            Ok(())
+        })?;
+        let text = match ws.manifest.build_budget() {
+            Some(limit) => format!("This project's spending limit is {}.", spending::usd(limit)),
+            None => "This project has no spending limit.".to_string(),
+        };
+        self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+        Ok(())
     }
 
     /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.
@@ -2018,6 +2444,14 @@ impl Worker {
             } else if let Some(id) = agent.session_id() {
                 Self::remember_session(ws, Some(id), deep)?;
             }
+            // Our own loop held a request back at the spending limit: it was never sent, and the
+            // turn carries on from it once the person allows (R5.3).
+            // A coding agent that ended its turn at its cap is asked about the same way.
+            if let Some(spend) = self.gate.as_ref().and_then(|g| g.take_refused()).or_else(|| self.spend.capped.take()) {
+                self.carry_on_after_hold(ws, &spend)?;
+                retry = true;
+                continue;
+            }
             match result {
                 Err(_) if lost && let Some(f) = fresh.take() => {
                     self.step(
@@ -2030,6 +2464,7 @@ impl Worker {
                     let additional: Vec<_> =
                         self.taken_in_turn.iter().filter(|note| !self.carried_in_prompt.iter().any(|carried| carried.matches_note(note))).cloned().collect();
                     prompt = f + &taken_prompt(&additional);
+                    self.refresh_agent_cap(ws)?;
                     retry = false;
                     restarting_lost = true;
                 }
@@ -2085,6 +2520,11 @@ impl Worker {
                     drop(shown);
                     self.stop.check()?;
                     agent.waited_to_retry(began.elapsed());
+                    // A coding agent on a key whose failed try reported no cost isn't tried again
+                    // unasked: that try may have been billed (R5.3). What it was billed is off
+                    // the next one's cap.
+                    self.check_unknown_try(ws)?;
+                    self.refresh_agent_cap(ws)?;
                     retry = true;
                 }
                 r => return r.map(|reply| SubmittedTurn { reply, prompt, fresh }),
@@ -2112,6 +2552,8 @@ impl Worker {
     ) -> Result<String, ToolError> {
         self.accepted_in_turn = false;
         self.stop.check()?;
+        // Until its report says what it cost, a try's cost is not known.
+        self.spend.last_try_cost_unknown = true;
         let mut accepted = false;
         let result = self.inbox.with_reservation(|inbox| {
             self.stop.check()?;
@@ -2169,6 +2611,8 @@ impl Worker {
         result?;
         let mut reply = String::new();
         let mut failed = None;
+        // What the finished turn billed a key, as the limit counts it.
+        let mut turn_billed = 0.0;
         let mut said = HashMap::new();
         // An API builder's next tool (a decompile waiting on Ghidra, #1714) may already hold the
         // session when its last one finishes: the refresh waits for a free moment, so the loop
@@ -2226,7 +2670,16 @@ impl Worker {
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
                 if done {
-                    self.record_usage(Some(&e));
+                    let counted = self.spend.as_billed(&e);
+                    // The cap held for a coding agent's turn becomes what the turn reports.
+                    self.spend.turn_reported(&counted);
+                    self.record_usage(Some(&counted));
+                    // A request the limit held back was never sent: its turn's empty report isn't
+                    // spending whose cost is unknown.
+                    let withheld = self.gate.as_ref().is_some_and(|g| g.has_refused())
+                        && matches!(counted, AgentEvent::TurnDone { input_tokens: 0, output_tokens: 0, .. });
+                    self.spend.last_turn_unaccounted |= spending::turn_unaccounted(&counted) && !withheld;
+                    turn_billed = spending::billed_in(&counted);
                 }
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
@@ -2239,6 +2692,14 @@ impl Worker {
                         self.emit(RunEvent::Step { step: Step::Build, text: line });
                     }
                     self.stop.check()?;
+                    // A coding agent on a key that stopped at the cap it was given hasn't failed:
+                    // it reached the spending limit, which the run asks about (R5.3).
+                    if let Some((m, _)) = &failed
+                        && let Some(spend) = self.spend.ended_at_cap(&ws.root, turn_billed, m)
+                    {
+                        self.spend.capped = Some(spend);
+                        return Ok(reply);
+                    }
                     // An agent-level error (sign-in, crash, limits) ends the run: checking a
                     // build that never happened would only mislead.
                     if let Some((m, r)) = failed {

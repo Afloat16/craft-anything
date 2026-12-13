@@ -7,7 +7,7 @@ is `crates/engine/src/versioned.rs`.
 
 | File | Owner | Current version | Older files | Newer files |
 |---|---|---|---|---|
-| `<project>/craft.json` | `engine::workspace` (`Manifest`) | `MANIFEST_VERSION` = 8 (`version`; missing = 0; 3 adds `approvals`, 4 adds the saved builder session's mode `agent_session_deep`, 5 adds the current capture's mode `capture_deep`, 6 adds the toolchain a move to another language was confirmed with, `toolchain`, 7 adds the optional website-language choice `website_language`, 8 adds an optional immutable project `generation` without changing version-7 fields; a version-3 session and a version-4 capture migrate as Deep) | brought forward, saved as current | opened read-only: saving is refused, also by a build that read the file before a newer one brought it forward (builds before version 6 don't check this, so close them before running a newer one on the same project) |
+| `<project>/craft.json` | `engine::workspace` (`Manifest`) | `MANIFEST_VERSION` = 11 (`version`; missing = 0; 3 adds `approvals`, 4 adds the saved builder session's mode `agent_session_deep`, 5 adds the current capture's mode `capture_deep`, 6 adds the toolchain a move to another language was confirmed with, `toolchain`, 7 adds the optional website-language choice `website_language`, 8 adds the build spending limit `build_budget_usd` (none for an older project), 9 adds the project's own command time limit `command_limit_minutes` (none for an older project, which uses the one in Settings), 10 adds what the next build first tells about the build limits `limits_to_tell` (`new` for a project made by the app, CLI or MCP; an older project migrates as `changed`, so its next build says once that the limits changed), 11 adds the optional immutable project `generation` without changing older fields; a version-3 session and a version-4 capture migrate as Deep) | brought forward, saved as current | opened read-only: saving is refused, also by a build that read the file before a newer one brought it forward (builds before version 6 don't check this, so close them before running a newer one on the same project) |
 | `<project>/inbox/project-lifecycle.json` | `engine::workspace::lifecycle` (under the permanent `inbox/project.lock`) | `kind = "craft-anything-project-lifecycle"`, `version = 1`; generation, original creation time, `app_in_root` and `preparing`/`active`/`terminal` state | only a legacy manifest without a generation can initialize a missing record on its first mutation; reads do not create it | unknown, malformed, linked or non-regular records are preserved and writes are refused |
 | `<project>/inbox/build-progress.json` | `engine::workspace::progress` (`BuildProgress`; written only by the rebuild run) | `BUILD_PROGRESS_VERSION` = 2 (`version`; missing = 0; 2 adds `checked`, the round kept while nothing it looked at changes) | brought forward; an absent file starts with no counted turns | the build stops and the record is left unchanged |
 | `<project>/inbox/queued-request.json` | `ai::rebuild::queued_request` (`QueuedRequest`; written before a run joins the queue) | 5 (`version`, required; `message` and original request time `asked`, optional `shown`, `shown_pictures` and `carried_notes` defaulting to empty lists; optional `feed_display` distinguishes new feed material from instructions already displayed; required nonempty `request_parts` preserves each request or note's time, words, settings display, pictures and feed display; schema derived from the record type) | version 1 has no carried-note identities, so separately waiting notes are preserved; versions 1 and 2 have no request time and migrate with the Unix epoch; versions 1–3 display the original `shown` request; versions 1–4 migrate as one intact legacy part; an absent file means no queued request | the start stops and the record is left unchanged |
@@ -15,12 +15,13 @@ is `crates/engine/src/versioned.rs`.
 | `<project>/inbox/notes/<id>*.json` | `ai::rebuild::notes` | 1 (`version`; original `left` request, exact attached `questions` and `delivered` feed flag; optional `original` preserves a restored legacy identity independently of the runtime time; optional `returned` identifies a confirmed lost or empty turn's returned note; the filename records pending, prepared, submitting, accepted or hook-read ownership) | unversioned notes keep their original payload; missing questions and delivery metadata default to empty and false; absent `original` uses `returned` when present; absent `returned` does not establish a confirmed return | recovery stops without changing the files; hooks leave them unclaimed |
 | `<project>/inbox/notes/accepted/<identity>.json` | `ai::rebuild::notes` | 1 (`version` and `identity`; SHA-256 of canonical JSON for the complete carried note: numeric id, original text, shown text, pictures and optional original time) | absent means no acceptance evidence at this identity; an existing submitting record still prevents automatic replay; full-payload `<id>.accepted.json` records remain readable | an unsupported, malformed, linked, non-regular or oversized referenced receipt is preserved and recovery or submission is refused |
 | `<project>/inbox/notes/withdrawn/<identity>.json` | `ai::rebuild::notes` | 1 (`version` and `identity`; the same complete carried-note fingerprint as acceptance, recording successful withdrawal rather than delivery) | absent means no withdrawal evidence for this identity; a fresh memory-only request remains usable | an unsupported, malformed, linked, non-regular or oversized referenced receipt is preserved and withdrawal, recovery or submission is refused |
-| `config.toml` (`settings::config_dir()`) | `engine::settings` (`Settings`) | `SETTINGS_VERSION` = 2 (`version`; missing = 0; 2 moved `[engines.ghidra] enabled` to `deep_mode`) | brought forward | loaded, never saved over |
+| `config.toml` (`settings::config_dir()`) | `engine::settings` (`Settings`) | `SETTINGS_VERSION` = 3 (`version`; missing = 0; 2 moved `[engines.ghidra] enabled` to `deep_mode`, 3 added `project_folders` and `existing_files`) | brought forward | loaded, never saved over |
 | `<name>.cany/project.toml` | `engine::project` (`ProjectMeta`) | `FORMAT_VERSION` = 1 (`format_version`, required) | brought forward | refused, with "update Craft Anything" |
 | `<project>/transcript.json` | `ai::context` (the API builder's conversation) | `TRANSCRIPT_VERSION` = 2 (`{version, deep, history}`; a version-1 transcript counts as Deep) | read as before; one without `deep` is resumed only in Deep | skipped when resuming (see [Newer files](#newer-files)) |
 | `<project>/app/mechanics.json` | `engine::mechanics` (written by the builder, read by `MechanicsCheck`) | `MECHANICS_VERSION` = 1 (`version`; missing = 1) | — | the check fails and says so |
 | `<project>/checks/round-N/self-test.json` | `engine::self_test` (written by the built game's `--self-test`, read by `SelfTestCheck`) | 1 (`version`; missing = 1) | — | the check fails and says so |
 | `<project>/usage.json` | `engine::workspace` (`ProjectUsage`; written by builds and questions) | `USAGE_VERSION` = 2 (`version`; missing = 0; 2 adds `restarted`, so a build that reads up to 1 refuses a restarted record instead of saving it without the mark) | brought forward, saved as current; a version-1 record without `restarted` migrates as `false`, one that has it keeps it; absent `tokens_incomplete` means no missing token counts were recorded | read as far as its fields are known, never written over |
+| `<project>/inbox/spending-holds.json` | `ai::rebuild::ledger` (written only under the OS lock on `<project>/inbox/spending.lock`, by builds' own agent loops) | `LEDGER_VERSION` = 1 (`{version, holds}`; each hold has `id`, `owner` (the build run), `pid`, `at_ms`, `usd`, `settled` and `unknown`) | — (an absent file holds nothing) | unreadable, malformed and newer ledgers are left as they are, and a build with a spending limit stops and asks before its next request |
 | `<project>/questions.json` | `engine::questions` (`AskedQuestion`, written by `rebuild_question_ask`) | `QUESTIONS_VERSION` = 1 (`{version, items}`) | read as before | read as far as its fields are known |
 | `<project>/pinned/<n>/pin.json` | `engine::pins` (`Pin`) | `PIN_VERSION` = 3 (`version`; missing = 1, any other value that is not a whole number is refused; 2 records the selected program for a copied direct launch; 3 marks a website's pin, `site`) | brought forward | read as far as its fields are known, never written over (renaming is refused) |
 | `<folder>/standin.json` | `engine::tools::standin_tools` (`analysis::standin::StandIn`; written only by `web_standin_build`) | `STANDIN_VERSION` = 2 (`version`, required; 2 adds each sample's place in the recording, `order`, and `write` for an answer to a write; a version-1 file has neither: its answers replay in turn, and a write gets each one once) | brought forward | refused, with "update Craft Anything", and never written over |
@@ -32,7 +33,7 @@ A saved `User` message with pictures is `{text, pictures: [paths]}`, where the p
 copies in the project's `attachments/`; one without pictures stays the plain string earlier
 versions wrote.
 
-Other JSON in a project (`assets.json`, `inbox/` except `build-progress.json`, `queued-request.json`, `queued-request-starts/`, `project-lifecycle.json`, `notes/` and `*.delivery.json`, `checks/`,
+Other JSON in a project (`assets.json`, `inbox/` except `build-progress.json`, `queued-request.json`, `queued-request-starts/`, `project-lifecycle.json`, `notes/`, `spending-holds.json` and `*.delivery.json`, `checks/`,
 evidence records) has no version yet; add one the first time its shape changes.
 
 The queued request keeps the person's words, attachment paths and original request time, not a
@@ -212,6 +213,20 @@ Projection notices are translated by the UI before literal question and reply va
 inserted; CLI and MCP keep their English wording. They are not written back into the conversation. UI reply writes also run on a
 worker; a failed submission keeps the typed draft.
 
+Every save of `<project>/craft.json` holds `<project>/inbox/craft.lock` from its reread of the
+file to its write, so no other save that takes the lock can land between them. The lock is
+owner-only on Unix; on Windows it inherits the permissions of the inbox it lives in. A save that
+cannot take the lock within two seconds reports that another writer is saving the project and
+writes nothing. The lock is a leaf: no feed or request lock is taken while it is held. It lives
+inside the project's already-reserved `inbox/`, not at the root, so a save never opens or locks a
+file the person already has named `craft.lock` (a copy still carries it as app content); an
+existing project gets the inbox and the lock on its next save. A file system that cannot lock
+files fails the save with its file-system error, as the feed lock does, so a project on such a
+drive can't be saved at all; that is a recorded choice, not a fallback to an unlocked write.
+Saving does not remove the lock file; copies exclude the inbox and
+ordinary deletion removes it with the other records, while a root-level `craft.lock` stays the
+person's file. The lifecycle reservation is taken before this manifest lock, so deletion and replacement cannot change its owner during a save.
+
 Every feed save holds the permanent owner-only regular `<project>/inbox/feed.lock`, rereads the
 latest feed, and keeps receipt-bound replies saved by other request writers. Lock ordering is
 project lifecycle reservation, request, then feed; saving never takes a request lock. A live
@@ -224,7 +239,7 @@ removes its payload while retaining the project reservation described below. A r
 
 ## Project creation, copying and deletion
 
-New projects have a random 128-bit hexadecimal `generation` in version-8 `craft.json`. A copy
+New projects have a random 128-bit hexadecimal `generation` in version-11 `craft.json`. A copy
 gets its own generation and publishes its manifest only after copying app, reference and
 capture payloads. Activation of the separate reservation record follows the manifest write.
 An interrupted copy without a manifest remains an unpublished `preparing` reservation; a
@@ -462,6 +477,43 @@ claimed or accepted it, the stale retry keeps its in-memory request for reconcil
 cannot recreate the payload or retire the successor's receipt. Closing before return writes
 succeed still loses memory-only data.
 
+### The spending ledger
+
+`inbox/spending-holds.json` holds what requests under way have reserved against the project's
+spending limit (R5.3). Before Craft Anything's own agent loop sends a request billed to an API key
+(a builder step, a summary that makes room, a retry), it takes the lock on `inbox/spending.lock`
+(waiting up to two seconds, as the feed's lock does), reads `usage.json` and the ledger, and
+reserves the request's worst case: its estimated input at the dearer of the input and cache-write
+prices plus every output token it may write. A request that could take what API keys were billed
+and what is reserved past the limit isn't sent. A reservation is then settled one of two ways.
+At a known cost: what the answer cost, or nothing for a request the service turned away with an
+error status (a rate limit, a refused key, a server error; not a 408 or 504, after which the model
+may still have run) or never got (no connection made); it leaves the ledger, under the same lock,
+once the turn's cost is saved in `usage.json` (when the saved report carries no cost, because
+another of the turn's requests had no price, it is kept, `unknown` set, as below). At its worst
+case, with `unknown` set, when what it cost can't be known (an answer cut off, a wait that ran out
+after the request was sent, a stop): no turn's report includes that cost, so it stays until the
+build run that made it ends. A request is held at the output bound it is sent with; on a service
+that refuses both of the OpenAI-compatible bound fields (`max_tokens`, `max_completion_tokens`),
+or silently ignores the one it is sent, a longer answer can go over what was held by the
+difference, which is counted when it is settled. A coding agent that
+takes a cap of its own (Claude Code) is given what is left, and that is held here for its turn
+the same way, settled at the cost the turn reports (kept, `unknown` set, when it reports none).
+A build run that ends takes all its reservations with it. A process's own reservations count while its
+run is alive there; another process's count for two hours after that process last changed the
+ledger (each change confirms its live runs' reservations), so one a process that ended left
+behind lapses then. The file and its lock live in the owned inbox, so copies exclude them and
+deleting a project removes them, and a builder's shell command that names either is judged as a
+change to the project's records.
+
+A gate retains its run's original project identity. Reserving, settling and removing its holds
+first reserve that generation, before taking the spending lock; a late request or cleanup cannot
+create even a spending lock in a replacement project at the same path. Usage saves hold the same
+project reservation before the ledger and usage locks. A turn's known settlements stay associated
+with whether its report included their cost while a busy project delays the save. A later priced
+turn cannot retire costs its earlier report omitted, and a periodic time save does not retire a
+request whose turn has not yet reported.
+
 ## Newer files
 
 Craft Anything does not migrate newer files backward when reading them. What happens when saving
@@ -477,7 +529,9 @@ build later saves a transcript to the same path, it replaces the existing file.
 
 A file that can't be parsed is not "newer": `config.toml` is set aside as `config.toml.broken` and
 defaults are used; an unreadable `craft.json` gives a plain-English error when opened and is left
-out of the project list.
+out of the project list. A save from a copy read earlier (a running build's) is refused while the
+file can't be read, so it is never written over. Only explicit project creation publishes a new
+`craft.json`; a writer that previously opened a project refuses a manifest that has disappeared.
 
 ## Adding a migration step
 

@@ -569,6 +569,8 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -764,6 +766,8 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -1878,6 +1882,8 @@ fn an_api_backend_builds_with_the_build_tools() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -2095,6 +2101,8 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3659,7 +3667,34 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
     }
+}
+
+/// #2429: a coding agent's builder gets the project's own command limit when it set one lower than
+/// Settings, and the Settings one when it set none.
+#[test]
+fn a_coding_agents_builder_gets_the_projects_command_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "A thing", craft_anything_engine::workspace::TargetRef::None).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Claude".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let w = check_worker(&ws, false);
+    let settings = w.engine.session().settings.build.command_limit();
+    assert_eq!(w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit, settings, "none of its own: the Settings one");
+    ws.manifest.command_limit_minutes = Some(5);
+    let own = w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit;
+    assert!(own < settings, "its own lower one: {own:?} against {settings:?}");
 }
 
 #[cfg(unix)]
@@ -4261,6 +4296,8 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4312,6 +4349,8 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4359,6 +4398,8 @@ fn a_stopped_build_answers_the_check_it_took() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4542,6 +4583,8 @@ fn decompiling_once_is_remembered_by_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4615,6 +4658,8 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4791,6 +4836,40 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
     let b = brief(&ws, "app", false, false, None, false, None);
     assert!(b.contains(kinds::RUNS_BRIEF) && !b.contains("Give the program a `--screenshot"), "{b}");
     assert_eq!(kinds::runs::captured(&ws).len(), 1, "the runs check applies, the picture check doesn't");
+    // Pictures of a console original don't ask for a screenshot it can't take.
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains("reference/picture-1.png") && !b.contains("--screenshot"), "{b}");
+    assert!(!pictures_reminder(&ws, true).contains("screenshot"));
+}
+
+#[test]
+fn a_console_stack_with_no_original_is_checked_by_its_build_not_pictured() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Tally", "Build a word counter", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    // Something that builds and has no --screenshot option, so the picture check would fail it.
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Tally</h1>").unwrap();
+    let ids = |ws: &Workspace| check_worker(ws, false).run_checks(ws, &AppKind, 1).unwrap().into_iter().map(|c| c.check).collect::<Vec<_>>();
+
+    ws.manifest.stack = "Rust (console)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains(kinds::CONSOLE_BRIEF) && !b.contains("--screenshot"), "{b}");
+    for sees in [true, false] {
+        assert!(!pictures_reminder(&ws, sees).contains("screenshot"), "{sees}");
+    }
+    assert_eq!(ids(&ws), ["build"]);
+
+    ws.manifest.stack = "Rust + egui (eframe)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, true, None, false, None);
+    assert!(b.contains("Give the program a `--screenshot") && !b.contains(kinds::CONSOLE_BRIEF), "a windowed app is still pictured: {b}");
+    assert!(pictures_reminder(&ws, true).contains("fresh screenshot"));
+    assert_eq!(ids(&ws), ["build", "app-screenshot"]);
 }
 
 #[test]
@@ -4872,6 +4951,8 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5030,6 +5111,9 @@ fn a_new_project_gets_the_settings_it_started_with() {
     assert_eq!(ws.manifest.builder.as_deref(), Some("Claude"), "the picked builder is written");
     assert!(ws.manifest.generate_assets, "the asset choice is written");
     assert_eq!(ws.manifest.asset_budget_usd, session.settings.assets.budget(), "the budget comes from settings");
+    let limit = ws.manifest.build_budget();
+    assert!(limit.is_some() && limit == session.settings.build.spending_limit(), "the build spending limit comes from settings: {limit:?}");
+    assert_eq!(ws.manifest.limits_to_tell, Some(craft_anything_engine::workspace::LimitsToTell::New), "its first build names its limits first");
     assert_eq!(ws.manifest.request, "A game");
 }
 
@@ -5347,6 +5431,8 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5411,6 +5497,8 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5486,6 +5574,8 @@ fn the_builders_conversation_travels_with_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5572,6 +5662,8 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5674,6 +5766,8 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
             long_step: Default::default(),
+            spend: Default::default(),
+            gate: None,
             assets: false,
             usage: None,
             self_check: None,

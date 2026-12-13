@@ -53,7 +53,7 @@ fn usage_retains_a_busy_turn_once_and_never_replays_it_into_a_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default() });
+    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() });
     let turn = AgentEvent::TurnDone {
         backend: "fixture".into(),
         input_tokens: 17,
@@ -89,7 +89,7 @@ fn stopping_a_busy_usage_flush_ends_its_wait_without_acknowledging_the_sample() 
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "Original", "Build it", TargetRef::None).unwrap();
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default() });
+    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() });
     worker.usage.as_mut().unwrap().record(Some(&AgentEvent::TurnDone {
         backend: "fixture".into(),
         input_tokens: 17,
@@ -115,6 +115,79 @@ fn stopping_a_busy_usage_flush_ends_its_wait_without_acknowledging_the_sample() 
     .expect("a stopped run must finish its current reservation attempt without retrying");
     assert_eq!((pending.input_tokens, pending.output_tokens, pending.cost_usd), (17, 9, 0.5));
     assert!(!ws.root.join(craft_anything_engine::workspace::USAGE_FILE).exists());
+}
+
+#[test]
+fn deferred_usage_keeps_unreported_costs_held_and_retires_only_reported_costs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Paid", "Build it", TargetRef::None).unwrap();
+    ws.set_person(|m| m.build_budget_usd = Some(10.0)).unwrap();
+    let gate = ledger::SpendGate::for_project(ws.identity().unwrap());
+    let mut worker = check_worker(&ws, false);
+    worker.gate = Some(Arc::clone(&gate));
+    worker.usage = Some(UsageClock { identity: ws.identity().unwrap().clone(), since: Instant::now(), pending: ProjectUsage::default(), gates: Vec::new() });
+    let prices = std::collections::BTreeMap::from([(
+        "fixture".into(),
+        crate::config::Price { input_per_mtok: 1.0, output_per_mtok: 1.0, cache_read_per_mtok: None, cache_write_per_mtok: Some(1.0) },
+    )]);
+    let settle = |cost| gate.reserve("fixture", 1_000_000, 0, &prices).unwrap().unwrap().settle(Some(cost));
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "fixture".into(),
+        input_tokens: 17,
+        output_tokens: 9,
+        tokens_unknown: false,
+        cost_usd,
+        cost_is_estimate: false,
+    };
+
+    // One request had a known price, but another did not: this turn's aggregate report
+    // carries no cost. A copy delays its usage save until after a later, priced turn.
+    settle(0.5);
+    let copy = ws.reserve_exclusive().unwrap();
+    worker.record_usage(Some(&turn(None)));
+    drop(copy);
+    settle(0.25);
+    worker.record_usage(Some(&turn(Some(0.25))));
+    assert_eq!(ProjectUsage::read(&ws.root).known().unwrap().api_billed_usd, 0.25);
+    assert_eq!(ledger::reserved(&ws.root), Some(0.5), "the earlier report never included this cost");
+
+    // A periodic time save can run after a request settles but before TurnDone. It must
+    // neither drop that reservation nor make it impossible to retire when the report arrives.
+    settle(0.125);
+    worker.record_usage(None);
+    assert_eq!(ledger::reserved(&ws.root), Some(0.625));
+    worker.record_usage(Some(&turn(Some(0.125))));
+    worker.finish_usage();
+    assert_eq!(ledger::reserved(&ws.root), Some(0.5));
+    let saved = ProjectUsage::read(&ws.root).known().unwrap();
+    assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (51, 27, 0.375));
+
+    // A separate extractor's cost can wait for the copy until after the builder resumes.
+    // The original gate must still be retired when its retained sample finally saves.
+    let extractor = ledger::SpendGate::for_project(ws.identity().unwrap());
+    extractor.reserve("fixture", 1_000_000, 0, &prices).unwrap().unwrap().settle(Some(0.25));
+    worker.gate = Some(Arc::clone(&extractor));
+    let copy = ws.reserve_exclusive().unwrap();
+    worker.record_usage(Some(&turn(Some(0.25))));
+    drop(copy);
+    worker.gate = None;
+    worker.finish_usage();
+    assert_eq!(ledger::reserved(&ws.root), Some(0.5));
+    let saved = ProjectUsage::read(&ws.root).known().unwrap();
+    assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (68, 36, 0.625));
+
+    // The request itself can finish while the copy holds the project, before usage is
+    // recorded. Retrying its settlement must not leave both the worst case and saved cost.
+    let ticket = gate.reserve("fixture", 1_000_000, 0, &prices).unwrap().unwrap();
+    let copy = ws.reserve_exclusive().unwrap();
+    ticket.settle(Some(0.125));
+    worker.gate = Some(Arc::clone(&gate));
+    worker.record_usage(Some(&turn(Some(0.125))));
+    drop(copy);
+    worker.finish_usage();
+    assert_eq!(ledger::reserved(&ws.root), Some(0.5));
+    let saved = ProjectUsage::read(&ws.root).known().unwrap();
+    assert_eq!((saved.input_tokens, saved.output_tokens, saved.api_billed_usd), (85, 45, 0.75));
 }
 
 #[test]
