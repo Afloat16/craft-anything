@@ -294,7 +294,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let project = Workspace::create(directory.path(), "Notes", "A reserved folder", TargetRef::None).unwrap();
         std::fs::write(project.root.join("notes.txt"), b"personal notes").unwrap();
-        project.delete().unwrap();
+        project.clone().delete().unwrap();
         let lock = craft_anything_platform::fs::open_lock_file(&project.inbox_dir().join("project.lock"), false).unwrap();
         lock.lock().unwrap();
         let mut app = make_app(directory.path(), Vec::new());

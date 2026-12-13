@@ -3998,7 +3998,10 @@ mod tests {
 
     #[test]
     fn an_activity_popout_keeps_the_retained_run_shown_inline() {
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
         let DisplacedRuns { directory: _directory, first, replacement, first_runs, replacement_runs, mut app, .. } = displaced_runs(false);
         assert!(first_runs.send(&first.root, RunEvent::Step { step: Step::Build, text: "Only Alpha's activity".into() }));
         assert!(replacement_runs.send(&replacement.root, RunEvent::Step { step: Step::Build, text: "Only Beta's activity".into() }));

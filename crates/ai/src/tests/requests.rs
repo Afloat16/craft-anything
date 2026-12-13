@@ -113,7 +113,7 @@ fn a_late_builder_request_does_not_recreate_or_write_into_another_project() {
         let request = Call::start(Some(Count { backend, model: "m", tag: &retry, stop: None }));
         if deleted {
             // A pending backend request must not hold a reservation that blocks deletion.
-            original.delete().unwrap();
+            original.clone().delete().unwrap();
             if replaced {
                 Workspace::create_at(&root, "Replacement", "Keep this new project", TargetRef::None, None).unwrap();
             }
