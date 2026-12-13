@@ -18,7 +18,7 @@
 //! `locate` (what to study in a local target) and `output` (what a build produced).
 
 use crate::cli_agents::{Builder, CliSpec};
-use crate::{AgentEvent, AiHub, BackendKind, Conversation, Role};
+use crate::{AgentEvent, AiHub, BackendKind, BuilderOptions, Conversation, Role};
 use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
@@ -444,12 +444,14 @@ impl RebuildRun {
                 }
                 Some(hub.start_builder(
                     &entry,
-                    opts.beginner,
-                    Some(ws.transcript_path()),
-                    run_deep,
-                    Some(notes::notes_dir(&ws.inbox_dir())),
-                    Some(ws.identity()?.clone()),
-                    gate.clone(),
+                    BuilderOptions {
+                        beginner: opts.beginner,
+                        transcript: Some(ws.transcript_path()),
+                        deep: run_deep,
+                        notes: Some(notes::notes_dir(&ws.inbox_dir())),
+                        project_identity: Some(ws.identity()?.clone()),
+                        spend_gate: gate.clone(),
+                    },
                 )?)
             }
         };

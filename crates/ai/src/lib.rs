@@ -649,6 +649,21 @@ pub fn tools() -> Vec<craft_anything_engine::ToolSpec> {
     v
 }
 
+/// The mode and project state for one API builder conversation.
+pub struct BuilderOptions {
+    pub beginner: bool,
+    /// Keep and resume the conversation in this file, only in the same mode.
+    pub transcript: Option<PathBuf>,
+    /// The run's explicit mode; a tool starting a build may already hold the session.
+    pub deep: bool,
+    /// The build's notes folder, read between tool steps.
+    pub notes: Option<PathBuf>,
+    /// The original project generation that owns the transcript and notes.
+    pub project_identity: Option<craft_anything_engine::workspace::ProjectIdentity>,
+    /// The build's hold on its spending limit, when billed to an API key.
+    pub spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
+}
+
 /// Entry point for the UI and CLI.
 pub struct AiHub {
     pub engine: Arc<Engine>,
@@ -1493,21 +1508,10 @@ impl AiHub {
     /// A builder conversation on an API backend: our agent loop with the Build toolset (files and
     /// commands in the project) enabled from the start, and room for a long build. In Deep mode
     /// every toolset is enabled, so it can look inside the original with all of them.
-    /// `transcript`: where the conversation is kept, and resumed from when it's there in this
-    /// mode. `deep` is the run's mode, given by the caller: a tool that starts a build holds the
-    /// session (#1102). `notes`: the build's notes folder, read between tool steps. `spend_gate`:
-    /// the build's hold on its spending limit, for a builder billed to an API key (R5.3).
-    pub fn start_builder(
-        &self,
-        entry: &BackendEntry,
-        beginner: bool,
-        transcript: Option<PathBuf>,
-        deep: bool,
-        notes: Option<PathBuf>,
-        project_identity: Option<craft_anything_engine::workspace::ProjectIdentity>,
-        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
-    ) -> Result<ApiConversation, ToolError> {
+    /// The caller supplies the mode and the original project's state together in `options`.
+    pub fn start_builder(&self, entry: &BackendEntry, options: BuilderOptions) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
+        let BuilderOptions { beginner, transcript, deep, notes, project_identity, spend_gate } = options;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
         let project = project_identity.as_ref().map(|identity| identity.root().to_path_buf());
         self.start_loop(
