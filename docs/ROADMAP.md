@@ -701,6 +701,10 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
+- [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
+      reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
+      its own shell commands; it said the limit reached none of them (#2973) — claimed:
+      justinjohn0306, branch bugfix/r5.3-codex-limit-note
 
 ### R5.4 Local models can build
 Owner: open · Status: todo
@@ -948,6 +952,8 @@ been run live.
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
+- [x] Keep empty streamed text blocks and turns emptied by context trimming out of Claude API
+      requests, retaining signed thinking, tool calls and empty tool results
 - [x] Show the wait and attempt count during temporary builder failures, then explain how to
       continue the saved project if all three retries fail (#2502)
 - [x] `rebuild --backend <an API backend>` still adds the first agent app it finds to the person's
@@ -2114,6 +2120,13 @@ Owner: open · Status: in progress
       not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
       inactive cases; commit `8a797cd3`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [x] A Cargo target table keyed by a literal triple is matched by rebuilding the triple from the
+      host's parts, so a near miss counts: on `x86_64-unknown-linux-gnu`,
+      `[target.x86_64-unknown-linux-gnueabi.dependencies]` is read as this build's, and a table
+      for a target whose environment spelling the code can't rebuild (an x32 target's `gnux32`,
+      Mac Catalyst's `macabi`) is left out. Match Cargo's exact `TARGET` from a build script
+      instead, and cover the exact and near-miss cases (review of #2604); PR #2715
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-exact-target-triple
 - [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
       `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
       `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
@@ -3395,6 +3408,9 @@ Owner: open · Status: in progress
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
+- [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
+      program as Flutter or directing the reader to its supposed Dart code (#2738).
+      — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
 - [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
       — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
@@ -3662,6 +3678,11 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Read a signed hex blob default, bare or in parentheses, as SQLite does: a unary plus keeps the
+      blob, so `DEFAULT (+X'41')` is a one-byte blob `A`, and a unary minus is the number at the start
+      of the blob's bytes, negated and taken with the column's affinity, so `DEFAULT (-X'41')` is 0 and
+      `DEFAULT (-X'3132')` is -12; all of them showed NULL with a note before.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-parenthesized-signed-blob-default-li
 - [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
       parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
       rows written before the column existed; they showed NULL with the note until this change. A
