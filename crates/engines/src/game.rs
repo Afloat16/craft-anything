@@ -550,6 +550,7 @@ pub struct Places {
     pub program_files: Vec<PathBuf>,
     pub program_data: Option<PathBuf>,
     pub app_data: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
     pub home: Option<PathBuf>,
     /// The Steam client location registered on Windows, if present.
     pub steam_root: Option<PathBuf>,
@@ -558,6 +559,8 @@ pub struct Places {
     /// Explicit Visual Studio or VC toolset directories (`VSINSTALLDIR`, `VCINSTALLDIR`, `VCToolsInstallDir`).
     pub vs_roots: Vec<PathBuf>,
     pub applications: Option<PathBuf>,
+    /// The folder every account on a Mac shares, where the Epic launcher puts its engines.
+    pub shared: Option<PathBuf>,
     /// Craft Anything's own engine store (where it puts Godot).
     pub store: PathBuf,
     /// Look on PATH too (off in tests).
@@ -580,11 +583,13 @@ impl Places {
             program_files: [env("ProgramFiles"), env("ProgramFiles(x86)"), env("ProgramW6432")].into_iter().flatten().collect(),
             program_data: env("ProgramData"),
             app_data: env("APPDATA"),
+            local_app_data: env("LOCALAPPDATA"),
             home: env("HOME").or_else(|| env("USERPROFILE")),
             steam_root,
             unreal_root: env("UE_ROOT"),
             vs_roots: [env("VSINSTALLDIR"), env("VCINSTALLDIR"), env("VCToolsInstallDir")].into_iter().flatten().collect(),
             applications: cfg!(target_os = "macos").then(|| PathBuf::from("/Applications")),
+            shared: Some(PathBuf::from("/Users/Shared")),
             store,
             use_path: true,
         }
@@ -600,7 +605,11 @@ pub fn inventory(p: &Places) -> Inventory {
     if let Some(cargo) = p.use_path.then(|| craft_anything_platform::which("cargo")).flatten() {
         engines.push(Installed { builder: Builder::Rust, version: String::new(), program: cargo });
     }
-    engines.sort_by(|a, b| (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| version_key(&b.version).cmp(&version_key(&a.version))));
+    // Unity's own editor before a Tuanjie one of any version: a Unity project needs no switch (#2788).
+    let tuanjie = |i: &Installed| i.program.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Tuanjie.exe"));
+    engines.sort_by(|a, b| {
+        (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| tuanjie(a).cmp(&tuanjie(b))).then_with(|| version_key(&b.version).cmp(&version_key(&a.version)))
+    });
     engines.dedup_by(|a, b| a.program == b.program);
     let cpp_tools = cpp_tools(p, engines.iter().find(|i| i.builder == Builder::Unreal));
     let first = |paths: Vec<PathBuf>| paths.into_iter().find(|x| x.exists());
@@ -613,6 +622,8 @@ pub fn inventory(p: &Places) -> Inventory {
             p.program_files
                 .iter()
                 .flat_map(|pf| ["Win64", "Win32"].map(|w| pf.join("Epic Games/Launcher/Portal/Binaries").join(w).join("EpicGamesLauncher.exe")))
+                // The rebuilt launcher installs for one person (#2980).
+                .chain(p.local_app_data.iter().map(|d| d.join("Epic Games/Launcher/EpicGamesLauncher.exe")))
                 .chain(p.applications.iter().map(|a| a.join("Epic Games Launcher.app")))
                 .collect(),
         ),
@@ -631,6 +642,8 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 
 fn unity_editors(p: &Places) -> Vec<Installed> {
     let mut roots: Vec<PathBuf> = p.program_files.iter().map(|pf| pf.join("Unity/Hub/Editor")).collect();
+    // Tuanjie, an editor built on Unity 2022 LTS, installs the same way from its own Hub (#2788).
+    roots.extend(p.program_files.iter().map(|pf| pf.join("Tuanjie/Hub/Editor")));
     roots.extend(p.applications.iter().map(|a| a.join("Unity/Hub/Editor")));
     roots.extend(p.home.iter().map(|h| h.join("Unity/Hub/Editor")));
     // Unity Hub's own folder: under %APPDATA% on Windows, under the home folder elsewhere.
@@ -656,7 +669,7 @@ fn unity_editors(p: &Places) -> Vec<Installed> {
             }
         }
     }
-    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity"];
+    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity", "Editor/Tuanjie.exe"];
     found.extend(roots.iter().flat_map(|r| subdirs(r)).filter_map(|dir| {
         let program = exes.iter().map(|e| dir.join(e)).find(|e| e.is_file())?;
         let version = dir.file_name()?.to_string_lossy().into_owned();
@@ -698,21 +711,50 @@ fn unreal_installs(p: &Places) -> Vec<Installed> {
     if let Some(home) = &p.home {
         roots.extend(unreal_registry_roots(&home.join(".config")));
     }
-    // The Epic Games Launcher lists its engine installs here.
-    if let Some(dat) = p.program_data.as_ref().and_then(|d| std::fs::read_to_string(d.join("Epic/UnrealEngineLauncher/LauncherInstalled.dat")).ok())
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&dat)
-    {
-        for i in v["InstallationList"].as_array().into_iter().flatten() {
-            if i["AppName"].as_str().is_some_and(|n| n.starts_with("UE_")) {
-                roots.extend(i["InstallLocation"].as_str().map(PathBuf::from));
-            }
-        }
-    }
-    let shared = [p.program_files.iter().map(|pf| pf.join("Epic Games")).collect::<Vec<_>>(), vec![PathBuf::from("/Users/Shared/Epic Games")]].concat();
-    roots.extend(shared.iter().flat_map(|d| subdirs(d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_"))));
+    roots.extend(epic_launcher_roots(p));
+    // The rebuilt launcher's default is the person's own folder (#2980).
+    let defaults = p.program_files.iter().chain(&p.home).chain(&p.shared).map(|d| d.join("Epic Games"));
+    roots.extend(defaults.flat_map(|d| subdirs(&d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_"))));
     roots.sort();
     roots.dedup();
     roots.iter().filter_map(|dir| unreal_install(dir)).collect()
+}
+
+/// The engine folders the Epic Games Launcher recorded. Where depends on its version (#2980): one
+/// list for every install, a file per install beside an empty list, or the rebuilt launcher's
+/// own list, one install per line.
+fn epic_launcher_roots(p: &Places) -> Vec<PathBuf> {
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok();
+    let read = |path: &Path| head(path, 1 << 20);
+    let mut roots = Vec::new();
+    let mut add = |name: &serde_json::Value, folder: &serde_json::Value| {
+        if let Some(folder) = folder.as_str().map(PathBuf::from)
+            && (name.as_str().is_some_and(|n| n.starts_with("UE_")) || folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_")))
+        {
+            roots.push(folder);
+        }
+    };
+    if let Some(epic) = p.program_data.as_ref().map(|d| d.join("Epic")) {
+        if let Some(v) = read(&epic.join("UnrealEngineLauncher/LauncherInstalled.dat")).and_then(|b| json(&b)) {
+            for i in v["InstallationList"].as_array().into_iter().flatten() {
+                add(&i["AppName"], &i["InstallLocation"]);
+            }
+        }
+        let records = std::fs::read_dir(epic.join("EpicGamesLauncher/Data/Manifests")).into_iter().flatten().flatten().map(|e| e.path());
+        for v in records.filter(|f| f.extension().is_some_and(|x| x == "item")).filter_map(|f| json(&read(&f)?)) {
+            if v["bIsIncompleteInstall"] != true {
+                add(&v["AppName"], &v["InstallLocation"]);
+            }
+        }
+    }
+    if let Some(list) = p.local_app_data.as_ref().and_then(|d| read(&d.join("com.epicgames.eglv2/installations.jsonl"))) {
+        for v in list.split(|b| *b == b'\n').filter_map(json) {
+            if v["complete"] != false {
+                add(&v["artifactId"], &v["dir"]);
+            }
+        }
+    }
+    roots
 }
 
 /// UnrealVersionSelector's per-user Linux registry. Only the Installations section contains roots.
@@ -1251,6 +1293,21 @@ mod tests {
     }
 
     #[test]
+    fn finds_a_tuanjie_editor_without_unity() {
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("pf");
+        touch(&pf, "Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe", b"");
+        let p = Places { program_files: vec![pf.clone()], store: d.path().join("store"), ..Default::default() };
+        let inv = inventory(&p);
+        let best = inv.best(Builder::Unity).unwrap();
+        assert_eq!(best.version, "2022.3.62t18");
+        assert!(best.program.ends_with("Editor/Tuanjie.exe"));
+        // Beside a Unity editor, Unity's is used even when Tuanjie's version reads as newer.
+        touch(&pf, "Unity/Hub/Editor/2022.3.62f1/Editor/Unity.exe", b"");
+        assert!(inventory(&p).best(Builder::Unity).unwrap().program.ends_with("Editor/Unity.exe"));
+    }
+
+    #[test]
     fn finds_unity_editors_added_to_the_hub_with_locate() {
         let d = tempfile::tempdir().unwrap();
         touch(d.path(), "old/Editor/Unity.exe", b"");
@@ -1279,6 +1336,52 @@ mod tests {
         touch(d.path(), "roaming/UnityHub/editors-v2.json", b"{\"data\": [");
         touch(d.path(), "roaming/UnityHub/editors.json", b"[[[[[[{\"version\": 1, \"location\": {}}]]]]]]");
         assert!(inventory(&p).engines.is_empty(), "a list that can't be read finds nothing");
+    }
+
+    /// #2980: newer Epic launchers leave `LauncherInstalled.dat` empty or don't write it.
+    #[test]
+    fn finds_unreal_and_the_launcher_from_newer_epic_launchers_records() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, local) = (d.path().join("ProgramData"), d.path().join("Local"));
+        let engine = |folder: &str| {
+            touch(d.path(), &format!("{folder}/Engine/Binaries/Win64/UnrealEditor.exe"), b"");
+            d.path().join(folder)
+        };
+        touch(&data, "Epic/UnrealEngineLauncher/LauncherInstalled.dat", br#"{"InstallationList": []}"#);
+        let item = |file: &str, record: serde_json::Value| {
+            let bytes = [b"\xef\xbb\xbf".as_slice(), record.to_string().as_bytes()].concat();
+            touch(&data, &format!("Epic/EpicGamesLauncher/Data/Manifests/{file}.item"), &bytes);
+        };
+        item("a", serde_json::json!({"AppName": "UE_5.7", "InstallLocation": engine("games/UE_5.7"), "bIsIncompleteInstall": false}));
+        item("b", serde_json::json!({"AppName": "UE_5.6", "InstallLocation": engine("games/UE_5.6"), "bIsIncompleteInstall": true}));
+        item("c", serde_json::json!({"AppName": "SomeGame", "InstallLocation": engine("games/ModKit"), "bIsIncompleteInstall": false}));
+        let lines = [
+            serde_json::json!({"version": 1, "entries": 2}),
+            serde_json::json!({"artifactId": "0123abcd", "dir": engine("new/UE_5.8"), "complete": true}),
+            serde_json::json!({"artifactId": "UE_5.9", "dir": engine("new/UE_5.9"), "complete": false}),
+        ];
+        touch(&local, "com.epicgames.eglv2/installations.jsonl", lines.map(|l| l.to_string()).join("\r\n").as_bytes());
+        touch(&local, "Epic Games/Launcher/EpicGamesLauncher.exe", b"");
+
+        let inv = inventory(&Places { program_data: Some(data), local_app_data: Some(local), ..Default::default() });
+        let versions: Vec<_> = inv.engines.iter().map(|i| i.version.as_str()).collect();
+        assert_eq!(versions, ["5.8", "5.7"], "finished engines from both records, and no games");
+        assert!(inv.epic_launcher.is_some());
+
+        touch(d.path(), "home/Epic Games/UE_5.9/Engine/Binaries/Win64/UnrealEditor.exe", b"");
+        let inv = inventory(&Places { home: Some(d.path().join("home")), ..Default::default() });
+        assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.9", "the rebuilt launcher's default folder, without any record");
+    }
+
+    /// The folder is one of the given places, so an Unreal Engine on the Mac that runs these tests
+    /// stays out of them.
+    #[test]
+    fn finds_unreal_in_the_folder_a_macs_accounts_share() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "Epic Games/UE_5.8/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor", b"");
+        let inv = inventory(&Places { shared: Some(d.path().to_path_buf()), ..Default::default() });
+        assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.8");
+        assert!(unreal_installs(&Places::default()).is_empty(), "only the given places are searched");
     }
 
     #[test]

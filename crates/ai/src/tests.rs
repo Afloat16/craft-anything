@@ -82,7 +82,7 @@ fn opencode_go_lists_models_at_the_documented_url() {
 }
 
 #[derive(Debug, Clone)]
-struct Seen {
+pub(crate) struct Seen {
     path: String,
     headers: Vec<(String, String)>,
     body: Value,
@@ -95,7 +95,7 @@ impl Seen {
 }
 
 /// Serve canned responses `(status, content_type, body)` in order; record requests.
-fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+pub(crate) fn mock(responses: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -525,11 +525,14 @@ fn a_local_server_is_reachable_only_when_it_lists_models() {
     assert!(of("Real").is_ok(), "{reach:?}");
 }
 
+mod cancellation;
+pub(crate) mod requests;
+
 fn sse(events: &[Value]) -> String {
     events.iter().map(|e| format!("event: {}\r\ndata: {}\r\n\r\n", e["type"].as_str().unwrap_or("message"), e)).collect()
 }
 
-fn chat_sse(chunks: &[Value]) -> String {
+pub(crate) fn chat_sse(chunks: &[Value]) -> String {
     let mut s: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
     s.push_str("data: [DONE]\n\n");
     s
@@ -591,10 +594,10 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
     let path = dir.path().join("transcript.json");
     let history = vec![crate::model::Msg::user_text("a Deep conversation")];
     crate::context::save(&path, &history, true).unwrap();
-    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None).unwrap().resumed(), "Deep continues a Deep transcript");
-    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None).unwrap().resumed(), "Clean room starts fresh");
+    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None, None).unwrap().resumed(), "Deep continues a Deep transcript");
+    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None, None).unwrap().resumed(), "Clean room starts fresh");
     crate::context::save(&path, &history, false).unwrap();
-    assert!(!h.start_builder(&entry, false, Some(path), true, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
+    assert!(!h.start_builder(&entry, false, Some(path), true, None, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
 }
 
 /// Compare checks either position; enabled named and automatic chat choices still work.
@@ -1041,7 +1044,14 @@ fn an_openai_style_ais_effort_is_sent_only_once_chosen() {
         let ask = |h: &AiHub| {
             let mut slot = h.build_model(&h.entry("Box").unwrap()).unwrap();
             let messages = [Msg::user_text("hi")];
-            let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: prompt::choose_effort(slot.effort), max_tokens: 100 };
+            let request = TurnRequest {
+                system: "S",
+                messages: &messages,
+                tools: &[],
+                effort: prompt::choose_effort(slot.effort),
+                max_tokens: 100,
+                tag: Default::default(),
+            };
             slot.model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
         };
         let effort = |h: &AiHub| crate::effort_in_use(&h.entry("Box").unwrap().config, h.options().get("Box"));
@@ -1355,6 +1365,118 @@ fn adding_a_slow_server_can_be_stopped() {
     assert!(started.elapsed() < Duration::from_secs(5), "stopped at once, not after the wait: {:?}", started.elapsed());
     assert!(e.remediation.is_none(), "a stop isn't a bad address: {e:?}");
     assert!(h.backends().is_empty(), "nothing added");
+}
+
+/// Models are listed and a request is tried for a service that isn't saved: nothing is added, a key
+/// given outright is the one sent, and a bad address is refused before any I/O.
+#[test]
+fn models_are_listed_and_tried_without_saving_anything() {
+    let (h, _d) = hub();
+    let (url, seen) = mock(vec![(200, "application/json", r#"{"data":[{"id":"nomic-embed-text"},{"id":"qwen3:8b"}]}"#.into())]);
+    let ids = h.list_models_at(BackendKind::OpenaiCompatible, Some(&format!("{url}/")), Some(" sk-typed ".into())).unwrap();
+    assert_eq!(ids, ["nomic-embed-text", "qwen3:8b"]);
+    assert_eq!(seen.lock().unwrap()[0].path, "/models");
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), Some("Bearer sk-typed"));
+
+    let reply = chat_sse(&[json!({"model":"m1","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", reply)]);
+    let config = BackendConfig { name: "Tryout".into(), kind: BackendKind::Openai, model: "m1".into(), base_url: Some(url), ssh_host: None, enabled: true };
+    let report = h.test_config(&config, Some("sk-typed".into())).unwrap();
+    assert_eq!((report.reply.as_str(), report.backend.as_str(), report.version_only), ("ready", "Tryout", false));
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), Some("Bearer sk-typed"), "the typed key is the one sent");
+
+    assert!(h.backends().is_empty(), "nothing was saved");
+    assert!(h.keys.get("Tryout").is_none(), "no key was stored");
+
+    // An own server with no model named is tried with the chat model adding it would pick.
+    let reply = chat_sse(&[json!({"model":"qwen3:8b","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) =
+        mock(vec![(200, "application/json", r#"{"data":[{"id":"nomic-embed-text"},{"id":"qwen3:8b"}]}"#.into()), (200, "text/event-stream", reply)]);
+    let config =
+        BackendConfig { name: "Box".into(), kind: BackendKind::OpenaiCompatible, model: String::new(), base_url: Some(url), ssh_host: None, enabled: true };
+    let report = h.test_config(&config, None).unwrap();
+    assert_eq!((report.reply.as_str(), report.model.as_str()), ("ready", "qwen3:8b"));
+    assert_eq!(seen.lock().unwrap()[1].body["model"], "qwen3:8b", "the chat model is the one asked");
+}
+
+/// #1434 for the form's Test: an own server with no model named is tried with the chat model it
+/// has loaded, as adding it would pick, never the first entry of a download catalogue. The
+/// stand-in answers only questions that end in `/models`, so it says what is loaded the way LM
+/// Studio does, after `/api/ps` finds nothing.
+#[test]
+fn an_unsaved_server_is_tried_with_the_model_it_has_loaded() {
+    let (h, _d) = hub();
+    let reply = chat_sse(&[json!({"model":"qwen3:8b","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) = mock(vec![
+        (200, "application/json", r#"{"data":[{"id":"deepseek-r1:8b"},{"id":"qwen3:8b"}]}"#.into()),
+        (200, "application/json", r#"{"data":[{"id":"deepseek-r1:8b","state":"not-loaded"},{"id":"qwen3:8b","state":"loaded"}]}"#.into()),
+        (200, "text/event-stream", reply),
+    ]);
+    let config = BackendConfig {
+        name: "Npu".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: String::new(),
+        base_url: Some(format!("{url}/v1")),
+        ssh_host: None,
+        enabled: true,
+    };
+    let report = h.test_config(&config, None).unwrap();
+    assert_eq!(report.model, "qwen3:8b");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/v1/models", "/api/v0/models", "/v1/chat/completions"]);
+    assert_eq!(seen[2].body["model"], "qwen3:8b", "the loaded model, not the catalogue's first");
+}
+
+/// A test of an AI that isn't saved never sends a saved AI's key: the form may reuse a saved name
+/// with another address and an empty key field. Testing the saved AI still uses its key.
+#[test]
+fn an_unsaved_test_never_sends_a_saved_key_by_its_name() {
+    let (h, _d) = hub();
+    h.keys.set("Box", "sk-saved").unwrap();
+    let reply = chat_sse(&[json!({"model":"m1","choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", reply)]);
+    let own = BackendConfig { name: "Box".into(), kind: BackendKind::OpenaiCompatible, model: "m1".into(), base_url: Some(url), ssh_host: None, enabled: true };
+    h.test_config(&own, None).unwrap();
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), None, "the saved key stayed home");
+    // An API kind at another address: no key given, none stored by name is read, none from the
+    // environment for an address that isn't the service's own. Refused before any request.
+    let api = BackendConfig { kind: BackendKind::Openai, base_url: Some("http://127.0.0.1:9/v1".into()), ..own };
+    let e = h.test_config(&api, None).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadSettings, "{e:?}");
+}
+
+/// A kind's own environment key is only for the service's own address.
+#[test]
+fn a_kinds_environment_key_never_goes_to_another_address() {
+    let env = |v: &str| (v == "OPENAI_API_KEY").then(|| "sk-env".to_string());
+    assert_eq!(kind_env_key_with(BackendKind::Openai, None, env).as_deref(), Some("sk-env"));
+    assert_eq!(kind_env_key_with(BackendKind::Openai, Some(" "), env).as_deref(), Some("sk-env"), "a blank address is the default");
+    assert_eq!(kind_env_key_with(BackendKind::Openai, Some("http://other-host/v1"), env), None);
+    assert_eq!(kind_env_key_with(BackendKind::Openrouter, None, env), None, "another kind's variable");
+    // A service's own address, typed in full, is still its own.
+    let env = |v: &str| (v == "ANTHROPIC_API_KEY").then(|| "sk-ant-env".to_string());
+    assert_eq!(kind_env_key_with(BackendKind::Anthropic, Some("https://api.anthropic.com"), env).as_deref(), Some("sk-ant-env"));
+    assert_eq!(kind_env_key_with(BackendKind::Anthropic, Some("https://other-host/v1"), env), None);
+    // A request goes to the host before any `?`, `#` or `\`: an `@` after them names no host.
+    for tricked in ["https://other-host?@api.anthropic.com/v1", "https://other-host#@api.anthropic.com", "https://other-host\\@api.anthropic.com"] {
+        assert_eq!(kind_env_key_with(BackendKind::Anthropic, Some(tricked), env), None, "{tricked}");
+        assert!(!openai::is_opencode_go(&tricked.replace("api.anthropic.com", "opencode.ai/inference/go")), "{tricked}");
+    }
+    assert!(openai::is_opencode_go("https://opencode.ai/inference/go?x=1"), "a query after the path is still the service");
+}
+
+#[test]
+fn listing_models_at_a_closed_port_or_a_bad_address_is_a_plain_error() {
+    let (h, _d) = hub();
+    let e = h.list_models_at(BackendKind::OpenaiCompatible, Some("http://127.0.0.1:9/v1"), None).unwrap_err();
+    assert!(e.remediation.as_deref().is_some_and(|r| r.contains("Check the address")), "{e:?}");
+    // Refused before any connection: this address would otherwise be waited for.
+    let e = h.list_models_at(BackendKind::OpenaiCompatible, Some("192.168.1.20:8080/v1"), None).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadInput);
+    assert!(e.remediation.is_some());
+    assert!(h.list_models_at(BackendKind::OpenaiCompatible, None, None).is_err(), "a server needs an address");
+    assert!(h.list_models_at(BackendKind::AgentCli, None, None).is_err());
+    assert!(h.backends().is_empty());
 }
 
 #[test]
@@ -1927,7 +2049,7 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
         let mut model = openai::OpenAi::compatible("Local", &url, None, "scripted");
         model.react = react;
         for messages in [std::slice::from_ref(&shown), std::slice::from_ref(&resumed)] {
-            let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+            let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
             model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
         }
         let seen = seen.lock().unwrap();
@@ -1956,7 +2078,7 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     let (url, seen) = mock(vec![(200, "text/event-stream", reply.clone()), (200, "text/event-stream", reply)]);
     let mut model = anthropic::Anthropic::new(Some(&url), "sk-test-123".into(), "claude-opus-5-5");
     for messages in [std::slice::from_ref(&shown), std::slice::from_ref(&resumed)] {
-        let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+        let request = TurnRequest { system: "S", messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
     }
     let seen = seen.lock().unwrap();
@@ -1993,7 +2115,7 @@ fn json_text_recovery_preserves_non_actions_and_stop_reasons() {
     use crate::model::{Effort, Msg, Stop, StopReason, ToolDef, TurnRequest};
     let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
     let messages = [Msg::user_text("check")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     for react in [false, true] {
         for (text, finish, expected) in [
             (r#"{"name":"unknown","arguments":{}}"#, "stop", StopReason::EndTurn),
@@ -2023,7 +2145,7 @@ fn json_text_recovery_preserves_non_actions_and_stop_reasons() {
         let (url, _seen) = mock(vec![(200, "text/event-stream", reply)]);
         let mut model = openai::OpenAi::compatible("Local", &url, None, "scripted");
         model.auto_react = automatic;
-        let request = TurnRequest { system: "S", messages: &messages, tools: offered, effort: Effort::Low, max_tokens: 100 };
+        let request = TurnRequest { system: "S", messages: &messages, tools: offered, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
         assert!(model.turn(&request, &mut |_| {}, &Stop::default()).unwrap().message.tool_uses().is_empty());
     }
 }
@@ -2033,7 +2155,7 @@ fn native_tool_calls_are_not_duplicated_by_json_text() {
     use crate::model::{Effort, Msg, Stop, StopReason, ToolDef, TurnRequest};
     let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
     let messages = [Msg::user_text("check")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     for react in [false, true] {
         let reply = chat_sse(&[json!({"choices":[{"delta":{
             "content":r#"{"name":"look","arguments":{}}"#,
@@ -2110,7 +2232,7 @@ fn a_saved_api_key_can_be_replaced_or_forgotten() {
     assert!(h.saved_backend_key("OpenAI").unwrap());
     h.set_backend_key("OpenAI", " sk-new ").unwrap();
     assert_eq!(h.keys.get("OpenAI").as_deref(), Some("sk-new"));
-    assert_eq!(h.key_for(&h.entry("OpenAI").unwrap()).unwrap(), "sk-new", "the replacement is the key a request uses");
+    assert_eq!(h.key_for(&h.entry("OpenAI").unwrap(), None, true).unwrap(), "sk-new", "the replacement is the key a request uses");
     h.remove_backend_key("OpenAI").unwrap();
     assert_eq!(h.stored_backend_keys().get("OpenAI"), Some(&false));
     assert!(!h.saved_backend_key("OpenAI").unwrap());
@@ -2186,6 +2308,36 @@ fn a_model_list_handles_missing_api_and_padded_ids() {
     assert_eq!(list, vec!["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-5"]);
 }
 
+/// #2504: OpenRouter's list says which models are free (both prices zero, written as decimal text),
+/// which can't call tools and how long their context is. A `:free` id with no prices is free; a
+/// price that is missing or unreadable, or only one of two zero, is not; an entry that lists no
+/// parameters says nothing about tools. Plain `models` ids are unchanged.
+#[test]
+fn openrouter_lists_which_models_are_free_and_which_take_tools() {
+    let models = json!({"data":[
+        {"id":"vendor/paid","pricing":{"prompt":"0.000003","completion":"0.000015"},"supported_parameters":["tools","temperature"],"context_length":200000},
+        {"id":"vendor/small:free","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["temperature"],"context_length":8192},
+        {"id":"vendor/zero","pricing":{"prompt":"0.0","completion":0}},
+        {"id":"vendor/bare:free"},
+        {"id":"vendor/half:free","pricing":{"prompt":"0"}},
+        {"id":"vendor/odd","pricing":{"prompt":"free","completion":"0"}},
+        {"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
+    ]})
+    .to_string();
+    let (url, seen) = mock(vec![(200, "application/json", models)]);
+    let (h, _dir) = hub();
+    let list = h.list_model_details_at(BackendKind::Openrouter, Some(&url), Some(" sk-or-test ".into())).unwrap();
+    let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["vendor/paid", "vendor/small:free", "vendor/zero", "vendor/bare:free", "vendor/half:free", "vendor/odd", "openrouter/auto"]);
+    let free: Vec<&str> = list.iter().filter(|m| m.free).map(|m| m.id.as_str()).collect();
+    assert_eq!(free, ["vendor/small:free", "vendor/zero", "vendor/bare:free"]);
+    assert_eq!(list[0].tools, Some(true));
+    assert_eq!(list[1].tools, Some(false));
+    assert_eq!(list[2].tools, None, "no parameters listed says nothing");
+    assert_eq!((list[0].context_length, list[1].context_length, list[2].context_length), (Some(200000), Some(8192), None));
+    assert_eq!(seen.lock().unwrap()[0].header("authorization"), Some("Bearer sk-or-test"), "the typed key, trimmed");
+}
+
 /// #369: when OpenRouter has no provider that supports tools for a model (404 once only those are
 /// asked for), the turn goes on with the text protocol instead of failing; the first request
 /// required parameters, the second sends no tools.
@@ -2194,7 +2346,7 @@ fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
     use crate::model::{Effort, Msg, Stop, ToolDef, TurnRequest};
     let tools = [ToolDef { name: "look".into(), description: "Look at a file".into(), schema: json!({"type":"object"}) }];
     let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     let none = json!({"error": {"code": 404, "message": "No endpoints found that can handle the requested parameters."}}).to_string();
     let reply = chat_sse(&[json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})]);
     let (url, seen) = mock(vec![(404, "application/json", none), (200, "text/event-stream", reply)]);
@@ -2208,13 +2360,14 @@ fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
     assert!(seen[1].body.get("provider").is_none() && seen[1].body.get("tools").is_none(), "the second asks in text: {}", seen[1].body);
 }
 
-/// #1213: with no max_tokens, OpenRouter holds the model's whole output limit against the key's
-/// credit and answers 402 with what it can afford; the request is sent once more capped at that.
+/// #1213: OpenRouter holds the answer bound's worth of output against the key's credit and answers
+/// 402 with what it can afford; the request is sent once more capped at that. Since R5.3 the first
+/// request carries the request's own bound.
 #[test]
 fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     use crate::model::{Effort, Msg, Stop, TurnRequest};
     let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 64_000, tag: Default::default() };
     let refusal = |n: u64| {
         let message = format!(
             "This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}. To increase, visit https://openrouter.ai/settings/credits and add more credits"
@@ -2229,7 +2382,7 @@ fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3, "one retry, then the cap is kept");
-        assert!(seen[0].body.get("max_tokens").is_none());
+        assert_eq!(seen[0].body["max_tokens"], 64_000, "the request's own bound");
         assert_eq!(seen[1].body["max_tokens"], 35063);
         assert_eq!(seen[2].body["max_tokens"], 35063, "the next turn doesn't ask for more again");
     }
@@ -2244,9 +2397,200 @@ fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
         assert!(!crate::TurnFailure::from_api(&e).retryable());
         assert_eq!(seen.lock().unwrap().len(), 1, "not asked again");
     }
+    // R5.3: a key that could afford more than the request's own bound is asked for no more than it,
+    // as that is what the request's spending hold priced.
+    let (url, seen) = mock(vec![refusal(100_000), reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(seen.lock().unwrap()[1].body["max_tokens"], 64_000);
+    // A short request (the connection check asks for 2048) is asked again at its own bound, though
+    // that is under the minimum a builder's answer needs.
+    let short = TurnRequest { max_tokens: 2048, ..request.clone() };
+    let (url, seen) = mock(vec![refusal(10_000), reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
+    assert!(model.turn(&short, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(seen.lock().unwrap()[1].body["max_tokens"], 2048);
     // Only OpenRouter is asked again.
     let (url, seen) = mock(vec![refusal(35063), reply()]);
     let mut other = openai::OpenAi::compatible("Other", &url, Some("k".into()), "m");
     assert!(other.turn(&request, &mut |_| {}, &Stop::default()).is_err());
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// The answer bound a request sent, in whichever field it went.
+fn sent_bound(body: &Value) -> Option<u64> {
+    body.get("max_tokens").or_else(|| body.get("max_completion_tokens")).and_then(Value::as_u64)
+}
+
+fn bound_request(messages: &[crate::model::Msg]) -> crate::model::TurnRequest<'_> {
+    crate::model::TurnRequest { system: "S", messages, tools: &[], effort: crate::model::Effort::Low, max_tokens: 64_000, tag: Default::default() }
+}
+
+fn chat_reply() -> (u16, &'static str, String) {
+    (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})]))
+}
+
+fn refused(status: u16, message: &str) -> (u16, &'static str, String) {
+    (status, "application/json", json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string())
+}
+
+/// R5.3: a remote OpenAI-compatible service is sent an answer bound no larger than the request's,
+/// which its spending hold priced; a server on this computer or its network is sent none, as
+/// nothing is held for it and a bound could cut a long local answer short.
+#[test]
+fn a_remote_service_is_held_to_the_requests_answer_bound_and_a_local_one_is_not() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    for local in [false, true] {
+        let (url, seen) = mock(vec![chat_reply()]);
+        let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+        model.on_this_network = local;
+        assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+        let bound = sent_bound(&seen.lock().unwrap()[0].body);
+        if local {
+            assert_eq!(bound, None, "a local server gets no bound");
+        } else {
+            assert!(bound.is_some_and(|b| b <= u64::from(request.max_tokens)), "{bound:?}");
+        }
+    }
+}
+
+/// R5.3: a service that refuses `max_tokens` and names `max_completion_tokens` (as OpenAI's newer
+/// models do) is asked again with that field, and keeps it. One that refuses that field too is
+/// asked once more with no bound, and isn't asked about either field again.
+#[test]
+fn a_service_that_refuses_max_tokens_is_sent_max_completion_tokens_once() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    let wants_other = || refused(400, "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.");
+    let (url, seen) = mock(vec![wants_other(), chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "one retry, then the field is kept");
+        for later in &seen[1..] {
+            assert!(later.body.get("max_tokens").is_none(), "{}", later.body);
+            assert!(later.body["max_completion_tokens"].as_u64().is_some_and(|b| b <= u64::from(request.max_tokens)), "{}", later.body);
+        }
+    }
+
+    // Neither field taken: one more ask without a bound, and none after it.
+    let refuses_both = refused(400, "Unrecognized request argument supplied: max_completion_tokens");
+    let (url, seen) = mock(vec![wants_other(), refuses_both, chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[2..].iter().all(|s| sent_bound(&s.body).is_none()), "no bound once both are refused");
+
+    // A refusal that names neither field is returned as it was.
+    let (url, seen) = mock(vec![refused(400, "Invalid value for temperature"), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1, "not asked again");
+}
+
+/// R5.3: a service that says the bound is larger than it takes is asked again at the most it
+/// states, which is kept; said again, or said without a number, it is asked once more with no
+/// bound (its own limit is under ours), and never lowered twice.
+#[test]
+fn a_bound_the_service_says_is_too_large_is_lowered_to_what_it_states_once() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    let too_large =
+        |most: u64| refused(400, &format!("max_tokens is too large: 64000. This model supports at most {most} completion tokens, whereas you provided 64000."));
+    let (url, seen) = mock(vec![too_large(16_384), chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "one retry, then the lower bound is kept");
+        let first = sent_bound(&seen[0].body).unwrap_or(0);
+        assert!(seen[1..].iter().all(|s| sent_bound(&s.body) == Some(16_384)), "the stated most");
+        assert!(first > 16_384);
+    }
+
+    // No number to read: asked again without a bound.
+    let (url, seen) = mock(vec![refused(400, "max_tokens is too large for this model"), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(sent_bound(&seen.lock().unwrap()[1].body), None);
+
+    // The field still works after that: what OpenRouter then says the key can afford is sent.
+    let affords =
+        (402, "application/json", json!({"error": {"code": 402, "message": "You requested up to 131072 tokens, but can only afford 20000."}}).to_string());
+    let (url, seen) = mock(vec![refused(400, "max_tokens is too large for this model"), affords, chat_reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(sent_bound(&seen.lock().unwrap()[2].body), Some(20_000), "the affordable answer is asked for");
+
+    // Still too large after lowering: no second lowering, but one ask without a bound.
+    let (url, seen) = mock(vec![too_large(16_384), too_large(8_192), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(sent_bound(&seen[2].body), None, "lowered once, then no bound");
+    drop(seen);
+
+    // The same words as an error inside a stream, after text and usage arrived: the answer was
+    // already being written (and counted), so it isn't asked again.
+    let streamed = chat_sse(&[
+        json!({"choices":[{"delta":{"content":"partly"}}]}),
+        json!({"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        json!({"error":{"code":400,"message":"max_tokens is too large: 64000. This model supports at most 16384 completion tokens."}}),
+    ]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", streamed), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1, "a streamed error isn't a refusal of the bound");
+}
+
+/// R5.3: a request too long for the model's context with the bound counted in is asked again
+/// without one: the room left is less than the bound, so the answer stays inside what was held.
+/// The next request is bounded again.
+#[test]
+fn a_bound_that_overflows_the_context_is_dropped_for_that_request_only() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    let overflow = refused(
+        400,
+        "This model's maximum context length is 32768 tokens. However, you requested 70000 tokens (6000 in the messages, 64000 in the completion). Please reduce the length of the messages or completion.",
+    );
+    let (url, seen) = mock(vec![overflow, chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(sent_bound(&seen[0].body).is_some());
+    assert_eq!(sent_bound(&seen[1].body), None);
+    assert!(sent_bound(&seen[2].body).is_some(), "the next request is bounded again");
+    drop(seen);
+
+    // On OpenRouter the request without a bound is held at the model's whole output limit and can
+    // be refused for credit: the answer it can afford is then what is asked for, bound and all.
+    let affords = |n: u64| {
+        let message = format!("This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}.");
+        (402, "application/json", json!({"error": {"code": 402, "message": message}}).to_string())
+    };
+    let overflow = refused(
+        400,
+        "This model's maximum context length is 32768 tokens. However, you requested 70000 tokens (6000 in the messages, 64000 in the completion).",
+    );
+    let (url, seen) = mock(vec![overflow, affords(20_000), chat_reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(sent_bound(&seen[1].body), None);
+    assert_eq!(sent_bound(&seen[2].body), Some(20_000), "the affordable cap is sent");
 }
